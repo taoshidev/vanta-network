@@ -8,6 +8,7 @@ import bittensor as bt
 import logging
 from starlette.requests import Request
 from shared_objects.log import logger
+from shared_objects.pem_envelope import parse_payload
 logger.setLevel(logging.INFO)
 
 import template
@@ -101,12 +102,16 @@ class ValidatorBase:
 
     def _has_speed_bump(self, synapse: template.protocol.SendSignal) -> bool:
         """Whether the speed bump of the account sending the request is on: the subaccount's, for an entity's request
-        for one. Read from the local cache; if that fails, the request is not held."""
+        for one, and the trader's, for an order a permissionless entity miner relays (its envelope's origin_hotkey; an
+        envelope the trader did not sign is refused after the hold). Read from the local cache; if that fails, the
+        request is not held."""
         try:
             hotkey = synapse.dendrite.hotkey if synapse.dendrite else None
             if not hotkey:
                 return False
-            if synapse.subaccount_id is not None:
+            if synapse.origin_payload is not None:
+                hotkey = parse_payload(synapse.origin_payload).origin_hotkey
+            elif synapse.subaccount_id is not None:
                 hotkey = f"{hotkey}_{synapse.subaccount_id}"
             return self._miner_account_client.has_speed_bump_local_cache(hotkey)
         except Exception as e:
