@@ -76,6 +76,7 @@ from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLed
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.order_source_enum import OrderSource
 from vali_objects.enums.drawdown_criteria_enum import DrawdownCriteria
+from vali_objects.enums.entity_role_enum import EntityRole
 from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_dataclasses.fee_event import FeeType
 from vali_objects.vali_dataclasses.order import Order
@@ -2939,7 +2940,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def register_entity(self):
         """
-        Register a new entity.
+        Register a new entity, or add a role to a registered entity. Each role costs its own
+        registration fee, slashed from the entity's collateral.
 
         Example:
         curl -X POST http://localhost:48888/entity/register \\
@@ -2949,8 +2951,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "entity_coldkey": "5FxY...",
             "nonce": "<random>",
             "timestamp": 1700000000000,
-            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
+            "role": "permissionless_entity_miner",
+            "pem_take": 0.2,
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, nonce, timestamp, and role and pem_take when sent}, sort_keys=True)>"
           }'
+
+        role is an EntityRole value and defaults to entity_miner when omitted. pem_take, the profit
+        share of a permissionless entity miner (at least ValiConfig.PEM_MIN_TAKE, below 1), is required
+        for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
+        the action, entity_coldkey, entity_hotkey, nonce and timestamp, and role and pem_take when the request
+        carries them.
         """
         # Check if entity client is available
         if not self._entity_client:
@@ -2983,8 +2993,21 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
+            role = data.get('role', EntityRole.ENTITY_MINER.value)
+            pem_take = data.get('pem_take')
 
-            # Verify signature over the action, the keys, a nonce and a timestamp
+            if not EntityRole.is_valid(role):
+                return jsonify({'error': f'role must be one of {[r.value for r in EntityRole]}'}), 400
+            if role == EntityRole.PERMISSIONLESS_ENTITY_MINER.value:
+                if pem_take is None:
+                    return jsonify({'error': f'pem_take is required for the {role} role'}), 400
+                if isinstance(pem_take, bool) or not isinstance(pem_take, (int, float)):
+                    return jsonify({'error': 'pem_take must be a number'}), 400
+            elif pem_take is not None:
+                return jsonify({'error': f'pem_take only applies to the {EntityRole.PERMISSIONLESS_ENTITY_MINER.value} role'}), 400
+
+            # Verify signature over the action, the keys, a nonce and a timestamp, and role and pem_take when sent,
+            # so a request without them verifies against the same message as before roles existed
             try:
                 keypair = Keypair(ss58_address=entity_coldkey)
                 Keypair(ss58_address=entity_hotkey)
@@ -2993,13 +3016,18 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             except Exception:
                 return jsonify({'error': 'entity_coldkey and entity_hotkey must be SS58 addresses, '
                                          'signature a hex string and timestamp an integer'}), 400
-            message = json.dumps({
+            signed_fields = {
                 "action": "entity_register",
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
-            }, sort_keys=True).encode('utf-8')
+            }
+            if 'role' in data:
+                signed_fields['role'] = role
+            if 'pem_take' in data:
+                signed_fields['pem_take'] = pem_take
+            message = json.dumps(signed_fields, sort_keys=True).encode('utf-8')
             try:
                 is_valid = keypair.verify(message, signature)
             except ValueError:  # a signature of the wrong length
@@ -3022,14 +3050,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             # Register entity via RPC
             success, message = self._entity_client.register_entity(
-                entity_hotkey=entity_hotkey
+                entity_hotkey=entity_hotkey,
+                role=role,
+                pem_take=pem_take
             )
 
             if success:
                 return jsonify({
                     'status': 'success',
                     'message': message,
-                    'entity_hotkey': entity_hotkey
+                    'entity_hotkey': entity_hotkey,
+                    'role': role
                 }), 200
             else:
                 return jsonify({'error': message}), 400
