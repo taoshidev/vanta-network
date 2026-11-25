@@ -376,14 +376,14 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         result = self.flat_all("ALL", [self.BTC.trade_pair_id, self.ETH.trade_pair_id, self.SOL.trade_pair_id])
         self.assertEqual(result.execution_type, ExecutionType.FLAT_ALL)
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS, relay_hotkey=None
         )
         self.assert_brackets_cancelled_on(self.BTC, self.ETH, self.SOL)
 
     def test_close_specific_positions(self):
         self.flat_all("pos1,pos2", [self.ETH.trade_pair_id, self.SOL.trade_pair_id])
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=["pos1", "pos2"], close_all=False, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=["pos1", "pos2"], close_all=False, now_ms=self.DEFAULT_NOW_MS, relay_hotkey=None
         )
         self.assert_brackets_cancelled_on(self.ETH, self.SOL)
 
@@ -395,7 +395,7 @@ class TestProcessFlatAll(OrderProcessorTestBase):
     def test_empty_uuid_closes_none(self):
         self.flat_all("", [])
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=[], close_all=False, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=[], close_all=False, now_ms=self.DEFAULT_NOW_MS, relay_hotkey=None
         )
         self.limit_order_client.cancel_limit_order.assert_not_called()
 
@@ -413,7 +413,7 @@ class TestProcessFlatAll(OrderProcessorTestBase):
     def test_case_insensitive_all(self):
         self.flat_all("all", [self.BTC.trade_pair_id])
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS, relay_hotkey=None
         )
         self.assert_brackets_cancelled_on(self.BTC)
 

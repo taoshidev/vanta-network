@@ -86,6 +86,7 @@ class MarketOrderManager():
         is_hl_taker: bool | None = None,
         now_ms: int | None = None,
         enforce_cooldown: bool = True,
+        relay_hotkey: str | None = None,
     ) -> tuple[Order, Position] | None:
         _start = TimeUtil.now_in_millis()
         now_ms = now_ms or _start
@@ -176,7 +177,7 @@ class MarketOrderManager():
                 execution_type, order_type, order_size,
                 order_uuid, now_ms, price_sources, order_src,
                 fill_price, usd_base_rate, quote_usd_rate,
-                slippage, is_hl_taker, trigger_price,
+                slippage, is_hl_taker, trigger_price, relay_hotkey,
             )
             logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} completed in {TimeUtil.now_in_millis() - _start}ms")
             return OrderExecution(order, position, binding_cap)
@@ -234,6 +235,7 @@ class MarketOrderManager():
         slippage: float | None = None,
         is_hl_taker: bool | None = None,
         trigger_price: float | None = None,
+        relay_hotkey: str | None = None,
     ) -> Order:
         """Build and execute an order. Caller must hold the position lock."""
         trade_pair = position.trade_pair
@@ -324,6 +326,7 @@ class MarketOrderManager():
             usd_base_rate=usd_base_rate,
             quote_usd_rate=quote_usd_rate,
             is_hl_taker=is_hl_taker,
+            relay_hotkey=relay_hotkey,
         )
 
         if slippage is None:
@@ -375,7 +378,7 @@ class MarketOrderManager():
         return order, binding_cap
 
     def close_positions(self, hotkey: str, position_uuids: list[str] | None = None, close_all: bool = False,
-                        now_ms: int | None = None) -> list[str]:
+                        now_ms: int | None = None, relay_hotkey: str | None = None) -> list[str]:
         """Close every open position of the hotkey (close_all) or the ones named in position_uuids.
 
         Returns the trade_pair_ids whose bracket orders the caller should cancel, as plain strings
@@ -389,6 +392,8 @@ class MarketOrderManager():
 
         A resent close_all names no position, so it reports only what it closes itself; brackets a
         first attempt left behind stay with the limit order daemon.
+
+        relay_hotkey: the permissionless entity miner that relayed the FLAT_ALL, recorded on each close.
         """
         logger.info(f"Processing close_positions for miner [{hotkey}] (close_all={close_all})")
 
@@ -425,6 +430,7 @@ class MarketOrderManager():
                     order_size=OrderSize(),
                     now_ms=now_ms,
                     enforce_cooldown=False,
+                    relay_hotkey=relay_hotkey,
                 )
                 # None: the position was already gone (a stop or another order closed it since the
                 # listing above), and its brackets belong to whatever closed it. Otherwise the
