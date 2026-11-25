@@ -111,6 +111,10 @@ A standard account is paid exactly what it is owed: its realized PnL above the a
   - In the pro challenge, an account of any tier down 1.5% today under the 3% limit and 4% below its high-water mark under the 5% limit slashes 80%.
 - An elimination for a daily loss, static drawdown or EOD drawdown breach, or for a breach of the [Network Terms](../README.md#network-terms) (`SERVICE_VIOLATION`), slashes the whole locked theta. An elimination for inactivity (60 days without an order) or for a hotkey that left the metagraph slashes by the closing formula above, so with no drawdown everything comes back on withdrawal. Any other reason slashes the locked theta in proportion to the drawdown at elimination, as for every miner.
 
+### Trading through a permissionless entity miner
+
+A trader can also run a standard account through a permissionless entity miner (PEM): a venue with its own interface that creates the keys on the trader's device, prepares the registration, deposit and opening for the trader to sign, and relays the orders the trader signs to the validators. The account is the same standard account under the trader's own hotkey, with the rules above, and the network pays the trader directly. Orders placed through a PEM record it as `relay_hotkey`, for its profit share of the PnL made through it. See [Permissionless Entity Miners](entity_miner.md#permissionless-entity-miners).
+
 ## Market Hours and Order Types
 
 All times are US Eastern (ET).

@@ -818,7 +818,7 @@ What a withdrawal would do, without doing it: the slash, the net amount and, for
 }
 ```
 
-`version` is the vanta-cli version; an outdated one is rejected with a 400. `amount` must be a finite positive number and `miner_hotkey` an SS58 address (400 otherwise).
+`version` is the vanta-cli version; an outdated one is rejected with a 400. A client other than vanta-cli, such as a permissionless entity miner's backend posting a deposit its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`. The deposit is authorized by the extrinsic's signature, whoever posts it.
 
 **Response (existing rules):**
 ```json
@@ -1012,8 +1012,8 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `account_size` (int): `25000`, `50000` or `100000` (`ValiConfig.STANDARD_MINER_ACCOUNT_SIZES`). Required from 2026-12-12 00:00 UTC; refused before then, when the size follows the collateral.
 - `confirmed_collateral_pct` (number): the collateral percentage the miner confirmed from the [quote](#quote-account-opening), as a fraction (`0.014` = 1.4%), above 0 and at most the highest percentage an opening can be quoted (`0.019`). Whenever it is sent, the opening is refused if the percentage is higher when the mothership processes it. Required from 2026-12-12 00:00 UTC.
 - `nonce` (string) and `timestamp` (int, ms): single use, so every request is freshly signed
-- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `action` (`"account_open"`, signed but not sent), `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` and, when sent, `drawdown_tier`, `account_size` and `confirmed_collateral_pct`. A request carrying none of those three may be signed without the `action` (vanta-cli before 3.4.0); one carrying any of them must include it
-- `version` (string): The vanta-cli version
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`
+- `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by the coldkey signature, whoever posts it
 
 From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
@@ -1326,48 +1326,45 @@ The entity management endpoints enable entity miners to register, create subacco
 
 `POST /entity/register`
 
-Register a new entity miner that can create and manage subaccounts.
+Register a new entity, or add a role to a registered entity. An entity registers as an entity miner (`entity_miner`: creates and manages subaccounts), as a permissionless entity miner (`permissionless_entity_miner`: relays orders its traders sign with their own hotkeys, see [entity_miner.md](entity_miner.md#permissionless-entity-miners)), or both. Each role costs a 1,000 Theta registration fee, slashed from the entity's collateral. Processed by the mothership only.
+
+**Authentication:** Coldkey signature (no API key required).
 
 **Authentication:** Coldkey signature (no API key required), see [Signed Coldkey Requests](#signed-coldkey-requests).
 
 **Request Body:**
 ```json
 {
-  "entity_coldkey": "5FxY...",
-  "entity_hotkey": "5GhDr3xy...abc",
-  "nonce": "a-single-use-string",
-  "timestamp": 1733300000000,
-  "signature": "1234567890abcdef..."
+  "entity_coldkey": "<coldkey_ss58>",
+  "entity_hotkey": "<hotkey_ss58>",
+  "role": "permissionless_entity_miner",
+  "pem_take": 0.1,
+  "signature": "<coldkey_signature>",
+  "version": "3.3.0"
 }
 ```
+
+**Parameters:**
+- `entity_coldkey` (string, required): The coldkey that owns `entity_hotkey` on chain
+- `entity_hotkey` (string, required): The entity's hotkey SS58 address
+- `role` (string, optional): `entity_miner` (default) or `permissionless_entity_miner`
+- `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.1) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
+- `signature` (string, required): The coldkey's signature, hex, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, and `role` and `pem_take` when the request carries them. A request without them signs the same message as before roles existed
+- `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 
 **Response:**
 ```json
 {
   "status": "success",
-  "message": "Entity 5GhDr3xy...abc registered successfully",
-  "entity_hotkey": "5GhDr3xy...abc"
+  "message": "Entity registered successfully as permissionless_entity_miner - 1000 theta registration fee slashed",
+  "entity_hotkey": "5GhDr3xy...abc",
+  "role": "permissionless_entity_miner"
 }
 ```
 
-**Parameters:**
-- `entity_coldkey` (string, required): The coldkey SS58 address that owns `entity_hotkey`
-- `entity_hotkey` (string, required): The entity's hotkey SS58 address
-- `nonce` (string, required) and `timestamp` (int, ms, required): single use
-- `signature` (string, required): Coldkey signature over the sorted JSON of `{action: "entity_register", entity_coldkey, entity_hotkey, nonce, timestamp}`
+A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (10) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
 
-**Example:**
-```bash
-curl -X POST http://localhost:48888/entity/register \
-  -H "Content-Type: application/json" \
-  -d '{
-    "entity_coldkey": "5FxY...",
-    "entity_hotkey": "5GhDr3xy...abc",
-    "nonce": "a-single-use-string",
-    "timestamp": 1733300000000,
-    "signature": "1234567890abcdef..."
-  }'
-```
+The registration's roles appear in `GET /entity/<entity_hotkey>` as `roles`, with `pem_take` and `pem_registered_at_ms` for a permissionless entity miner.
 
 `vanta entity register` builds and signs this request.
 
