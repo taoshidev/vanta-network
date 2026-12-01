@@ -729,6 +729,11 @@ class Validator(ValidatorBase):
             logger.info(f"Rejected order from {miner_hotkey}: {synapse.error_message}")
             return synapse
 
+        # Bracket uuids the trader signed, read before validation fills the missing ones in place
+        signed_bracket_uuids = []
+        if relay_hotkey is not None and isinstance(signal_dict.get("bracket_orders"), list):
+            signed_bracket_uuids = [b.get("order_uuid") if isinstance(b, dict) else None
+                                    for b in signal_dict["bracket_orders"]]
         try:
             signal = Signal.model_validate(signal_dict)
         except Exception as e:
@@ -736,6 +741,16 @@ class Validator(ValidatorBase):
             synapse.should_retry = False
             synapse.error_message = f"Invalid signal payload: {e}"
             return synapse
+
+        # Signal fills a bracket's missing uuid with a random one. A miner's own order is validated once on the miner,
+        # which sends the filled uuids to every validator; a relayed order is validated by each validator from the
+        # signed payload, so each would pick a different one, and a later edit or cancel by uuid would miss on the
+        # others. Derive them from the payload instead, the same on every validator and different for every payload
+        if relay_hotkey is not None and signal.bracket_orders:
+            payload_hash = envelope_claim.split(":", 1)[1]
+            for i, bracket in enumerate(signal.bracket_orders):
+                if i >= len(signed_bracket_uuids) or not signed_bracket_uuids[i]:
+                    bracket["order_uuid"] = f"{payload_hash[:16]}-bracket-{i}"
 
         # exists() is an advisory local pre-filter; check_and_add below is the authoritative claim
         # (it also catches a lost-ack retry across a restart, when the local cache is cold).

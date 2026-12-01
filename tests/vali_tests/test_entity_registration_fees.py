@@ -1,0 +1,163 @@
+"""
+The registration fee on the mothership path (running_unit_tests=False), which the other entity tests skip: the fee
+each role slashes, the whitelist waiver (no balance read, no slash), and a registered entity adding a role, whose
+fee must come out of the collateral its subaccounts do not require and is taken off the collateral cache at once.
+The contract client and the entity collateral client are mocked.
+"""
+import unittest
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+from entity_management.entity_manager import EntityManager, EntityData
+from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMode
+from tests.vali_tests.base_objects.test_base import TestBase
+from time_util.time_util import TimeUtil
+from vali_objects.enums.entity_role_enum import EntityRole
+from vali_objects.utils.vali_utils import ValiUtils
+from vali_objects.vali_config import ValiConfig
+
+EM = EntityRole.ENTITY_MINER.value
+PEM = EntityRole.PERMISSIONLESS_ENTITY_MINER.value
+ENTITY = "entity_fees"
+# Distinct fees, so a test can tell which one was slashed
+EM_FEE = 1000
+PEM_FEE = 750
+
+
+class TestEntityRegistrationFees(TestBase):
+
+    @classmethod
+    def setUpClass(cls):
+        cls.orchestrator = ServerOrchestrator.get_instance()
+        cls.orchestrator.start_all_servers(mode=ServerMode.TESTING, secrets=ValiUtils.get_secrets(running_unit_tests=True))
+
+    def setUp(self):
+        config = SimpleNamespace(netuid=116, wallet=SimpleNamespace(hotkey="test_mothership_hotkey"),
+                                 subtensor=SimpleNamespace(network="test"))
+        m = EntityManager(running_unit_tests=True, config=config, is_backtesting=True)
+        m.is_mothership = True
+        m.running_unit_tests = False
+        m._contract_client = MagicMock()
+        m._contract_client.get_miner_collateral_balance.return_value = 5_000.0
+        m._contract_client.slash_miner_collateral.return_value = True
+        m._entity_collateral_client = MagicMock()
+        m._entity_collateral_client.get_entity_collateral_headroom.return_value = 5_000.0
+        m._position_client = MagicMock()
+        m._position_client.get_positions_for_one_hotkey.return_value = []
+        m._miner_account_client = MagicMock()
+        m._miner_account_client.get_standard_account.return_value = None
+        m._challenge_period_client = MagicMock()
+        m.broadcast_entity_registration = MagicMock()
+        self.m = m
+        self.contract = m._contract_client
+        self.collateral = m._entity_collateral_client
+        self.fees = patch.multiple(ValiConfig, ENTITY_REGISTRATION_FEE=EM_FEE,
+                                   PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE=PEM_FEE)
+        self.fees.start()
+
+    def tearDown(self):
+        self.fees.stop()
+
+    def _registered_entity(self, role=EM):
+        self.m.entities[ENTITY] = EntityData(entity_hotkey=ENTITY, registered_at_ms=TimeUtil.now_in_millis(), roles=[role])
+
+    # ==================== The fee each role slashes ====================
+
+    def test_each_role_slashes_its_own_fee(self):
+        for role, take, fee in ((EM, None, EM_FEE), (PEM, 0.1, PEM_FEE)):
+            with self.subTest(role=role):
+                self.m.entities.clear()
+                self.contract.reset_mock()
+                self.collateral.reset_mock()
+                success, message = self.m.register_entity(ENTITY, role=role, pem_take=take)
+                self.assertTrue(success, message)
+                self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, fee)
+                self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -fee)
+                # A new entity has no subaccounts, so only the on-chain balance is read
+                self.collateral.get_entity_collateral_headroom.assert_not_called()
+                self.assertIn(f"{fee} theta registration fee slashed", message)
+
+    def test_too_little_on_chain_collateral_is_refused_without_a_slash(self):
+        self.contract.get_miner_collateral_balance.return_value = PEM_FEE - 1
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertFalse(success)
+        self.assertIn("Insufficient collateral", message)
+        self.contract.slash_miner_collateral.assert_not_called()
+        self.assertNotIn(ENTITY, self.m.entities)
+
+    def test_an_unreadable_balance_is_refused_without_a_slash(self):
+        self.contract.get_miner_collateral_balance.return_value = None
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertFalse(success)
+        self.assertIn("Unable to verify", message)
+        self.contract.slash_miner_collateral.assert_not_called()
+
+    # ==================== The whitelist waiver ====================
+
+    def test_a_whitelisted_role_reads_no_balance_and_slashes_nothing(self):
+        self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
+        self.contract.get_miner_collateral_balance.return_value = 0.0
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertTrue(success, message)
+        self.assertIn("waived", message)
+        self.contract.get_miner_collateral_balance.assert_not_called()
+        self.contract.slash_miner_collateral.assert_not_called()
+        self.collateral.offset_collateral_cache.assert_not_called()
+        self.assertEqual(self.m.entities[ENTITY].fee_waived_roles, [PEM])
+
+    def test_a_role_not_on_the_whitelist_entry_pays(self):
+        self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
+        success, message = self.m.register_entity(ENTITY, role=EM)
+        self.assertTrue(success, message)
+        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, EM_FEE)
+        self.assertEqual(self.m.entities[ENTITY].fee_waived_roles, [])
+
+    # ==================== A registered entity adding a role ====================
+
+    def test_adding_a_role_is_paid_from_collateral_the_subaccounts_do_not_require(self):
+        self._registered_entity()
+        self.collateral.get_entity_collateral_headroom.return_value = PEM_FEE
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertTrue(success, message)
+        self.collateral.get_entity_collateral_headroom.assert_called_once_with(ENTITY)
+        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE)
+        self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -PEM_FEE)
+        self.assertEqual(self.m.entities[ENTITY].roles, [EM, PEM])
+
+    def test_collateral_the_subaccounts_require_cannot_pay_the_fee(self):
+        # 5,000 theta on chain, but only 400 beyond what the subaccounts require
+        self._registered_entity()
+        self.collateral.get_entity_collateral_headroom.return_value = 400.0
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertFalse(success)
+        self.assertIn("beyond what your subaccounts require", message)
+        self.contract.slash_miner_collateral.assert_not_called()
+        self.collateral.offset_collateral_cache.assert_not_called()
+        self.assertEqual(self.m.entities[ENTITY].roles, [EM])
+
+    def test_an_unknown_headroom_is_refused(self):
+        self._registered_entity()
+        self.collateral.get_entity_collateral_headroom.return_value = None
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertFalse(success)
+        self.assertIn("Unable to verify", message)
+        self.contract.slash_miner_collateral.assert_not_called()
+
+    def test_a_whitelisted_role_added_to_a_registered_entity_reads_no_headroom(self):
+        self._registered_entity()
+        self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertTrue(success, message)
+        self.collateral.get_entity_collateral_headroom.assert_not_called()
+        self.contract.slash_miner_collateral.assert_not_called()
+
+    def test_a_cache_offset_failure_does_not_fail_a_paid_registration(self):
+        self.collateral.offset_collateral_cache.side_effect = ConnectionError("collateral server down")
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertTrue(success, message)
+        self.contract.slash_miner_collateral.assert_called_once()
+        self.assertEqual(self.m.entities[ENTITY].roles, [PEM])
+
+
+if __name__ == "__main__":
+    unittest.main()
