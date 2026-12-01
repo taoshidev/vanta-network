@@ -413,8 +413,9 @@ class WeightCalculatorManager(CacheController):
             emissions_checkpoints = all_emissions_ledgers[hotkey].checkpoints if hotkey in all_emissions_ledgers else []
             if prior_payouts and emissions_checkpoints:
                 first_full_payout_week_ms = prior_payouts[0].start_ms
-                first_full_emissions_week_ms = self._first_full_week_start_ms(emissions_checkpoints[0].chunk_start_ms)
-                overflow_start_ms = max(first_full_payout_week_ms, first_full_emissions_week_ms)
+                # The week the ledger starts in counts: what pays it is received the week after, all on record
+                first_emissions_week_ms = TimeUtil.ms_at_start_of_week(emissions_checkpoints[0].chunk_start_ms)
+                overflow_start_ms = max(first_full_payout_week_ms, first_emissions_week_ms)
 
                 payouts_owed = sum(
                     p.payout_penalized for p in prior_payouts if p.start_ms >= overflow_start_ms
@@ -571,7 +572,9 @@ class WeightCalculatorManager(CacheController):
             emissions_checkpoints = all_emissions_ledgers[hotkey].checkpoints if hotkey in all_emissions_ledgers else []
             if not payouts or not emissions_checkpoints:
                 continue  # nothing received on record yet: the day's figure stands
-            owed_since_ms = max(payouts[0].start_ms, self._first_full_week_start_ms(emissions_checkpoints[0].chunk_start_ms))
+            # From the week the emissions ledger starts in (a hotkey registered mid-week is owed that week too), never
+            # a week before it, whose payment the ledger has not recorded
+            owed_since_ms = max(payouts[0].start_ms, TimeUtil.ms_at_start_of_week(emissions_checkpoints[0].chunk_start_ms))
             owed_usd = sum(p.payout_penalized for p in payouts if p.start_ms >= owed_since_ms)
             paid_usd = sum(cp.chunk_emissions_usd for cp in emissions_checkpoints
                            if cp.chunk_start_ms >= owed_since_ms + MS_IN_WEEK)
