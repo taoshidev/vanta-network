@@ -119,16 +119,31 @@ jobs:
           """
 
           try:
-              message = client.messages.create(
-                  model="claude-sonnet-4-5-20250929",  # Latest Sonnet
-                  max_tokens=8000,  # Allow longer reviews for complex PRs
+              message = client.beta.messages.create(
+                  model="claude-sonnet-5-5",  # Latest Sonnet
+                  # Sonnet 5.5 thinks by default and thinking counts against this cap,
+                  # so leave room for the review after it
+                  max_tokens=16000,
+                  # On a safety refusal, re-run the request on a fallback model
+                  betas=["server-side-fallback-2026-07-01"],
+                  fallbacks="default",
                   messages=[{
                       "role": "user",
                       "content": prompt
                   }]
               )
 
-              review = message.content[0].text
+              if message.stop_reason == "refusal":
+                  print(f"Claude declined to review this PR: {message.stop_details}")
+                  sys.exit(1)
+
+              # The response starts with a thinking block; the review is in the text blocks
+              review = "".join(block.text for block in message.content if block.type == "text")
+              if not review.strip():
+                  print(f"Claude returned no review text (stop_reason={message.stop_reason})")
+                  sys.exit(1)
+              if message.stop_reason == "max_tokens":
+                  review += "\n\n_(Review truncated: hit the max_tokens limit.)_"
 
               # Save review to file
               with open('claude_review.md', 'w') as f:
