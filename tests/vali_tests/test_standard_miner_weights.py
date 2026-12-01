@@ -292,3 +292,44 @@ class TestAWeekOfWeights(TestBase):
         weights, _ = self._weights_on(0, e_daily=50.0)
         self.assertGreater(weights[LEGACY], 0.0)
         self.assertAlmostEqual(weights[STANDARD], 1.0, places=3)
+
+    def _registered_mid_week(self):
+        # The hotkey registered on the Friday of the week that just closed, and earned in it: its emissions ledger
+        # starts mid-week, in the week of its first settlement
+        self.received[STANDARD] = [(self.WEEK - MS_IN_WEEK + 4 * DAY_MS, 0.0)]
+
+    def _paid_over(self, first_day):
+        """A week of weights with no rounding check on the burn (nobody may be owed anything); the standard miner's take."""
+        paid = 0.0
+        for day in range(first_day, first_day + 7):
+            weights, now_ms = self._weights_on(day)
+            for hotkey in (STANDARD, LEGACY):
+                usd = weights.get(hotkey, 0.0) * self.E_DAILY
+                self.received[hotkey].append((now_ms, usd))
+                if hotkey == STANDARD:
+                    paid += usd
+        return paid
+
+    def test_registered_mid_week_its_first_week_is_paid(self):
+        self._registered_mid_week()
+        self.assertAlmostEqual(self._paid_over(0), 700.0, places=6)
+        self._settle(STANDARD, self.WEEK, 0.0)
+        self._settle(LEGACY, self.WEEK, 0.0)
+        self.assertAlmostEqual(self._paid_over(7), 0.0, places=6)  # and not twice
+
+    def test_registered_mid_week_a_shortfall_in_its_first_week_is_carried(self):
+        self._registered_mid_week()
+        self.settlements[LEGACY][0].payout_penalized = 100_000.0  # emissions fall short: pro rata
+        paid = self._paid_over(0)
+        self.assertLess(paid, 700.0)
+        self._settle(STANDARD, self.WEEK, 0.0)
+        self._settle(LEGACY, self.WEEK, 0.0)
+        self.assertAlmostEqual(self._paid_over(7), 700.0 - paid, places=6)
+
+    def test_a_week_before_the_emissions_ledger_starts_is_still_not_owed(self):
+        # A settled week earlier than the ledger (its payment never recorded) would be paid again if counted: it is not
+        self._registered_mid_week()
+        self.settlements[STANDARD].insert(0, PayoutSettlement(
+            start_ms=self.WEEK - 2 * MS_IN_WEEK, end_ms=self.WEEK - MS_IN_WEEK, balance=500.0, unrealized_pnl=0.0,
+            payout_raw=500.0, payout_penalized=500.0))
+        self.assertAlmostEqual(self._paid_over(0), 700.0, places=6)
