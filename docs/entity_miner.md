@@ -37,7 +37,7 @@ Its traders are **not subaccounts**. Each trader is a miner with their own hotke
 vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --role permissionless_entity_miner --take 0.1
 ```
 
-- The role costs **1,000 Theta** (`ValiConfig.PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE`), slashed from the entity's collateral, whether the hotkey is new or already registered as an entity miner. An entity miner registers the role with the same command; a PEM adds the entity miner role with `--role entity_miner` (the default), for its own fee.
+- The role costs **1,000 Theta** (`ValiConfig.PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE`), slashed from the entity's collateral, whether the hotkey is new or already registered as an entity miner. An entity miner registers the role with the same command; a PEM adds the entity miner role with `--role entity_miner` (the default), for its own fee. An entity that is already registered pays the fee from the collateral its subaccounts do not require (its balance less their cross-margin requirement); with less than the fee there, registration is refused.
 - Vanta Partner affiliates can register the role **without the 1000 theta fee**. Reach out to the team if you are interested in becoming a Vanta Partner.
 - A successful registration returns the entity's validator API key (`api_key`), the same one `vanta entity apikey` / `POST /request-api-key` returns.
 - `--take` is the PEM's profit share of the PnL its traders make through it: at least **10%** (`ValiConfig.PEM_MIN_TAKE`) and below 100%. It is set at registration and cannot be changed yet.

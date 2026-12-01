@@ -32,7 +32,7 @@ A JSON object with exactly these fields. Unknown fields, missing fields and repe
 | `relay_hotkey` | string | The PEM's hotkey (SS58). Must differ from `origin_hotkey` and equal the hotkey that sends the synapse. Binds the order to one PEM: to switch PEMs, the trader signs again |
 | `miner_order_uuid` | string | 1 to 256 characters, meaning what `order_uuid` means in the [Signal Reference](signal_reference.md): the new order's id for MARKET, LIMIT, STOP_LIMIT and BRACKET (refused if already used), and the target for LIMIT_CANCEL, LIMIT_EDIT and FLAT_ALL (`ALL`, an order uuid, or comma-separated position uuids) |
 | `timestamp_ms` | integer | When the trader signed, in Unix milliseconds. The validator refuses a payload more than 60 seconds old or 5 seconds ahead (`ValiConfig.PEM_ENVELOPE_MAX_AGE_MS`, `PEM_ENVELOPE_MAX_FUTURE_MS`) |
-| `signal` | object | The trade, as in the [Signal Reference](signal_reference.md). `trade_pair` takes the trade pair id, e.g. `"BTCUSDC"` |
+| `signal` | object | The trade, as in the [Signal Reference](signal_reference.md). `trade_pair` takes the trade pair id, e.g. `"BTCUSDC"`. A bracket entry without an `order_uuid` gets `<first 16 hex characters of the payload's SHA-256>-bracket-<index>`, the same on every validator; to edit or cancel a bracket later by a uuid of your choosing, sign it in the entry |
 
 Example (whitespace added for reading; see Signing for the bytes actually signed):
 
