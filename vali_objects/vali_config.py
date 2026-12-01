@@ -880,6 +880,11 @@ class ValiConfig:
     # its timestamp_ms may be at most this far behind or ahead of the validator's clock
     PEM_ENVELOPE_MAX_AGE_MS = 60_000
     PEM_ENVELOPE_MAX_FUTURE_MS = 5_000
+    # Orders a sender may relay per minute, counted before the envelope is verified, so a flood of envelopes
+    # costs it rate limit rather than signature checks and entity-server lookups
+    PEM_RELAY_RATE_LIMIT_PER_MINUTE = 600
+    # How long a sender found not to hold the permissionless_entity_miner role is refused without another lookup
+    PEM_RELAY_NEGATIVE_CACHE_MS = 60_000
     MAX_SUBACCOUNT_ACCOUNT_SIZE = 100_000  # Maximum account size in USD for entity subaccounts
     # Largest pro account size in USD. There is no network default: the entity picks the size when it
     # promotes onto the pro track (POST /entity/subaccount/promote), and the network enforces only that

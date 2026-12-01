@@ -21,6 +21,8 @@ PAYLOAD_VERSION = 1
 MAX_PAYLOAD_LENGTH = 8192        # SendSignal.origin_payload max_length
 MAX_SIGNATURE_LENGTH = 256       # SendSignal.origin_signature max_length
 MAX_ORDER_UUID_LENGTH = 256      # SendSignal.miner_order_uuid max_length
+# Execution types whose miner_order_uuid names the target (ALL, an order uuid, position uuids), not a new order
+TARGETED_EXECUTION_TYPES = frozenset({"LIMIT_CANCEL", "LIMIT_EDIT", "FLAT_ALL"})
 PAYLOAD_FIELDS = frozenset({"v", "netuid", "origin_hotkey", "relay_hotkey", "miner_order_uuid", "timestamp_ms", "signal"})
 
 
@@ -42,7 +44,11 @@ class EnvelopePayload:
 def build_payload(origin_hotkey: str, relay_hotkey: str, signal: dict, netuid: int,
                   miner_order_uuid: str = None, timestamp_ms: int = None) -> str:
     """The payload string the trader signs: sorted keys, no whitespace. The validator verifies whatever bytes
-    were signed, so this form is only needed to reproduce the test vectors."""
+    were signed, so this form is only needed to reproduce the test vectors. miner_order_uuid defaults to a new uuid,
+    except for LIMIT_CANCEL, LIMIT_EDIT and FLAT_ALL, whose target it names and must be given."""
+    if not miner_order_uuid and str(signal.get("execution_type", "")).upper() in TARGETED_EXECUTION_TYPES:
+        raise ValueError(f"miner_order_uuid is required for {signal.get('execution_type')}: it names the target "
+                         f"(ALL, an order uuid, or comma-separated position uuids)")
     payload = {
         "v": PAYLOAD_VERSION,
         "netuid": netuid,
@@ -78,8 +84,9 @@ def parse_payload(payload: str) -> EnvelopePayload:
         fields = json.loads(payload, object_pairs_hook=no_duplicate_keys)
     except EnvelopeError:
         raise
-    except ValueError as e:
-        raise EnvelopeError(f"origin_payload is not valid JSON: {e}")
+    except (ValueError, RecursionError) as e:
+        # RecursionError: deeply nested JSON, which Python before 3.12 cannot parse
+        raise EnvelopeError(f"origin_payload is not valid JSON: {type(e).__name__}: {e}")
     if not isinstance(fields, dict):
         raise EnvelopeError("origin_payload must be a JSON object")
 
@@ -107,6 +114,10 @@ def parse_payload(payload: str) -> EnvelopePayload:
         raise EnvelopeError(f"miner_order_uuid must be a non-empty string of at most {MAX_ORDER_UUID_LENGTH} characters")
     if not isinstance(fields["signal"], dict) or not fields["signal"]:
         raise EnvelopeError("signal must be a non-empty JSON object")
+    # The Signal Reference's order_uuid would be dropped from the signal, leaving miner_order_uuid to name the order or
+    # its target: a FLAT_ALL of ALL sent that way would close nothing, so refuse a mismatch rather than misread it
+    if "order_uuid" in fields["signal"] and fields["signal"]["order_uuid"] != order_uuid:
+        raise EnvelopeError("signal.order_uuid differs from miner_order_uuid; put the order uuid in miner_order_uuid")
 
     return EnvelopePayload(**fields)
 

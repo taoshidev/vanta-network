@@ -439,7 +439,8 @@ class EntityMinerRestServer(MinerRestServer):
         }
 
         Response: as /api/submit-order, plus origin_hotkey and relay_hotkey. 400 for an envelope this miner
-        refuses or the validators reject, 401 without a valid API key, 503 if this miner has no order placer.
+        refuses or the validators reject, 401 without a valid API key, 503 if this miner has no order placer or the
+        order could not be confirmed (retryable: the network was unreachable, or sending failed).
         """
         api_key = self._get_api_key_safe()
         if not self.is_valid_api_key(api_key):
@@ -496,7 +497,9 @@ class EntityMinerRestServer(MinerRestServer):
         logger.info(f"[PEM] Relayed order {envelope.miner_order_uuid} for {envelope.origin_hotkey}: "
                     f"success={result.get('success')}")
         result = {**result, 'origin_hotkey': envelope.origin_hotkey, 'relay_hotkey': relay_hotkey}
-        return jsonify(result), 200 if result.get('success') else 400
+        # 503 when the order could not be confirmed (the network was unreachable, or the miner failed while sending):
+        # it may or may not be live. 400 is a rejection
+        return jsonify(result), 200 if result.get('success') else (503 if result.get('retryable') else 400)
 
     # ==================== HL Address Mapping ====================
 

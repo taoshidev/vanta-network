@@ -5,6 +5,7 @@ fields that carry it.
 """
 import json
 import unittest
+from unittest.mock import patch
 
 from bittensor_wallet import Keypair
 
@@ -110,7 +111,7 @@ class TestSignAndVerify(unittest.TestCase):
         parsed = parse_payload(self.payload)
         self.assertTrue(parsed.miner_order_uuid)
         self.assertGreater(parsed.timestamp_ms, 1_700_000_000_000)
-        other = parse_payload(build_payload(TRADER.ss58_address, PEM.ss58_address, {"execution_type": "FLAT_ALL"}, 8))
+        other = parse_payload(build_payload(TRADER.ss58_address, PEM.ss58_address, _fields()["signal"], 8))
         self.assertNotEqual(parsed.miner_order_uuid, other.miner_order_uuid)
 
     def test_a_signature_by_another_key_is_refused(self):
@@ -206,11 +207,32 @@ class TestPayloadStructure(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertRefused(self._dump(_fields(signal=value)), "signal")
 
+    def test_a_signal_order_uuid_must_match_miner_order_uuid(self):
+        flat_all = {"execution_type": "FLAT_ALL", "order_uuid": "ALL"}
+        self.assertRefused(self._dump(_fields(signal=flat_all, miner_order_uuid="9d4b2e6f")), "signal.order_uuid")
+        self.assertEqual(parse_payload(self._dump(_fields(signal=flat_all, miner_order_uuid="ALL"))).miner_order_uuid, "ALL")
+
+    def test_deep_nesting_is_an_invalid_envelope(self):
+        # Python before 3.12 raises RecursionError on deeply nested JSON; 3.12 parses it, so it is simulated
+        with patch("shared_objects.pem_envelope.json.loads", side_effect=RecursionError("maximum recursion depth")):
+            self.assertRefused(self._dump(_fields()), "not valid JSON")
+
+
+class TestBuildPayloadTargets(unittest.TestCase):
+
+    def test_a_targeted_execution_type_needs_its_uuid(self):
+        for execution_type in ("FLAT_ALL", "LIMIT_CANCEL", "LIMIT_EDIT", "flat_all"):
+            with self.subTest(execution_type=execution_type):
+                with self.assertRaisesRegex(ValueError, "miner_order_uuid is required"):
+                    build_payload(TRADER.ss58_address, PEM.ss58_address, {"execution_type": execution_type}, 8)
+        payload = build_payload(TRADER.ss58_address, PEM.ss58_address, {"execution_type": "FLAT_ALL"}, 8, "ALL")
+        self.assertEqual(parse_payload(payload).miner_order_uuid, "ALL")
+
 
 class TestSendSignalFields(unittest.TestCase):
 
     def test_the_envelope_rides_on_send_signal(self):
-        payload = build_payload(TRADER.ss58_address, PEM.ss58_address, {"execution_type": "FLAT_ALL"}, 8)
+        payload = build_payload(TRADER.ss58_address, PEM.ss58_address, {"execution_type": "FLAT_ALL"}, 8, "ALL")
         synapse = SendSignal(origin_payload=payload, origin_signature=sign_payload(payload, TRADER))
         verify_envelope(synapse.origin_payload, synapse.origin_signature)
         self.assertIsNone(SendSignal().origin_payload)

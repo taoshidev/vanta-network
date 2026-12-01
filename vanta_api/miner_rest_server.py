@@ -224,7 +224,9 @@ class MinerRestServer(BaseRestServer):
             logger.info(f"Order {order_uuid} processed in {result.get('processing_time', 0):.2f}s: success={result.get('success')}")
 
             # 4. Return formatted response
-            status_code = 200 if result.get('success') else 400
+            # 503 when the order could not be confirmed (the network was unreachable, or the miner failed while
+            # sending): it may or may not be live. 400 is a rejection
+            status_code = 200 if result.get('success') else (503 if result.get('retryable') else 400)
             return jsonify(result), status_code
 
         except Exception as e:
