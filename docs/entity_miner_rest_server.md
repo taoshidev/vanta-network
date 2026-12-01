@@ -524,7 +524,7 @@ Before relaying, the server checks the trader's signature, that the payload name
 
 **Notes:**
 - The order is the trader's: it is processed under the trader's hotkey and account rules, and records this miner as `relay_hotkey`.
-- Each signed payload is accepted once. A resend after a failure the validators report as transient is accepted; a new order needs a new signature.
+- Each signed payload is accepted once. A new order needs a new signature, and so does one the validators refuse as signed before they restarted.
 - The payload's `miner_order_uuid` is the order's `order_uuid` as in the [signal reference](signal_reference.md): a new id for orders, the target (`ALL`, an order uuid, or position uuids) for `LIMIT_CANCEL`, `LIMIT_EDIT` and `FLAT_ALL`.
 
 ## WebSocket Connection

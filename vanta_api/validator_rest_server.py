@@ -2738,13 +2738,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "entity_coldkey": "5FxY...",
             "role": "permissionless_entity_miner",
             "pem_take": 0.1,
-            "signature": "0x..."
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature, hex without 0x>"
           }'
 
-        role is an EntityRole value and defaults to entity_miner when omitted. pem_take, the profit
+        role is an EntityRole value and is required. pem_take, the profit
         share of a permissionless entity miner (at least ValiConfig.PEM_MIN_TAKE, below 1), is required
         for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
-        entity_coldkey, entity_hotkey, and role and pem_take when the request carries them.
+        entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when the request carries it.
+        nonce and timestamp are single use within the NonceManager window.
 
         A success carries the entity's tier 200 API key as api_key, the one POST /request-api-key returns (the
         same key on every call). If the key could not be issued, api_key is null, api_key_error says so, and the
@@ -2774,14 +2777,20 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'signature']
+            # role is required and always signed: that keeps this message apart from /request-api-key's, which signs
+            # entity_coldkey, entity_hotkey, nonce and timestamp only, so neither request verifies on the other
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
                     return jsonify({'error': f'Missing required field: {field}'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
-            role = data.get('role', EntityRole.ENTITY_MINER.value)
+            try:
+                timestamp = int(data['timestamp'])
+            except (TypeError, ValueError):
+                return jsonify({'error': 'timestamp must be an integer (ms)'}), 400
+            role = data['role']
             pem_take = data.get('pem_take')
 
             if not EntityRole.is_valid(role):
@@ -2794,14 +2803,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             elif pem_take is not None:
                 return jsonify({'error': f'pem_take only applies to the {EntityRole.PERMISSIONLESS_ENTITY_MINER.value} role'}), 400
 
-            # Verify signature. role and pem_take are signed only when sent, so a request without them
-            # verifies against the same message as before roles existed
+            # Verify signature. pem_take is signed when sent; nonce and timestamp make every request single use
             signed_fields = {
                 "entity_coldkey": entity_coldkey,
-                "entity_hotkey": entity_hotkey
+                "entity_hotkey": entity_hotkey,
+                "role": role,
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
             }
-            if 'role' in data:
-                signed_fields['role'] = role
             if 'pem_take' in data:
                 signed_fields['pem_take'] = pem_take
             keypair = Keypair(ss58_address=entity_coldkey)
@@ -2815,6 +2824,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)
             if not owns_hotkey:
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': nonce_error}), 401
 
             # Register entity via RPC
             success, message = self._entity_client.register_entity(
@@ -2874,7 +2891,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "entity_coldkey": "5FxY...",
             "entity_hotkey": "5GhDr...",
-            "signature": "0x..."
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature over the sorted JSON of entity_coldkey, entity_hotkey, nonce and timestamp, hex without 0x>"
           }'
         """
         if not self._entity_client:
@@ -2888,19 +2907,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not data:
                 return jsonify({'error': 'Invalid JSON body'}), 400
 
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
                     return jsonify({'error': f'Missing required field: {field}'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
+            try:
+                timestamp = int(data['timestamp'])
+            except (TypeError, ValueError):
+                return jsonify({'error': 'timestamp must be an integer (ms)'}), 400
 
-            # Verify coldkey signature (same pattern as register_entity)
+            # Verify coldkey signature. nonce and timestamp make every request single use
             keypair = Keypair(ss58_address=entity_coldkey)
             message = json.dumps({
                 "entity_coldkey": entity_coldkey,
-                "entity_hotkey": entity_hotkey
+                "entity_hotkey": entity_hotkey,
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
 
             is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
@@ -2911,6 +2936,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)
             if not owns_hotkey:
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': nonce_error}), 401
 
             # Verify entity is registered
             entity_data = self._entity_client.get_entity_data(entity_hotkey)

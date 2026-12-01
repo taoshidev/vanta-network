@@ -22,7 +22,7 @@ import re
 import uuid
 import time
 import threading
-from typing import Dict, Optional, Tuple, List
+from typing import Dict, Optional, Tuple, List, Set
 from pydantic import BaseModel, Field
 
 import template.protocol
@@ -202,6 +202,8 @@ class EntityManager(ValidatorBroadcastBase):
         # Use RLock (reentrant) to allow methods to call each other within locked contexts
         self._entities_lock = threading.RLock()
         self._entity_whitelist_lock = threading.Lock()
+        # Hotkeys whose registration is between its checks and its commit (the chain slash runs outside any lock)
+        self._registrations_in_progress: Set[str] = set()
 
         # Per-entity locks: only serialize operations on the same entity
         # Operations on different entities can run concurrently
@@ -429,28 +431,34 @@ class EntityManager(ValidatorBroadcastBase):
                 return False, f"pem_take only applies to the {EntityRole.PERMISSIONLESS_ENTITY_MINER.value} role"
             registration_fee = ValiConfig.ENTITY_REGISTRATION_FEE
 
-        # Use master lock: adding new entity to dict
+        # Non-mothership slashes are dry runs, so registering here would skip the fee
+        if not self.running_unit_tests and not self.is_mothership:
+            return False, "Entity registration is only processed by the mothership validator"
+
+        # 1. Under the master lock: check, and reserve the hotkey so a concurrent registration of it is refused. The
+        # chain slash below then runs with no lock held: holding the master lock across it stalled every entity
+        # operation, and taking an entity lock inside it inverted the order eliminate_subaccount uses (entity, then
+        # master), which could deadlock
         with self._entities_lock:
+            if entity_hotkey in self._registrations_in_progress:
+                return False, f"A registration of {entity_hotkey} is already in progress"
             existing_entity = self.entities.get(entity_hotkey)
             if existing_entity is not None:
                 if role in existing_entity.roles:
                     return False, f"Entity {entity_hotkey} already registered as {role}"
             else:
-                # Check if max entities limit is reached
-                if len(self.entities) >= ValiConfig.MAX_REGISTERED_ENTITIES:
+                # Check if max entities limit is reached, counting new entities whose registration is in progress
+                reserved = sum(1 for hk in self._registrations_in_progress if hk not in self.entities)
+                if len(self.entities) + reserved >= ValiConfig.MAX_REGISTERED_ENTITIES:
                     return False, f"Maximum number of entities ({ValiConfig.MAX_REGISTERED_ENTITIES}) already registered. No new registrations allowed."
 
                 positions = self._position_client.get_positions_for_one_hotkey(entity_hotkey)
                 if positions and len(positions) > 0:
                     return False, f"Entity {entity_hotkey} is already used as a miner. Choose a new hotkey."
 
-            # Non-mothership slashes are dry runs, so registering here would skip the fee
-            if not self.running_unit_tests and not self.is_mothership:
-                return False, "Entity registration is only processed by the mothership validator"
-
-            # A standard miner's opened account makes the hotkey a miner before its first order
-            if existing_entity is None and isinstance(self._miner_account_client.get_standard_account(entity_hotkey), StandardMinerAccount):
-                return False, f"Entity {entity_hotkey} is already used as a miner. Choose a new hotkey."
+                # A standard miner's opened account makes the hotkey a miner before its first order
+                if isinstance(self._miner_account_client.get_standard_account(entity_hotkey), StandardMinerAccount):
+                    return False, f"Entity {entity_hotkey} is already used as a miner. Choose a new hotkey."
 
             # A whitelisted hotkey registers the role without the fee, and without holding collateral
             with self._entity_whitelist_lock:
@@ -459,8 +467,11 @@ class EntityManager(ValidatorBroadcastBase):
                 registration_fee = 0
                 logger.info(f"[ENTITY_MANAGER] {role} registration fee waived for whitelisted entity {entity_hotkey}")
 
+            self._registrations_in_progress.add(entity_hotkey)
+
+        try:
+            # 2. No lock held: verify collateral and slash the fee on chain
             if not self.running_unit_tests and not fee_waived:
-                # Verify collateral balance
                 try:
                     current_balance = self._contract_client.get_miner_collateral_balance(entity_hotkey)
                     if current_balance is None:
@@ -488,43 +499,40 @@ class EntityManager(ValidatorBroadcastBase):
                     logger.error(f"[ENTITY_MANAGER] Error verifying/slashing collateral for {entity_hotkey}: {e}")
                     return False, f"Error verifying collateral: {str(e)}"
 
+            # 3. Under the master lock again: record the role. Role fields are only written under the master lock
+            # (here, in sync_entity_data and in receive_entity_registration_update), so no entity lock is taken
             now_ms = TimeUtil.now_in_millis()
-
-            # Registration fee slashed - add the role to the registered entity
-            if existing_entity is not None:
-                with self._get_entity_lock(entity_hotkey):
-                    existing_entity.roles.append(role)
-                    if fee_waived:
-                        existing_entity.fee_waived_roles.append(role)
+            with self._entities_lock:
+                entity_data = self.entities.get(entity_hotkey)
+                is_new = entity_data is None
+                if is_new:
+                    entity_data = EntityData(
+                        entity_hotkey=entity_hotkey,
+                        subaccounts={},
+                        next_subaccount_id=0,
+                        registered_at_ms=now_ms,
+                        roles=[role],
+                        pem_take=pem_take if is_pem else None,
+                        pem_registered_at_ms=now_ms if is_pem else None,
+                        fee_waived_roles=[role] if fee_waived else []
+                    )
+                    self.entities[entity_hotkey] = entity_data
+                    # Create lock for this entity
+                    self._entity_locks.setdefault(entity_hotkey, threading.RLock())
+                else:
+                    if role not in entity_data.roles:
+                        entity_data.roles.append(role)
+                    if fee_waived and role not in entity_data.fee_waived_roles:
+                        entity_data.fee_waived_roles.append(role)
                     if is_pem:
-                        existing_entity.pem_take = pem_take
-                        existing_entity.pem_registered_at_ms = now_ms
+                        entity_data.pem_take = pem_take
+                        entity_data.pem_registered_at_ms = now_ms
                 self._write_entities_from_memory_to_disk()
-                logger.info(
-                    f"[ENTITY_MANAGER] Added role {role} to entity {entity_hotkey}, "
-                    f"slashed {registration_fee} theta"
-                )
-                return True, (f"Entity registered successfully as {role} - "
-                              + ("registration fee waived (whitelisted)" if fee_waived
-                                 else f"{registration_fee} theta registration fee slashed"))
+        finally:
+            with self._entities_lock:
+                self._registrations_in_progress.discard(entity_hotkey)
 
-            # Registration fee slashed - proceed with registration
-            entity_data = EntityData(
-                entity_hotkey=entity_hotkey,
-                subaccounts={},
-                next_subaccount_id=0,
-                registered_at_ms=now_ms,
-                roles=[role],
-                pem_take=pem_take if is_pem else None,
-                pem_registered_at_ms=now_ms if is_pem else None,
-                fee_waived_roles=[role] if fee_waived else []
-            )
-
-            self.entities[entity_hotkey] = entity_data
-            # Create lock for this entity
-            self._entity_locks[entity_hotkey] = threading.RLock()
-            self._write_entities_from_memory_to_disk()
-
+        if is_new:
             # Add entity hotkey to ENTITY bucket (4x dust weight)
             self._challenge_period_client.set_miner_bucket(
                 entity_hotkey,
@@ -532,13 +540,19 @@ class EntityManager(ValidatorBroadcastBase):
                 now_ms
             )
 
-            logger.info(
-                f"[ENTITY_MANAGER] Registered entity {entity_hotkey} as {role}, "
-                f"slashed {registration_fee} theta"
-            )
-            return True, (f"Entity registered successfully as {role} - "
-                          + ("registration fee waived (whitelisted)" if fee_waived
-                             else f"{registration_fee} theta registration fee slashed"))
+        # The other validators learn the entity and its roles from this broadcast; checkpoint sync is the backstop
+        try:
+            self.broadcast_entity_registration(entity_hotkey)
+        except Exception as e:
+            logger.error(f"[ENTITY_MANAGER] Failed to broadcast the registration of {entity_hotkey}: {e}")
+
+        logger.info(
+            f"[ENTITY_MANAGER] {'Registered entity' if is_new else 'Added role to entity'} {entity_hotkey} as {role}, "
+            f"slashed {registration_fee} theta"
+        )
+        return True, (f"Entity registered successfully as {role} - "
+                      + ("registration fee waived (whitelisted)" if fee_waived
+                         else f"{registration_fee} theta registration fee slashed"))
 
     # ==================== Entity Whitelist ====================
 
@@ -3107,6 +3121,90 @@ class EntityManager(ValidatorBroadcastBase):
         return entities
 
     # ==================== Validator Broadcast Methods ====================
+
+    # Fields an EntityRegistration broadcast carries: the entity's registration, not its subaccounts
+    ENTITY_REGISTRATION_FIELDS = ("entity_hotkey", "registered_at_ms", "roles", "pem_take", "pem_registered_at_ms",
+                                  "fee_waived_roles")
+
+    def broadcast_entity_registration(self, entity_hotkey: str):
+        """Broadcast an EntityRegistration synapse with the entity's roles to other validators, so they accept the
+        orders a permissionless entity miner relays without waiting for a checkpoint sync."""
+        with self._entities_lock:
+            entity_data = self.entities.get(entity_hotkey)
+            if entity_data is None:
+                return
+            data = {k: v for k, v in entity_data.model_dump().items() if k in self.ENTITY_REGISTRATION_FIELDS}
+
+        def create_synapse():
+            return template.protocol.EntityRegistration(entity_data=data)
+
+        self._broadcast_to_validators(
+            synapse_factory=create_synapse,
+            broadcast_name="EntityRegistration",
+            context={"entity_hotkey": entity_hotkey}
+        )
+
+    def receive_entity_registration_update(self, entity_data: dict, sender_hotkey: str = None) -> bool:
+        """
+        Process an incoming entity registration from the mothership: create the entity if it is unknown, otherwise
+        add the roles it does not have yet. As in sync_entity_data, roles are never removed and pem_take is only
+        filled when unset. Idempotent.
+
+        Args:
+            entity_data: entity_hotkey, registered_at_ms, roles, pem_take, pem_registered_at_ms, fee_waived_roles
+            sender_hotkey: The hotkey of the validator that sent this broadcast
+
+        Returns:
+            bool: True if successful, False otherwise
+        """
+        try:
+            if not self.verify_broadcast_sender(sender_hotkey, "EntityRegistration"):
+                return False
+
+            entity_hotkey = entity_data.get("entity_hotkey")
+            roles = entity_data.get("roles")
+            if (not isinstance(entity_hotkey, str) or not entity_hotkey or is_synthetic_hotkey(entity_hotkey)
+                    or not isinstance(roles, list) or not roles or not all(EntityRole.is_valid(r) for r in roles)):
+                logger.warning(f"[ENTITY_MANAGER] Invalid entity registration broadcast: {entity_data}")
+                return False
+            fee_waived_roles = [r for r in (entity_data.get("fee_waived_roles") or []) if EntityRole.is_valid(r)]
+            pem_take = entity_data.get("pem_take")
+            pem_registered_at_ms = entity_data.get("pem_registered_at_ms")
+
+            with self._entities_lock:
+                local_entity = self.entities.get(entity_hotkey)
+                is_new = local_entity is None
+                if is_new:
+                    self.entities[entity_hotkey] = EntityData(
+                        entity_hotkey=entity_hotkey,
+                        subaccounts={},
+                        next_subaccount_id=0,
+                        registered_at_ms=entity_data.get("registered_at_ms") or TimeUtil.now_in_millis(),
+                        roles=list(dict.fromkeys(roles)),
+                        pem_take=pem_take,
+                        pem_registered_at_ms=pem_registered_at_ms,
+                        fee_waived_roles=list(dict.fromkeys(fee_waived_roles))
+                    )
+                    self._entity_locks.setdefault(entity_hotkey, threading.RLock())
+                else:
+                    for role in roles:
+                        if role not in local_entity.roles:
+                            local_entity.roles.append(role)
+                    for role in fee_waived_roles:
+                        if role not in local_entity.fee_waived_roles:
+                            local_entity.fee_waived_roles.append(role)
+                    if pem_take is not None and local_entity.pem_take is None:
+                        local_entity.pem_take = pem_take
+                        local_entity.pem_registered_at_ms = pem_registered_at_ms
+                self._write_entities_from_memory_to_disk()
+
+            if is_new:
+                self._challenge_period_client.set_miner_bucket(entity_hotkey, MinerBucket.ENTITY, TimeUtil.now_in_millis())
+            logger.info(f"[ENTITY_MANAGER] Entity registration from broadcast: {entity_hotkey} roles {roles}")
+            return True
+        except Exception as e:
+            logger.error(f"[ENTITY_MANAGER] Error processing entity registration broadcast: {e}")
+            return False
 
     def broadcast_subaccount_registration(self, entity_hotkey: str, subaccount_info: SubaccountInfo):
         """Broadcast SubaccountRegistration synapse to other validators."""

@@ -637,6 +637,7 @@ class Validator(ValidatorBase):
 
         relay_hotkey = None
         envelope_claim = None
+        envelope_signed_ms = None
         if synapse.origin_payload is not None or synapse.origin_signature is not None:
             # A permissionless entity miner relaying an order its trader signed (docs/pem_envelope.md). The order
             # is processed as the trader's and records the relay. Checked before the rate limit, so a relay can't
@@ -694,6 +695,19 @@ class Validator(ValidatorBase):
             # One use per signed payload, for every execution type: LIMIT_CANCEL, LIMIT_EDIT and FLAT_ALL name
             # their target in order_uuid, so the uuid alone can't tell a replay from a new instruction
             envelope_claim = "envelope:" + hashlib.sha256(synapse.origin_payload.encode("utf-8")).hexdigest()
+            envelope_signed_ms = envelope.timestamp_ms
+
+            # Refuse a payload or order uuid already known to be used before the rate limit below, so resending a
+            # used envelope can't spend the trader's limit. The claims further down stay the authoritative check
+            execution_type = str(envelope.signal.get("execution_type", "MARKET")).upper()
+            if self.uuid_tracker.exists(envelope_claim) or (
+                    execution_type not in ("LIMIT_CANCEL", "LIMIT_EDIT", "FLAT_ALL")
+                    and self.uuid_tracker.exists(order_uuid)):
+                synapse.successfully_processed = False
+                synapse.should_retry = False
+                synapse.error_message = "This signed order has already been received. The trader must sign a new order."
+                logger.info(f"Rejected relayed order from {relay_hotkey} for {miner_hotkey}: {synapse.error_message}")
+                return synapse
 
         # For entity miners: construct synthetic hotkey if subaccount_id provided
         elif subaccount_id is not None:
@@ -766,13 +780,25 @@ class Validator(ValidatorBase):
             error_message = ""
             order_exc = None
             # A relayed order's signed payload is claimed the same way: confirmed once applied, released if the
-            # apply fails so the relay's retry of the same payload can re-claim it.
-            if envelope_claim is not None and not self.uuid_tracker.check_and_add(envelope_claim):
-                synapse.successfully_processed = False
-                synapse.should_retry = False
-                synapse.error_message = "This signed order has already been received. The trader must sign a new order."
-                logger.error(f"{synapse.error_message} {miner_hotkey} relayed by {relay_hotkey}")
-                return synapse
+            # apply fails so the relay's retry of the same payload can re-claim it. Unlike order uuids the claim
+            # fails closed, and a payload signed before the claim store started is refused, as its claims were lost
+            if envelope_claim is not None:
+                try:
+                    envelope_claimed = self.uuid_tracker.check_and_add(
+                        envelope_claim, fail_open=False, not_before_ms=envelope_signed_ms)
+                except Exception as claim_err:
+                    synapse.successfully_processed = False
+                    synapse.should_retry = True
+                    synapse.error_message = "Could not check whether this signed order was already received. Please try again shortly."
+                    logger.error(f"Envelope claim failed for {miner_hotkey} relayed by {relay_hotkey}: {claim_err}")
+                    return synapse
+                if not envelope_claimed:
+                    synapse.successfully_processed = False
+                    synapse.should_retry = False
+                    synapse.error_message = ("This signed order has already been received, or was signed before the "
+                                             "validator restarted. The trader must sign a new order.")
+                    logger.error(f"{synapse.error_message} {miner_hotkey} relayed by {relay_hotkey}")
+                    return synapse
             # Claim the uuid BEFORE applying so a duplicate can't double-apply; released below if the
             # apply fails (so a transient-error retry can re-claim) or the result is non-trackable.
             if should_dedup and not self.uuid_tracker.check_and_add(order_uuid):

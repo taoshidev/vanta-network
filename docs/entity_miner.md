@@ -1031,13 +1031,16 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
+  "role": "entity_miner",
+  "nonce": "a-single-use-string",
+  "timestamp": 1795000000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is produced by signing `{"entity_coldkey": "...", "entity_hotkey": "..."}` (JSON, sorted keys) with the coldkey.
+The signature is produced by signing `{"entity_coldkey", "entity_hotkey", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey. `nonce` and `timestamp` make each request single use.
 
-To register the permissionless entity miner role, add `"role": "permissionless_entity_miner"` and `"pem_take": 0.1` (at least 0.1, below 1). `role` defaults to `"entity_miner"`; `pem_take` is refused for that role. Both are added to the signed payload when sent, so a request without them signs the field set above.
+To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.1` (at least 0.1, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
 
 #### POST /entity/create-subaccount
 
