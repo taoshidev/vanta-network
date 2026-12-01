@@ -198,18 +198,17 @@ class TestPemOrderRouting(unittest.TestCase):
                 payload, signature = self._envelope(signal=signal, order_uuid=order_uuid)
                 self.assertTrue(self._send(payload, signature).successfully_processed)
                 calls = self.process.call_count
-                # Re-sent as is, and with a fresh signature over the same payload. A MARKET resend is caught
-                # by its order uuid first ("already been processed"); the others only by the payload claim
-                expected = "already been processed" if signal["execution_type"] == "MARKET" else "already been received"
+                # Re-sent as is, and with a fresh signature over the same payload
                 for s in (signature, sign_payload(payload, TRADER)):
                     synapse = self._send(payload, s)
                     self.assertFalse(synapse.successfully_processed)
-                    self.assertIn(expected, synapse.error_message)
+                    self.assertIn("already been received", synapse.error_message)
                 self.assertEqual(self.process.call_count, calls)
 
     def test_a_new_flat_all_of_all_is_a_new_payload(self):
-        first = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL", timestamp_ms=TimeUtil.now_in_millis() - 1)
-        second = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL")
+        now = TimeUtil.now_in_millis()
+        first = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL", timestamp_ms=now)
+        second = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL", timestamp_ms=now + 1)
         self.assertTrue(self._send(*first).successfully_processed)
         self.assertTrue(self._send(*second).successfully_processed)
         self.assertEqual(self.process.call_count, 2)
@@ -229,8 +228,57 @@ class TestPemOrderRouting(unittest.TestCase):
         second, signature = self._envelope(order_uuid="dup", timestamp_ms=TimeUtil.now_in_millis() + 1)
         synapse = self._send(second, signature)
         self.assertFalse(synapse.successfully_processed)
-        self.assertIn("already been processed", synapse.error_message)
+        self.assertIn("already been received", synapse.error_message)
         self.assertFalse(self.validator.uuid_tracker.exists("envelope:" + hashlib.sha256(second.encode()).hexdigest()))
+
+
+    def test_resending_a_used_envelope_does_not_spend_the_traders_rate_limit(self):
+        payload, signature = self._envelope(order_uuid="once")
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+        for _ in range(self.validator.order_rate_limiter.max_requests_per_window + 5):
+            synapse = self._send(payload, signature)
+            self.assertIn("already been received", synapse.error_message)
+        # The trader's own direct order, and a new order through the relay, still go through
+        self.assertTrue(self._send(signal=MARKET, sender=TRADER, miner_order_uuid="direct").successfully_processed)
+        payload, signature = self._envelope(order_uuid="next")
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+
+    def test_a_used_order_uuid_does_not_spend_the_traders_rate_limit(self):
+        payload, signature = self._envelope(order_uuid="taken")
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+        for i in range(self.validator.order_rate_limiter.max_requests_per_window + 5):
+            payload, signature = self._envelope(order_uuid="taken", timestamp_ms=TimeUtil.now_in_millis() + i + 1)
+            self.assertIn("already been received", self._send(payload, signature).error_message)
+        payload, signature = self._envelope(order_uuid="fresh")
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+
+    # ==================== The claim fails closed ====================
+
+    def test_an_unreachable_claim_store_asks_for_a_retry(self):
+        real_check_and_add = self.validator.uuid_tracker.check_and_add
+
+        def check_and_add(uuid, fail_open=True, not_before_ms=None):
+            if not fail_open:
+                raise ConnectionRefusedError("dedup server down")
+            return real_check_and_add(uuid)
+
+        self.validator.uuid_tracker.check_and_add = check_and_add
+        payload, signature = self._envelope()
+        synapse = self._send(payload, signature)
+        self.assertFalse(synapse.successfully_processed)
+        self.assertTrue(synapse.should_retry)
+        self.assertIn("try again", synapse.error_message)
+        self.process.assert_not_called()
+
+    def test_an_envelope_signed_before_a_restart_is_refused(self):
+        payload, signature = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL")
+        # The claim store started after the trader signed, so a claim made before the restart could be lost
+        self.validator.uuid_tracker.claims_since_ms = TimeUtil.now_in_millis() + 1_000
+        synapse = self._send(payload, signature)
+        self.assertFalse(synapse.successfully_processed)
+        self.assertFalse(synapse.should_retry)
+        self.assertIn("signed before the validator restarted", synapse.error_message)
+        self.process.assert_not_called()
 
 
 if __name__ == "__main__":

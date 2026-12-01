@@ -1035,17 +1035,16 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
-  "nonce": "<single_use_string>",
-  "timestamp": 1733300000000,
+  "role": "entity_miner",
+  "nonce": "a-single-use-string",
+  "timestamp": 1795000000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is produced by signing `{"action": "entity_register", "entity_coldkey": "...", "entity_hotkey": "...", "nonce": "...", "timestamp": ...}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body.
+The signature is produced by signing `{"entity_coldkey", "entity_hotkey", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey. `nonce` and `timestamp` make each request single use.
 
-Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window; a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 naming vanta-cli >= 3.3.0. vanta-cli 3.3.0 and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
-
-To register the permissionless entity miner role, add `"role": "permissionless_entity_miner"` and `"pem_take": 0.1` (at least 0.1, below 1). `role` defaults to `"entity_miner"`; `pem_take` is refused for that role. Both are added to the signed payload when sent, so a request without them signs the field set above.
+To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.1` (at least 0.1, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
 
 #### POST /entity/create-subaccount
 

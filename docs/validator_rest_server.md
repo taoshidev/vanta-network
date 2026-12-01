@@ -1339,17 +1339,22 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "entity_hotkey": "<hotkey_ss58>",
   "role": "permissionless_entity_miner",
   "pem_take": 0.1,
+  "nonce": "a-single-use-string",
+  "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
-  "version": "3.3.0"
+  "version": "3.4.0"
 }
 ```
 
 **Parameters:**
 - `entity_coldkey` (string, required): The coldkey that owns `entity_hotkey` on chain
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
-- `role` (string, optional): `entity_miner` (default) or `permissionless_entity_miner`
+- `role` (string, required): `entity_miner` or `permissionless_entity_miner`
 - `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.1) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
-- `signature` (string, required): The coldkey's signature, hex, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, and `role` and `pem_take` when the request carries them. A request without them signs the same message as before roles existed
+- `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed
+- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
+
+`role` is always signed. That keeps this message apart from [Request Entity API Key](#request-entity-api-key)'s, which signs `entity_coldkey`, `entity_hotkey`, `nonce` and `timestamp` only, so neither request verifies on the other endpoint. Every coldkey-signed endpoint signs a field set no other endpoint signs. Clients from before nonces were required get `Missing required field: nonce` (400); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 
 **Response:**
@@ -1419,13 +1424,13 @@ Returns (or creates) the validator API key for a registered entity. This key gra
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
-  "nonce": "<single_use_string>",
-  "timestamp": 1733300000000,
+  "nonce": "a-single-use-string",
+  "timestamp": 1795000000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is produced by signing the sorted JSON of `{action: "request_api_key", entity_coldkey, entity_hotkey, nonce, timestamp}` with the coldkey; the `action` is signed but not sent (see [Signed Coldkey Requests](#signed-coldkey-requests)).
+The signature is the coldkey's, hex without `0x`, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, `nonce` and `timestamp`. `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce or a timestamp outside the window is a 401.
 
 **Response (200):**
 ```json

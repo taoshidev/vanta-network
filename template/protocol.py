@@ -108,6 +108,15 @@ class SubaccountRegistration(bt.Synapse):
     computed_body_hash: str = Field("", title="Computed Body Hash", frozen=False)
 SubaccountRegistration.required_hash_fields = ["subaccount_data"]
 
+class EntityRegistration(bt.Synapse):
+    # The mothership's record of an entity's registration: entity_hotkey, registered_at_ms, roles, pem_take,
+    # pem_registered_at_ms, fee_waived_roles
+    entity_data: typing.Dict = Field(default_factory=dict, title="Entity Registration Data", frozen=False, max_length=4096)
+    successfully_processed: bool = Field(False, title="Successfully Processed", frozen=False)
+    error_message: str = Field("", title="Error Message", frozen=False, max_length=4096)
+    computed_body_hash: str = Field("", title="Computed Body Hash", frozen=False)
+EntityRegistration.required_hash_fields = ["entity_data"]
+
 class EntityEndpointUpdate(bt.Synapse):
     endpoint_data: typing.Dict = Field(default_factory=dict, title="Entity Endpoint Update Data", frozen=False, max_length=4096)
     successfully_processed: bool = Field(False, title="Successfully Processed", frozen=False)

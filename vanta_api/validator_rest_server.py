@@ -2961,14 +2961,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "timestamp": 1700000000000,
             "role": "permissionless_entity_miner",
             "pem_take": 0.2,
-            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, nonce, timestamp, and role and pem_take when sent}, sort_keys=True)>"
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when sent}, sort_keys=True)>"
           }'
 
-        role is an EntityRole value and defaults to entity_miner when omitted. pem_take, the profit
+        role is an EntityRole value and is required. pem_take, the profit
         share of a permissionless entity miner (at least ValiConfig.PEM_MIN_TAKE, below 1), is required
         for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
-        the action, entity_coldkey, entity_hotkey, nonce and timestamp, and role and pem_take when the request
-        carries them.
+        the action (entity_register, signed but not sent), entity_coldkey, entity_hotkey, role, nonce, timestamp, and
+        pem_take when the request carries it. nonce and timestamp are single use within the NonceManager window.
 
         A success carries the entity's tier 200 API key as api_key, the one POST /request-api-key returns (the
         same key on every call). If the key could not be issued, api_key is null, api_key_error says so, and the
@@ -2998,14 +3000,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
                     return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
-            role = data.get('role', EntityRole.ENTITY_MINER.value)
+            role = data['role']
             pem_take = data.get('pem_take')
 
             if not EntityRole.is_valid(role):
@@ -3018,8 +3020,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             elif pem_take is not None:
                 return jsonify({'error': f'pem_take only applies to the {EntityRole.PERMISSIONLESS_ENTITY_MINER.value} role'}), 400
 
-            # Verify signature over the action, the keys, a nonce and a timestamp, and role and pem_take when sent,
-            # so a request without them verifies against the same message as before roles existed
+            # Verify signature over the action, the keys, the role, a nonce and a timestamp, and pem_take when sent
             try:
                 keypair = Keypair(ss58_address=entity_coldkey)
                 Keypair(ss58_address=entity_hotkey)
@@ -3032,11 +3033,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "action": "entity_register",
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "role": role,
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }
-            if 'role' in data:
-                signed_fields['role'] = role
             if 'pem_take' in data:
                 signed_fields['pem_take'] = pem_take
             message = json.dumps(signed_fields, sort_keys=True).encode('utf-8')

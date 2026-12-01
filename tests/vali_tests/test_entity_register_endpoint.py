@@ -1,22 +1,26 @@
 """
 POST /entity/register on the validator REST server, against the real Flask handler with the entity client
-mocked: the requests the CLI signs for each role, the request signed before roles existed, role and take
-validation, that role and take are covered by the coldkey signature, and the entity API key a success returns
-(the same one POST /request-api-key issues, created once even under concurrent requests).
+mocked: the requests the CLI signs for each role, role and take validation, that role, take, nonce and timestamp
+are covered by the coldkey signature, that each request is single use and neither it nor a /request-api-key
+request verifies on the other endpoint, and the entity API key a success returns (the same one POST
+/request-api-key issues, created once even under concurrent requests).
 """
 import json
 import os
 import shutil
 import tempfile
 import unittest
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 from bittensor_wallet import Keypair
 from flask import Flask
 
+from time_util.time_util import TimeUtil
 from vali_objects.enums.entity_role_enum import EntityRole
 from vali_objects.vali_config import ValiConfig
+from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 from vanta_cli.src.commands.entity import registration_request
 
@@ -34,6 +38,7 @@ def _client(api_keys_file):
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
     server.api_keys_file = api_keys_file
     server.api_key_to_alias = {}
+    server.nonce_manager = NonceManager()
     app = Flask(__name__)
     app.config['TESTING'] = True
     app.route("/entity/register", methods=["POST"])(server.register_entity)
@@ -65,8 +70,14 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         body.update(tampered)
         return body
 
-    def _base(self):
-        return {"entity_coldkey": self.coldkey.ss58_address, "entity_hotkey": self.hotkey.ss58_address}
+    def _keys(self):
+        """The fields /request-api-key signs: the keys, plus a fresh nonce and timestamp."""
+        return {"entity_coldkey": self.coldkey.ss58_address, "entity_hotkey": self.hotkey.ss58_address,
+                "nonce": uuid.uuid4().hex, "timestamp": TimeUtil.now_in_millis()}
+
+    def _base(self, role=EM):
+        """The fields a registration signs."""
+        return {**self._keys(), "role": role}
 
     def _post(self, body):
         response = self.client.post("/entity/register", json=body)
@@ -74,7 +85,8 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_the_entity_miner_request_the_cli_signs_is_accepted(self):
         payload = {**registration_request(self.coldkey, self.hotkey.ss58_address), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertNotIn("role", payload)
+        self.assertEqual(payload["role"], EM)
+        self.assertNotIn("pem_take", payload)
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
         self.assertEqual(reply["role"], EM)
@@ -88,19 +100,64 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.assertEqual(reply["role"], PEM)
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=PEM, pem_take=0.1)
 
-    def test_an_explicit_entity_miner_role_is_accepted_when_signed(self):
-        status, reply = self._post(self._signed({**self._base(), "role": EM}))
+    def test_an_entity_miner_registration_is_accepted_when_signed(self):
+        status, reply = self._post(self._signed(self._base()))
         self.assertEqual(status, 200, reply)
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=EM, pem_take=None)
 
+    def test_missing_fields_are_400(self):
+        for field in ("entity_coldkey", "entity_hotkey", "role", "nonce", "timestamp", "signature"):
+            with self.subTest(field=field):
+                body = self._signed(self._base())
+                del body[field]
+                status, reply = self._post(body)
+                self.assertEqual(status, 400, reply)
+                self.assertIn(field, reply["error"])
+        self.register.assert_not_called()
+
+    def test_a_request_is_single_use_and_fresh(self):
+        body = self._signed(self._base())
+        self.assertEqual(self._post(body)[0], 200)
+        status, reply = self._post(body)
+        self.assertEqual(status, 401, reply)
+        self.assertIn("Nonce already used", reply["error"])
+        stale = self._signed({**self._base(), "timestamp": TimeUtil.now_in_millis() - 10 * 60 * 1000})
+        status, reply = self._post(stale)
+        self.assertEqual(status, 401, reply)
+        self.assertIn("expired", reply["error"])
+        self.assertEqual(self.register.call_count, 1)
+
+    def test_nonce_and_timestamp_are_signed(self):
+        for field in ("nonce", "timestamp"):
+            with self.subTest(tampered=field):
+                fields = self._base()
+                changed = "another-nonce" if field == "nonce" else fields["timestamp"] + 1
+                status, reply = self._post(self._signed(fields, **{field: changed}))
+                self.assertEqual(status, 401, reply)
+        self.register.assert_not_called()
+
+    def test_an_api_key_request_does_not_verify_as_a_registration(self):
+        # A /request-api-key body signs no role. Sent to /entity/register with a role added, or without one
+        api_key_body = self._api_key_request()
+        status, reply = self._post({**api_key_body, "role": EM, "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION})
+        self.assertEqual(status, 401, reply)
+        status, reply = self._post({**api_key_body, "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION})
+        self.assertEqual(status, 400, reply)
+        self.register.assert_not_called()
+
+    def test_a_registration_does_not_verify_as_an_api_key_request(self):
+        registration = self._signed(self._base())
+        response = self.client.post("/request-api-key", json={k: v for k, v in registration.items() if k != "role"})
+        self.assertEqual(response.status_code, 401, response.get_json())
+
     def test_role_and_take_must_be_signed(self):
         for body in (
-            # Signed without a role, sent with one
+            # Signed as an entity miner, sent as a permissionless entity miner
             self._signed(self._base(), role=PEM, pem_take=0.1),
             # Signed at one take, sent at another
-            self._signed({**self._base(), "role": PEM, "pem_take": 0.5}, pem_take=0.1),
+            self._signed({**self._base(PEM), "pem_take": 0.5}, pem_take=0.1),
             # Signed as a permissionless entity miner, sent as an entity miner
-            self._signed({**self._base(), "role": PEM, "pem_take": 0.1}, role=EM, pem_take=None),
+            self._signed({**self._base(PEM), "pem_take": 0.1}, role=EM, pem_take=None),
         ):
             with self.subTest(body=body):
                 if body.get("pem_take") is None:
@@ -116,7 +173,6 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
             {"role": PEM, "pem_take": "0.1"},
             {"role": PEM, "pem_take": True},
             {"role": EM, "pem_take": 0.1},
-            {"pem_take": 0.1},
         ):
             with self.subTest(fields=fields):
                 status, reply = self._post(self._signed({**self._base(), **fields}))
@@ -126,25 +182,39 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_a_coldkey_that_does_not_own_the_hotkey_is_refused(self):
         self.server._verify_coldkey_owns_hotkey.return_value = False
-        status, reply = self._post(self._signed({**self._base(), "role": PEM, "pem_take": 0.1}))
+        status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))
         self.assertEqual(status, 403, reply)
         self.register.assert_not_called()
 
     def test_a_refusal_from_the_entity_manager_is_400(self):
         self.register.return_value = (False, "pem_take must be at least 0.1 and below 1, got 0.05")
-        status, reply = self._post(self._signed({**self._base(), "role": PEM, "pem_take": 0.05}))
+        status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.05}))
         self.assertEqual(status, 400)
         self.assertIn("pem_take", reply["error"])
 
     # ==================== The entity API key ====================
 
     def _api_key_request(self):
-        fields = self._base()
+        fields = self._keys()
         message = json.dumps(fields, sort_keys=True).encode("utf-8")
         return {**fields, "signature": self.coldkey.sign(message).hex()}
 
+    def test_request_api_key_is_single_use_and_needs_a_nonce(self):
+        body = self._api_key_request()
+        self.assertEqual(self.client.post("/request-api-key", json=body).status_code, 200)
+        response = self.client.post("/request-api-key", json=body)
+        self.assertEqual(response.status_code, 401, response.get_json())
+        self.assertIn("Nonce already used", response.get_json()["error"])
+        for field in ("nonce", "timestamp"):
+            with self.subTest(missing=field):
+                body = self._api_key_request()
+                del body[field]
+                response = self.client.post("/request-api-key", json=body)
+                self.assertEqual(response.status_code, 400)
+                self.assertIn(field, response.get_json()["error"])
+
     def test_a_success_returns_the_entity_api_key(self):
-        code, reply = self._post(self._signed({**self._base(), "role": PEM, "pem_take": 0.1}))
+        code, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))
         self.assertEqual(code, 200, reply)
         self.assertTrue(reply["api_key"])
         stored = self._stored_keys()[self.hotkey.ss58_address]
@@ -152,7 +222,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.assertEqual(stored["tier"], ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
 
     def test_every_registration_and_request_api_key_return_the_same_key(self):
-        first = self._post(self._signed({**self._base(), "role": PEM, "pem_take": 0.1}))[1]["api_key"]
+        first = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))[1]["api_key"]
         # Adding the other role, before the alias map has reloaded the file
         second = self._post(self._signed(self._base()))[1]["api_key"]
         response = self.client.post("/request-api-key", json=self._api_key_request())
@@ -169,7 +239,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_a_key_that_cannot_be_issued_leaves_the_registration_standing(self):
         with patch("vanta_api.validator_rest_server.ValiBkpUtils.write_file", side_effect=OSError("disk full")):
-            code, reply = self._post(self._signed({**self._base(), "role": PEM, "pem_take": 0.1}))
+            code, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))
         self.assertEqual(code, 200, reply)
         self.assertEqual(reply["status"], "success")
         self.assertIsNone(reply["api_key"])
