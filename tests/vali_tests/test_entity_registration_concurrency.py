@@ -54,6 +54,8 @@ class TestEntityRegistrationConcurrency(TestBase):
         self.manager._miner_account_client = MagicMock()
         self.manager._miner_account_client.get_standard_account.return_value = None
         self.manager._challenge_period_client = MagicMock()
+        self.manager._entity_collateral_client = MagicMock()
+        self.manager._entity_collateral_client.get_entity_collateral_headroom.return_value = 5_000.0
         self.manager.broadcast_entity_registration = MagicMock()
         self.slash_started = threading.Event()
 

@@ -281,5 +281,45 @@ class TestPemOrderRouting(unittest.TestCase):
         self.process.assert_not_called()
 
 
+    # ==================== Bracket uuids are the same on every validator ====================
+
+    def _brackets_processed(self, payload, signature):
+        self.process.reset_mock()
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+        return [b["order_uuid"] for b in self.process.call_args.kwargs["signal"].bracket_orders]
+
+    def test_a_relayed_brackets_missing_uuid_is_derived_from_the_payload(self):
+        # Another validator, started before the trader signs, receives the same envelope
+        other = TestPemOrderRouting(methodName="setUp")
+        other.setUp()
+        edit = {"execution_type": "LIMIT_EDIT", "trade_pair": "BTCUSDC", "leverage": 0.1,
+                "bracket_orders": [{"stop_loss": 90000.0}, {"order_uuid": "signed-uuid", "take_profit": 99000.0}]}
+        payload, signature = self._envelope(signal=edit, order_uuid="the-edited-order")
+        first = self._brackets_processed(payload, signature)
+        payload_hash = hashlib.sha256(payload.encode()).hexdigest()
+        self.assertEqual(first, [f"{payload_hash[:16]}-bracket-0", "signed-uuid"])
+        self.assertEqual(other._brackets_processed(payload, signature), first)
+
+    def test_a_new_edit_gets_new_bracket_uuids(self):
+        edit = {"execution_type": "LIMIT_EDIT", "trade_pair": "BTCUSDC", "leverage": 0.1,
+                "bracket_orders": [{"stop_loss": 90000.0}]}
+        now = TimeUtil.now_in_millis()
+        first = self._brackets_processed(*self._envelope(signal=edit, order_uuid="the-edited-order", timestamp_ms=now))
+        second = self._brackets_processed(*self._envelope(signal=edit, order_uuid="the-edited-order", timestamp_ms=now + 1))
+        self.assertNotEqual(first, second)
+
+    def test_a_top_level_stop_loss_gets_a_derived_uuid(self):
+        market = {**MARKET, "stop_loss": 90000.0}
+        payload, signature = self._envelope(signal=market)
+        payload_hash = hashlib.sha256(payload.encode()).hexdigest()
+        self.assertEqual(self._brackets_processed(payload, signature), [f"{payload_hash[:16]}-bracket-0"])
+
+    def test_a_miners_own_order_keeps_its_bracket_uuids(self):
+        synapse = self._send(signal={**MARKET, "bracket_orders": [{"order_uuid": "mine", "stop_loss": 90000.0}]},
+                             sender=TRADER, miner_order_uuid="direct-bracket")
+        self.assertTrue(synapse.successfully_processed, synapse.error_message)
+        self.assertEqual([b["order_uuid"] for b in self.process.call_args.kwargs["signal"].bracket_orders], ["mine"])
+
+
 if __name__ == "__main__":
     unittest.main()
