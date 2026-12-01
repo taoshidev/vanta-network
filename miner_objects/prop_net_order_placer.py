@@ -292,7 +292,9 @@ class PropNetOrderPlacer:
         Send order to mothership (await response) and other validators (fire-and-forget).
         Only retries on network connection failures or transient errors from mothership.
 
-        Returns: {success: bool, order_json: str, error_message: str}
+        Returns: {success: bool, order_json: str, error_message: str, retryable: bool}. retryable is True when the
+        mothership could not be reached or kept asking for a retry: the order may or may not be live, unlike a
+        rejection.
         """
         if self.running_unit_tests:
             return self._send_order_test_mode(synapse)
@@ -319,7 +321,8 @@ class PropNetOrderPlacer:
 
                     # Mothership rejected -- check should_retry
                     if not response.should_retry:
-                        return {"success": False, "order_json": "", "error_message": response.error_message}
+                        return {"success": False, "order_json": "", "error_message": response.error_message,
+                                "retryable": False}
 
                     # should_retry=True but failed -- transient issue, retry with delay
                     logger.warning(f"Mothership retryable error (attempt {attempt + 1}): {response.error_message}")
@@ -331,7 +334,7 @@ class PropNetOrderPlacer:
                     if attempt < self.MAX_NETWORK_RETRIES - 1:
                         await asyncio.sleep(self.NETWORK_RETRY_DELAY_SECONDS)
 
-            return {"success": False, "order_json": "", "error_message": CONNECTION_ERROR_MSG}
+            return {"success": False, "order_json": "", "error_message": CONNECTION_ERROR_MSG, "retryable": True}
         finally:
             await dendrite.aclose_session()
 
@@ -440,7 +443,8 @@ class PropNetOrderPlacer:
                     "order_json": None,
                     "error_message": CONNECTION_ERROR_MSG,
                     "processing_time": time.time() - start_time,
-                    "message": CONNECTION_ERROR_MSG
+                    "message": CONNECTION_ERROR_MSG,
+                    "retryable": True
                 }
 
             # Thread-safe UUID check
@@ -497,7 +501,8 @@ class PropNetOrderPlacer:
                 "order_json": result["order_json"] or None,
                 "error_message": result["error_message"],
                 "processing_time": processing_time,
-                "message": message
+                "message": message,
+                "retryable": bool(result.get("retryable"))
             }
 
         except Exception as e:
@@ -518,7 +523,8 @@ class PropNetOrderPlacer:
                 "order_json": None,
                 "error_message": str(e),
                 "processing_time": time.time() - start_time,
-                "message": f"Internal error: {str(e)}"
+                "message": f"Internal error: {str(e)}",
+                "retryable": True
             }
 
     def _query_validators_sync(self, axons, send_signal_request):

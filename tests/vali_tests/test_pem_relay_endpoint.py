@@ -18,6 +18,7 @@ from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.vali_config import ValiConfig, TradePair
 from vali_objects.vali_dataclasses.order_signal import Signal
 from vanta_api.entity_miner_rest_server import EntityMinerRestServer
+from vanta_api.miner_rest_server import MinerRestServer
 
 TRADER = Keypair.create_from_uri("//Alice")
 PEM = Keypair.create_from_uri("//Bob")
@@ -85,6 +86,13 @@ class TestPemSubmitOrderEndpoint(unittest.TestCase):
         code, reply = self._post(self._envelope())
         self.assertEqual(code, 400)
         self.assertEqual(reply["error_message"], "Miner has been eliminated")
+
+    def test_an_order_that_could_not_be_confirmed_is_503(self):
+        self.relay.return_value = {**RELAYED, "success": False, "retryable": True,
+                                   "error_message": "Failed to connect to Vanta Network, please try again soon"}
+        code, reply = self._post(self._envelope())
+        self.assertEqual(code, 503)
+        self.assertTrue(reply["retryable"])
 
     def test_an_error_while_relaying_is_500(self):
         self.relay.side_effect = RuntimeError("no validators")
@@ -181,6 +189,53 @@ class TestOrderPlacerCarriesTheEnvelope(unittest.TestCase):
         self.assertIsNone(synapse.origin_payload)
         self.assertIsNone(synapse.origin_signature)
         self.assertEqual(synapse.signal["order_type"], "LONG")
+
+    def test_an_unreachable_network_is_retryable(self):
+        async def unreachable(synapse, mothership_axon, other_axons):
+            return {"success": False, "order_json": "", "error_message": "Failed to connect", "retryable": True}
+
+        with patch.object(self.placer, "_send_order", side_effect=unreachable):
+            result = self.placer.process_a_signal_for_rest("order-3", Signal(**MARKET))
+        self.assertFalse(result["success"])
+        self.assertTrue(result["retryable"])
+
+    def test_a_rejection_is_not_retryable(self):
+        async def rejected(synapse, mothership_axon, other_axons):
+            return {"success": False, "order_json": "", "error_message": "Miner has been eliminated", "retryable": False}
+
+        with patch.object(self.placer, "_send_order", side_effect=rejected):
+            result = self.placer.process_a_signal_for_rest("order-4", Signal(**MARKET))
+        self.assertFalse(result["retryable"])
+
+    def test_a_failure_while_sending_is_retryable(self):
+        with patch.object(self.placer, "_send_order", side_effect=RuntimeError("dendrite crashed")):
+            result = self.placer.process_a_signal_for_rest("order-5", Signal(**MARKET))
+        self.assertFalse(result["success"])
+        self.assertTrue(result["retryable"])
+
+
+class TestSubmitOrderStatus(unittest.TestCase):
+    """/api/submit-order maps the placer's result to a status the same way."""
+
+    def setUp(self):
+        server = object.__new__(MinerRestServer)
+        server.order_placer = MagicMock()
+        server.is_valid_api_key = lambda key: key == API_KEY
+        app = Flask(__name__)
+        app.config['TESTING'] = True
+        app.route("/api/submit-order", methods=["POST"])(server.submit_order_endpoint)
+        self.server, self.client = server, app.test_client()
+
+    def _status(self, result):
+        self.server.order_placer.process_a_signal_for_rest.return_value = result
+        body = {"execution_type": "MARKET", "trade_pair": "BTCUSDC", "order_type": "LONG", "leverage": 0.1}
+        return self.client.post("/api/submit-order", json=body, headers={"Authorization": API_KEY}).status_code
+
+    def test_success_rejection_and_unconfirmed(self):
+        self.assertEqual(self._status({**RELAYED}), 200)
+        self.assertEqual(self._status({**RELAYED, "success": False, "retryable": False}), 400)
+        self.assertEqual(self._status({**RELAYED, "success": False, "retryable": True}), 503)
+        self.assertEqual(self._status({**RELAYED, "success": False}), 400)
 
 
 if __name__ == "__main__":

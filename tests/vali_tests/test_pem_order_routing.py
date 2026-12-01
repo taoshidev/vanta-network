@@ -46,6 +46,9 @@ class TestPemOrderRouting(unittest.TestCase):
         v.entity_client.is_permissionless_entity_miner.side_effect = lambda hk: hk in self.pems
         v.order_rate_limiter = RateLimiter()
         v.position_inspector_rate_limiter = RateLimiter()
+        v.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
+                                           rate_limit_window_duration_seconds=60)
+        v._not_relay_until_ms = {}
         v.order_sync = Mock()
         v.order_sync.is_sync_waiting.return_value = False
         v.order_sync.begin_order.side_effect = lambda: contextlib.nullcontext(SimpleNamespace(rejected=False))
@@ -319,6 +322,41 @@ class TestPemOrderRouting(unittest.TestCase):
                              sender=TRADER, miner_order_uuid="direct-bracket")
         self.assertTrue(synapse.successfully_processed, synapse.error_message)
         self.assertEqual([b["order_uuid"] for b in self.process.call_args.kwargs["signal"].bracket_orders], ["mine"])
+
+    # ==================== The sender's own budget ====================
+
+    def test_a_sender_without_the_role_is_refused_without_another_lookup(self):
+        payload, signature = self._envelope(relay=OTHER_PEM)
+        lookups = self.validator.entity_client.is_permissionless_entity_miner
+        for _ in range(5):
+            synapse = self._send(payload, signature, sender=OTHER_PEM)
+            self.assertIn("not registered as a permissionless_entity_miner", synapse.error_message)
+        self.assertEqual(lookups.call_count, 1)
+
+        # Once the cache entry lapses the role is looked up again, so a sender that registered since is accepted
+        self.pems.add(OTHER_PEM.ss58_address)
+        self.validator._not_relay_until_ms[OTHER_PEM.ss58_address] = TimeUtil.now_in_millis() - 1
+        self.assertTrue(self._send(payload, signature, sender=OTHER_PEM).successfully_processed)
+        self.assertEqual(lookups.call_count, 2)
+
+    def test_relayed_orders_are_limited_per_sender_before_verification(self):
+        self.validator.relay_rate_limiter = RateLimiter(max_requests_per_window=3, rate_limit_window_duration_seconds=60)
+        payload, signature = self._envelope()
+        bad = sign_payload(payload, PEM)
+        for _ in range(3):
+            self.assertIn("Invalid order envelope", self._send(payload, bad).error_message)
+        synapse = self._send(payload, signature)
+        self.assertFalse(synapse.successfully_processed)
+        self.assertIn("Relay rate limited", synapse.error_message)
+        self.process.assert_not_called()
+        # Another relay has its own budget
+        self.pems.add(OTHER_PEM.ss58_address)
+        payload, signature = self._envelope(relay=OTHER_PEM)
+        self.assertTrue(self._send(payload, signature, sender=OTHER_PEM).successfully_processed)
+
+    def test_the_default_relay_budget_is_600_a_minute(self):
+        self.assertEqual(ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE, 600)
+        self.assertEqual(self.validator.relay_rate_limiter.max_requests_per_window, 600)
 
 
 if __name__ == "__main__":
