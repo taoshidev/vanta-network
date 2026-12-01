@@ -124,6 +124,9 @@ class CommonDataServer(RPCServerBase):
         # retry of a never-committed order is not permanently rejected as a duplicate.
         self._order_uuid_provisional = {}   # uuid -> claimed_at_ms
         self._order_uuid_claim_ttl_ms = ValiConfig.ORDER_UUID_CLAIM_TTL_MS  # instance attr so tests can shrink it
+        # Claims are in memory, so none from before this start survive. A key claimed with not_before_ms earlier than
+        # this (a trader-signed order envelope signed before the restart) is refused rather than claimed afresh
+        self._order_uuid_claims_since_ms = TimeUtil.now_in_millis()
         # Above this many live provisional claims, check_and_add sweeps expired ones (amortized
         # cleanup for claims whose uuid is never retried). Normal in-flight population is <100.
         self._PROVISIONAL_SWEEP_THRESHOLD = 1_000
@@ -458,7 +461,7 @@ class CommonDataServer(RPCServerBase):
         self._order_uuids_deque.append(uuid)
         self._order_uuids_set.add(uuid)
 
-    def check_and_add_order_uuid_rpc(self, uuid) -> bool:
+    def check_and_add_order_uuid_rpc(self, uuid, not_before_ms=None) -> bool:
         """
         Atomic claim. Returns True if `uuid` was NOT already present (now claimed — the caller may
         apply the order) or False if it was (duplicate — reject). This is the authoritative dedup
@@ -468,9 +471,15 @@ class CommonDataServer(RPCServerBase):
         Call BEFORE applying the order. On apply FAILURE call release_order_uuid_rpc, else a
         transient failure (the R4.1 retry case) would permanently block the retry and LOSE the
         order. A falsy uuid is not dedup-able -> returns True without recording (nothing to claim).
+
+        not_before_ms: refuse (False) when it is earlier than this server's start, whose claims did not survive. For
+        a key that is only valid from that time on, such as a signed order envelope, a claim made before the restart
+        can no longer be seen, so it is treated as possibly used.
         """
         if not uuid:
             return True
+        if not_before_ms is not None and not_before_ms < self._order_uuid_claims_since_ms:
+            return False
         now_ms = TimeUtil.now_in_millis()
         with self._state_lock:
             # Amortized sweep: expired provisionals for uuids that are NEVER retried (claimant

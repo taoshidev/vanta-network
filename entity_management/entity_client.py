@@ -28,7 +28,7 @@ from typing import Optional, Tuple, Dict, List
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.enums.entity_role_enum import EntityRole
 
-from template.protocol import SubaccountRegistration, EntityEndpointUpdate
+from template.protocol import SubaccountRegistration, EntityEndpointUpdate, EntityRegistration
 from shared_objects.rpc.rpc_client_base import RPCClientBase
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode
 
@@ -559,6 +559,14 @@ class EntityClient(RPCClientBase):
         """
         # Call the data-level RPC method (not the synapse handler)
         return self._server.receive_subaccount_registration_update_rpc(subaccount_data, sender_hotkey)
+
+    def receive_entity_registration_update(self, entity_data: dict, sender_hotkey: str = None) -> bool:
+        """Process an incoming entity registration from the mothership."""
+        return self._server.receive_entity_registration_update_rpc(entity_data, sender_hotkey)
+
+    def receive_entity_registration(self, synapse: EntityRegistration) -> EntityRegistration:
+        """Receive an EntityRegistration synapse (for axon attachment)."""
+        return self._server.receive_entity_registration_rpc(synapse)
 
     def receive_subaccount_registration(
         self,

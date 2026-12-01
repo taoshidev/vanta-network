@@ -91,10 +91,10 @@ The envelope module checks the payload's structure and the trader's signature (`
 3. `timestamp_ms` is within the freshness window.
 4. `signal`, if the synapse carries one, equals the payload's.
 5. `origin_hotkey` is registered on the subnet. An entity hotkey is refused when the order is validated, as for any order from one.
-6. The payload has not been received before. Each signed payload is accepted once, for every execution type (its SHA-256 is claimed through the validator's order de-duplication); a failed apply releases the claim so the PEM can retry the same payload. A new instruction with the same `miner_order_uuid`, such as a second `FLAT_ALL` of `ALL`, is signed at a new time, so it is a different payload.
+6. The payload has not been received before. Each signed payload is accepted once, for every execution type (its SHA-256 is claimed through the validator's order de-duplication); a failed apply releases the claim so the PEM can retry the same payload. A new instruction with the same `miner_order_uuid`, such as a second `FLAT_ALL` of `ALL`, is signed at a new time, so it is a different payload. The claim fails closed: if the de-duplication store cannot be reached the order is refused with `should_retry` set, and a payload signed before the store started (a validator restart loses earlier claims) is refused, so the trader signs again.
 7. For MARKET, LIMIT, STOP_LIMIT and BRACKET, `miner_order_uuid` has not been used before, as for any order.
 
-These checks run before the trader's rate limit. Then the order is processed as `origin_hotkey`, under that miner's account rules, and every order it creates records the PEM as `relay_hotkey`: the order itself, the closes of a FLAT_ALL, the fills of its limit and stop-limit orders, and the brackets placed with it. The signature itself is not stored.
+A payload or order uuid already known to be used is refused before the trader's rate limit is counted, so resending a used envelope cannot use up the trader's limit. The other checks also run before it. Then the order is processed as `origin_hotkey`, under that miner's account rules, and every order it creates records the PEM as `relay_hotkey`: the order itself, the closes of a FLAT_ALL, the fills of its limit and stop-limit orders, and the brackets placed with it. The signature itself is not stored.
 
 ---
 

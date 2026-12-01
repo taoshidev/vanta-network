@@ -152,6 +152,37 @@ class TestOrderUuidDedup(unittest.TestCase):
         self.server.clear_test_state_rpc()
         self.assertEqual(self.server.order_uuid_count_rpc(), 0)
 
+    # ==================== Envelope claims: fail closed, and none from before a restart ====================
+
+    def test_a_key_signed_before_the_server_started_is_refused(self):
+        started_ms = self.server._order_uuid_claims_since_ms
+        self.assertFalse(self.dedup.check_and_add("envelope:old", not_before_ms=started_ms - 1))
+        self.assertFalse(self.dedup.check_and_add("envelope:old", not_before_ms=started_ms - 1))
+        self.assertTrue(self.dedup.check_and_add("envelope:new", not_before_ms=started_ms))
+        self.assertFalse(self.dedup.check_and_add("envelope:new", not_before_ms=started_ms), "claimed once")
+        # Without not_before_ms nothing changes for order uuids
+        self.assertTrue(self.dedup.check_and_add("uuid-plain"))
+
+    def test_fail_closed_raises_when_the_server_is_unreachable(self):
+        broken = CommonDataClient(connection_mode=RPCConnectionMode.LOCAL, running_unit_tests=True)
+        broken.check_and_add_order_uuid = lambda uuid, not_before_ms=None: (_ for _ in ()).throw(ConnectionError("down"))
+        dedup = OrderUuidDedupClient(common_data_client=broken)
+        with self.assertRaises(ConnectionError):
+            dedup.check_and_add("envelope:x", fail_open=False)
+        self.assertFalse(dedup.exists("envelope:x"), "nothing recorded when the claim failed")
+        self.assertTrue(dedup.check_and_add("uuid-open"), "order uuids still fail open")
+
+
+class TestUUIDTrackerEnvelopeClaims(unittest.TestCase):
+
+    def test_a_key_signed_before_the_process_started_is_refused(self):
+        from vali_objects.uuid_tracker import UUIDTracker
+        tracker = UUIDTracker()
+        self.assertFalse(tracker.check_and_add("envelope:old", fail_open=False, not_before_ms=tracker.claims_since_ms - 1))
+        self.assertFalse(tracker.exists("envelope:old"))
+        self.assertTrue(tracker.check_and_add("envelope:new", fail_open=False, not_before_ms=tracker.claims_since_ms))
+        self.assertFalse(tracker.check_and_add("envelope:new", fail_open=False, not_before_ms=tracker.claims_since_ms))
+
 
 if __name__ == '__main__':
     unittest.main()
