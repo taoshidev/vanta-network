@@ -29,6 +29,7 @@ SYNAPSE_TYPES = [
     protocol.CollateralRecord,
     protocol.AssetSelection,
     protocol.SubaccountRegistration,
+    protocol.EntityRegistration,
     protocol.EntityEndpointUpdate,
     protocol.StandardMinerOpening,
     protocol.StandardMinerRecord,

@@ -557,6 +557,26 @@ class EntityServer(RPCServerBase):
         """
         return self._manager.receive_subaccount_registration_update(subaccount_data, sender_hotkey)
 
+    def receive_entity_registration_update_rpc(self, entity_data: dict, sender_hotkey: str = None) -> bool:
+        """Process an incoming entity registration from the mothership (data-level RPC method)."""
+        return self._manager.receive_entity_registration_update(entity_data, sender_hotkey)
+
+    def receive_entity_registration_rpc(
+        self,
+        synapse: template.protocol.EntityRegistration
+    ) -> template.protocol.EntityRegistration:
+        """Receive an EntityRegistration synapse (RPC method for the axon handler)."""
+        try:
+            sender_hotkey = synapse.dendrite.hotkey
+            success = self.receive_entity_registration_update_rpc(synapse.entity_data, sender_hotkey)
+            synapse.successfully_processed = bool(success)
+            synapse.error_message = "" if success else "Failed to process entity registration"
+        except Exception as e:
+            synapse.successfully_processed = False
+            synapse.error_message = f"Error processing entity registration: {e}"
+            logger.error(f"[ENTITY_SERVER] Error processing EntityRegistration synapse: {e}")
+        return synapse
+
     def receive_subaccount_registration_rpc(
         self,
         synapse: template.protocol.SubaccountRegistration

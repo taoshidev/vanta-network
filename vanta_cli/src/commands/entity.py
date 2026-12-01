@@ -1,6 +1,8 @@
 """`vanta entity`: Entity management commands."""
 import getpass
 import json
+import secrets
+from datetime import datetime, timezone
 from typing import Annotated, Optional
 
 import typer
@@ -22,14 +24,15 @@ app = typer.Typer(no_args_is_help=True, help="Vanta Network - Entity management 
 
 
 def registration_request(coldkey, hotkey_ss58: str, role: str = ENTITY_MINER_ROLE, take: Optional[float] = None) -> dict:
-    """The signed request the validator verifies. The default role is left out, so an entity_miner
-    registration signs the same message as before roles existed."""
+    """The signed request the validator verifies; its nonce and timestamp make it single use."""
     registration_data = {
         "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey_ss58
+        "entity_hotkey": hotkey_ss58,
+        "role": role,
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
     if role != ENTITY_MINER_ROLE:
-        registration_data["role"] = role
         registration_data["pem_take"] = take
     message = json.dumps(registration_data, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
@@ -417,13 +420,14 @@ def apikey(
     request_data = {
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
     message = json.dumps(request_data, sort_keys=True)
     signature = coldkey.sign(message.encode("utf-8")).hex()
 
     payload = {
-        "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address,
+        **request_data,
         "signature": signature,
     }
 

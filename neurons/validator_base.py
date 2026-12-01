@@ -83,6 +83,10 @@ class ValidatorBase:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread_pool, self._asset_selection_client.receive_asset_selection, synapse)
 
+    async def receive_entity_registration(self, synapse: template.protocol.EntityRegistration) -> template.protocol.EntityRegistration:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._thread_pool, self._entity_client.receive_entity_registration, synapse)
+
     async def receive_subaccount_registration(self, synapse: template.protocol.SubaccountRegistration) -> template.protocol.SubaccountRegistration:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread_pool, self._entity_client.receive_subaccount_registration, synapse)
@@ -281,6 +285,9 @@ class ValidatorBase:
         def sr_blacklist_fn(synapse: template.protocol.SubaccountRegistration) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
+        def er_blacklist_fn(synapse: template.protocol.EntityRegistration) -> Tuple[bool, str]:
+            return self.broadcast_blacklist_fn(synapse)
+
         def eeu_blacklist_fn(synapse: template.protocol.EntityEndpointUpdate) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
@@ -308,6 +315,9 @@ class ValidatorBase:
             await self.verify_fn(synapse)
 
         async def sr_verify_fn(synapse: template.protocol.SubaccountRegistration) -> None:
+            await self.verify_fn(synapse)
+
+        async def er_verify_fn(synapse: template.protocol.EntityRegistration) -> None:
             await self.verify_fn(synapse)
 
         async def eeu_verify_fn(synapse: template.protocol.EntityEndpointUpdate) -> None:
@@ -346,6 +356,11 @@ class ValidatorBase:
             forward_fn=self.receive_subaccount_registration,
             blacklist_fn=sr_blacklist_fn,
             verify_fn=sr_verify_fn
+        )
+        self.axon.attach(
+            forward_fn=self.receive_entity_registration,
+            blacklist_fn=er_blacklist_fn,
+            verify_fn=er_verify_fn
         )
         self.axon.attach(
             forward_fn=self._entity_client.receive_entity_endpoint_synapse,
