@@ -153,9 +153,10 @@ class ContractServer(RPCServerBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._manager.refresh_miner_account_size(hotkey)
 
-    def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int) -> tuple:
+    def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+                                        confirmed_collateral_pct: Optional[float] = None) -> tuple:
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
-        return self._manager.open_standard_miner_account(hotkey, leverage_tier)
+        return self._manager.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct)
 
     def receive_standard_miner_opening_rpc(
         self, synapse: template.protocol.StandardMinerOpening
