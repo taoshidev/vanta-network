@@ -53,6 +53,8 @@ from shared_objects.log import logger
 # ==================== Constants ====================
 
 TARGET_MS = 1782338400000
+# How long opening quotes reuse the open-account count; openings count again under their lock
+OPEN_ACCOUNTS_QUOTE_TTL_MS = 10_000
 
 
 class CollateralBusyError(RuntimeError):
@@ -111,6 +113,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._account_locks_guard = threading.Lock()
         # One opening at a time from the open-account count to the record write, so two cannot take the last slot
         self._opening_lock = threading.Lock()
+        # (counted at ms, count) of the open standard accounts, reused by quotes for OPEN_ACCOUNTS_QUOTE_TTL_MS
+        self._open_account_count_cache: Optional[tuple[int, int]] = None
 
         # Create RPC clients (forward compatibility - no parameter passing)
         self._position_client = PositionManagerClient(
@@ -807,6 +811,53 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                    f"${record.opening_price_usd:,.4f} per theta")
         logger.info(f"{hotkey}: {message}")
         return True, message, record.to_dict()
+
+    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> dict:
+        """Mothership only: what opening the hotkey's account would give now, by drawdown tier, from its collateral.
+        Writes nothing and takes no lock: the opening reprices under its lock, and the check of the percentage the
+        miner confirmed catches a quote that went stale. An opened hotkey gets only its drawdown tier, since the record
+        itself is not public."""
+        if not self.running_unit_tests and not self.is_mothership:
+            return {"error": "Opening quotes are only given by the mothership validator"}
+        try:
+            existing, collateral_theta, price_usd = self._opening_inputs(hotkey)
+        except OpeningRejected as e:
+            return {"can_open": False, "reason": str(e)}
+        if existing is not None:
+            return {"already_opened": True, "drawdown_tier": existing.drawdown_tier}
+        now_ms = TimeUtil.now_in_millis()
+        active = self._tiers_active(now_ms)
+        open_accounts = self._cached_open_account_count(now_ms)
+        tiers = {}
+        for drawdown_tier in (ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS if active else ("standard",)):
+            rules = opening_drawdown_rules(drawdown_tier)
+            tier = {"daily_loss_limit": rules["intraday_drawdown_threshold"],
+                    "drawdown_limit": rules["static_drawdown_threshold"],
+                    "grow_daily_loss_limit": rules["grow_intraday_drawdown_threshold"],
+                    "grow_eod_drawdown_limit": rules["eod_hwm_threshold"],
+                    "collateral_pct": None, "account_size": None, "locked_theta": None, "can_open": False, "reason": None}
+            try:
+                terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms, open_accounts if active else 0)
+                tier["collateral_pct"] = terms["percentage"]
+                quoted = open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value,
+                                      now_ms, drawdown_tier=drawdown_tier, percentage=terms["percentage"],
+                                      min_account_size=terms["min_account_size"])
+                tier.update(account_size=quoted.account_size, locked_theta=quoted.locked_theta, can_open=True)
+            except OpeningRejected as e:
+                tier["reason"] = str(e)
+            tiers[drawdown_tier] = tier
+        return {"can_open": any(tier["can_open"] for tier in tiers.values()), "rules_active": active,
+                "theta_price_usd": price_usd, "collateral_theta": collateral_theta, "open_accounts": open_accounts,
+                "slot_cap": ValiConfig.STANDARD_MINER_SLOT_CAP,
+                "over_cap": active and open_accounts >= ValiConfig.STANDARD_MINER_SLOT_CAP, "tiers": tiers}
+
+    def _cached_open_account_count(self, now_ms: int) -> int:
+        """The open-account count, counted again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap."""
+        cached = self._open_account_count_cache
+        if cached is None or now_ms - cached[0] >= OPEN_ACCOUNTS_QUOTE_TTL_MS:
+            cached = (now_ms, self._open_standard_account_count())
+            self._open_account_count_cache = cached
+        return cached[1]
 
     def _tiers_active(self, now_ms: int) -> bool:
         """Whether the drawdown tiers' pricing applies; only the mothership reads the switch."""

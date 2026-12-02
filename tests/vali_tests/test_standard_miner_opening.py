@@ -35,6 +35,7 @@ from vali_objects.miner_account.standard_miner import (StandardMinerAccount, Ope
 from vali_objects.utils.order_processor import OrderProcessor
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import RPCConnectionMode, TradePair, ValiConfig
+from time_util.time_util import TimeUtil
 
 CUTOFF = 5_000
 NEW = "miner_registered_after_cutoff"
@@ -225,6 +226,14 @@ class TestOpening(TestBase):
         self.assertEqual(self.challenge_period_client.get_miner_bucket(NEW), MinerBucket.SUBACCOUNT_CHALLENGE)
         self.assertEqual(self.challenge_period_client.get_miner_start_time(NEW), NOW_MS)
         self.assertEqual(self.account_client.get_account(NEW).leverage_tier, TIER)
+
+    def test_a_quote_through_the_contract_server(self):
+        # Before the tiers' start: the standard tier only, at the leverage tier's percentage (5.5 theta at $100 / 1.1%)
+        quote = self.contract_client.quote_standard_miner_opening(NEW, TIER)
+        self.assertEqual((quote["can_open"], quote["rules_active"], list(quote["tiers"])), (True, False, ["standard"]))
+        self.assertEqual(quote["tiers"]["standard"]["collateral_pct"], PCT)
+        self.assertAlmostEqual(quote["tiers"]["standard"]["account_size"], 50_000.0)
+        self.assertIsNone(self.account_client.get_standard_account(NEW))
 
     def test_who_cannot_open(self):
         self.assertIn("existing rules", self._rejection(LEGACY))
@@ -862,3 +871,67 @@ class TestTieredOpening(TestBase):
         self.assertTrue(outcomes[1][0], outcomes[1][1])
         self.assertEqual(outcomes[0], (False, "The collateral percentage is now 14.00%, above the 1.40% you confirmed; "
                                               "run the command again to see the new price"))
+
+    # ── The quote ─────────────────────────────────────────────────────────────
+
+    def test_the_quote_gives_each_tiers_terms_and_writes_nothing(self):
+        self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
+        quote = self.mothership.quote_standard_miner_opening(NEW, TIER)
+        self.assertEqual({key: quote[key] for key in ("can_open", "rules_active", "theta_price_usd", "collateral_theta",
+                                                      "open_accounts", "slot_cap", "over_cap")},
+                         {"can_open": True, "rules_active": True, "theta_price_usd": PRICE, "collateral_theta": 10.0,
+                          "open_accounts": 0, "slot_cap": ValiConfig.STANDARD_MINER_SLOT_CAP, "over_cap": False})
+        for tier, (daily, static) in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS.items():
+            with self.subTest(tier=tier):
+                terms = quote["tiers"][tier]
+                self.assertEqual((terms["daily_loss_limit"], terms["drawdown_limit"], terms["grow_daily_loss_limit"],
+                                  terms["grow_eod_drawdown_limit"]), (daily, static, 0.03, 0.05))
+                self.assertEqual((terms["collateral_pct"], terms["can_open"], terms["reason"]),
+                                 (TIERED_PCT[tier], True, None))
+                self.assertAlmostEqual(terms["account_size"], 10 * PRICE / TIERED_PCT[tier])
+                self.assertAlmostEqual(terms["locked_theta"], 10.0)
+        self.assertIsNone(self.account_client.get_standard_account(NEW))
+        self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.CRYPTO)
+        self.assertIsNone(self.challenge_period_client.get_miner_bucket(NEW))
+        # The quoted percentage is what the opening accepts
+        self.assertTrue(self._open(NEW, "medium", quote["tiers"]["medium"]["collateral_pct"])[0])
+
+    def test_the_quote_past_the_slot_cap_and_below_the_minimum(self):
+        self.account_client.set_standard_account("first_open_miner", record())
+        with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 1):
+            quote = self.mothership.quote_standard_miner_opening(NEW, TIER)
+        self.assertEqual((quote["open_accounts"], quote["over_cap"], quote["can_open"]), (1, True, False))
+        # $1,000 of collateral at ten times the percentage opens less than $25K in every tier
+        for tier, terms in quote["tiers"].items():
+            with self.subTest(tier=tier):
+                self.assertAlmostEqual(terms["collateral_pct"], TIERED_PCT[tier] * 10)
+                self.assertFalse(terms["can_open"])
+                self.assertIn("a $25,000 account needs", terms["reason"])
+                self.assertIsNone(terms["account_size"])
+
+    def test_before_the_start_the_quote_offers_the_standard_tier_at_the_leverage_tiers_price(self):
+        with patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None):
+            quote = self.mothership.quote_standard_miner_opening(NEW, TIER)
+        self.assertEqual((quote["rules_active"], quote["over_cap"], list(quote["tiers"])), (False, False, ["standard"]))
+        self.assertEqual(quote["tiers"]["standard"]["collateral_pct"], PCT)
+
+    def test_the_quote_for_an_opened_or_a_refused_hotkey(self):
+        self.assertTrue(self._open(NEW, "high", TIERED_PCT["high"])[0])
+        self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER),
+                         {"already_opened": True, "drawdown_tier": "high"})
+        refused = self.mothership.quote_standard_miner_opening(LEGACY, TIER)
+        self.assertEqual(set(refused), {"can_open", "reason"})
+        self.assertFalse(refused["can_open"])
+        self.assertIn("existing rules", refused["reason"])
+
+    def test_quotes_reuse_the_open_account_count_for_ten_seconds(self):
+        with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER)["open_accounts"], 0)
+            self.account_client.set_standard_account("first_open_miner", record())
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER)["open_accounts"], 0)
+        with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS + 10_000):
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER)["open_accounts"], 1)
+
+    def test_only_the_mothership_quotes(self):
+        self.mothership.running_unit_tests, self.mothership.is_mothership = False, False
+        self.assertIn("error", self.mothership.quote_standard_miner_opening(NEW, TIER))

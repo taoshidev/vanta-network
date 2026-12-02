@@ -181,3 +181,42 @@ class TestOpenAccountEndpoint(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+QUOTE = {"can_open": True, "rules_active": True, "theta_price_usd": 5.0, "collateral_theta": 300.0, "open_accounts": 1840,
+         "slot_cap": 2300, "over_cap": False, "tiers": {"standard": {"collateral_pct": 0.014, "can_open": True}}}
+
+
+def _quote_client(quote=QUOTE):
+    """Flask test client for GET /account/quote/<hotkey>, with the contract client mocked."""
+    server = object.__new__(ValidatorRestServer)
+    server._contract_client = MagicMock()
+    server._contract_client.quote_standard_miner_opening.return_value = quote
+    app = Flask(__name__)
+    app.config['TESTING'] = True
+    app.route("/account/quote/<hotkey>", methods=["GET"])(server.quote_account_opening)
+    return server, app.test_client()
+
+
+class TestQuoteEndpoint(unittest.TestCase):
+
+    def test_the_mothership_quote_is_returned_as_given(self):
+        server, client = _quote_client()
+        response = client.get("/account/quote/5Hotkey?leverage_tier=2")
+        self.assertEqual((response.status_code, response.get_json()), (200, QUOTE))
+        server._contract_client.quote_standard_miner_opening.assert_called_once_with("5Hotkey", 2)
+
+    def test_a_missing_or_invalid_leverage_tier_is_a_400(self):
+        server, client = _quote_client()
+        for query in ("", "?leverage_tier=4", "?leverage_tier=abc", "?leverage_tier=2.0", "?leverage_tier=0"):
+            with self.subTest(query=query):
+                self.assertEqual(client.get(f"/account/quote/5Hotkey{query}").status_code, 400)
+        server._contract_client.quote_standard_miner_opening.assert_not_called()
+
+    def test_off_the_mothership_or_without_an_answer_is_a_503(self):
+        server, client = _quote_client({"error": "Opening quotes are only given by the mothership validator"})
+        self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
+        server._contract_client.quote_standard_miner_opening.side_effect = RuntimeError("timed out")
+        self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
+        server._contract_client = None
+        self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
