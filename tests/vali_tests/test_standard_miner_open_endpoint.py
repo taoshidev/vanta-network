@@ -6,12 +6,13 @@ opening, a rejection and a validator service that did not answer are reported.
 import json
 import unittest
 import uuid
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 from bittensor_wallet import Keypair
 from flask import Flask
 
 from time_util.time_util import TimeUtil
+from vali_objects.contract.contract_client import ContractClient
 from vali_objects.vali_config import ValiConfig
 from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
@@ -22,12 +23,13 @@ RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_
           "account_size": 50_000.0, "locked_theta": 5.5, "opening_price_usd": 100.0, "trading_account_size": None,
           "pro_account_size": None, "payout_scale": None, "closed_at_ms": None}
 OPENED = (True, "Opened a $50,000.00 account at tier 2, locking 5.5000 theta at $100.0000 per theta", RECORD)
+TIER_FIELDS = {"drawdown_tier": "medium", "confirmed_collateral_pct": 0.0225}
 
 
 def _client():
     """Flask test client for the endpoint, with the contract client and the ownership check mocked."""
     server = object.__new__(ValidatorRestServer)
-    server._contract_client = MagicMock()
+    server._contract_client = create_autospec(ContractClient, instance=True)  # calls must match the real signatures
     server._contract_client.open_standard_miner_account.return_value = OPENED
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
     server.nonce_manager = NonceManager()
@@ -178,9 +180,45 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertIn("outdated", reply["error"])
         self.opening.assert_not_called()
 
+    # ── drawdown_tier and confirmed_collateral_pct, from vanta-cli 3.3.0 on ──
 
-if __name__ == '__main__':
-    unittest.main()
+    def test_the_tier_fields_are_passed_on_as_sent(self):
+        status, reply = self._post(self._body(signed=TIER_FIELDS))
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="medium",
+                                             confirmed_collateral_pct=0.0225)
+        # One field alone goes on too; the mothership decides whether that is enough
+        self.opening.reset_mock()
+        self.assertEqual(self._post(self._body(signed={"drawdown_tier": "high"}))[0], 200)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="high")
+        # The over-cap Medium percentage as the quote serves it, a float that does not print short
+        over_cap = (ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER["medium"]
+                    * ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER)
+        self.opening.reset_mock()
+        fields = {"drawdown_tier": "medium", "confirmed_collateral_pct": over_cap}
+        self.assertEqual(self._post(self._body(signed=fields))[0], 200)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, **fields)
+
+    def test_the_tier_fields_are_bound_by_the_signature(self):
+        for tampered in ({"drawdown_tier": "high"}, {"confirmed_collateral_pct": 0.05}):
+            with self.subTest(tampered=tampered):
+                self.assertEqual(self._post(self._body(signed=TIER_FIELDS, **tampered))[0], 401)
+        # Added after signing a request without them
+        self.assertEqual(self._post(self._body(**TIER_FIELDS))[0], 401)
+        self.opening.assert_not_called()
+
+    def test_invalid_tier_fields_are_400_before_the_signature_and_ownership(self):
+        for invalid in ({"drawdown_tier": "extreme"}, {"drawdown_tier": 2}, {"drawdown_tier": None},
+                        {"drawdown_tier": ["medium"]}, {"confirmed_collateral_pct": 0},
+                        {"confirmed_collateral_pct": 1.5}, {"confirmed_collateral_pct": 10 ** 400},
+                        {"confirmed_collateral_pct": "0.0225"}, {"confirmed_collateral_pct": True},
+                        {"confirmed_collateral_pct": None}):
+            for signed in (True, False):
+                with self.subTest(invalid=invalid, signed=signed):
+                    status, reply = self._post(self._body(signed=invalid) if signed else self._body(**invalid))
+                    self.assertEqual(status, 400, reply)
+        self.server._verify_coldkey_owns_hotkey.assert_not_called()
+        self.opening.assert_not_called()
 
 
 QUOTE = {"can_open": True, "rules_active": True, "theta_price_usd": 5.0, "collateral_theta": 300.0, "open_accounts": 1840,
@@ -190,7 +228,7 @@ QUOTE = {"can_open": True, "rules_active": True, "theta_price_usd": 5.0, "collat
 def _quote_client(quote=QUOTE):
     """Flask test client for GET /account/quote/<hotkey>, with the contract client mocked."""
     server = object.__new__(ValidatorRestServer)
-    server._contract_client = MagicMock()
+    server._contract_client = create_autospec(ContractClient, instance=True)
     server._contract_client.quote_standard_miner_opening.return_value = quote
     app = Flask(__name__)
     app.config['TESTING'] = True
@@ -220,3 +258,7 @@ class TestQuoteEndpoint(unittest.TestCase):
         self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
         server._contract_client = None
         self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
+
+
+if __name__ == '__main__':
+    unittest.main()

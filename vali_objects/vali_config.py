@@ -115,6 +115,10 @@ class ValiConfig:
 
     # minimum required vanta-cli version
     VANTA_CLI_MINIMUM_VERSION = "2.2.1"
+    # How a miner updates vanta-cli, which now comes with Vanta; the standalone package is retired and breaks `vanta`
+    VANTA_CLI_UPDATE_STEPS = ("pull the Vanta repo, run `pip uninstall -y vanta-cli` if the old standalone package is "
+                              "installed, then `pip install -r requirements.txt && python3 -m pip install -e .` "
+                              "(docs/miner.md, Installing the Vanta CLI)")
 
     DAYS_IN_YEAR_CRYPTO = 365  # annualization factor
     DAYS_IN_YEAR_FOREX = 252
