@@ -19,6 +19,7 @@ from unittest.mock import MagicMock, Mock, patch
 from bittensor_wallet import Keypair
 from flask import Flask
 
+from hexbytes import HexBytes
 from web3.exceptions import TransactionNotFound
 
 from entity_management.entity_manager import EntityManager
@@ -423,28 +424,12 @@ class TestTheOpeningBurn(TestBase):
         self.assertIn("did not go through", message)
         self.assertEqual(self.m._burn_intents, {})
         self.m.collateral_manager.burn.assert_not_called()
-        # Pending, then its nonce is taken by another transaction: given up only once every read says so for
-        # STANDARD_MINER_BURN_REPLACED_CONFIRM_MS (a lagging transaction index reads the same); a read in between that
-        # does not starts the wait again
+        # Pending, then proven replaced (another transaction holds its nonce): the retry signs a new burn and opens on it
         self.m._sign_opening_burn.side_effect = sign
         self._pending_first()
         self.assertFalse(self._open()[0])
         first = self.m._burn_intents[HOTKEY]["burn"]["tx_hash"]
         self.outcomes[first] = opening_burn.REPLACED
-        clock = [NOW_MS]
-        now = patch.object(TimeUtil, "now_in_millis", side_effect=lambda: clock[0])
-        now.start()
-        self.addCleanup(now.stop)
-        self.assertIn("still being confirmed", self._open()[1])
-        clock[0] += ValiConfig.STANDARD_MINER_BURN_REPLACED_CONFIRM_MS - 1
-        self.assertIn("still being confirmed", self._open()[1])
-        self.outcomes[first] = opening_burn.PENDING
-        self.assertFalse(self._open()[0])
-        self.assertIsNone(self.m._burn_intents[HOTKEY]["replaced_since_ms"])
-        self.outcomes[first] = opening_burn.REPLACED
-        self.assertFalse(self._open()[0])
-        clock[0] += ValiConfig.STANDARD_MINER_BURN_REPLACED_CONFIRM_MS
-        self.assertEqual(len(self.signed), 2)
         opened, message, account = self._open()
         self.assertTrue(opened, message)
         self.assertEqual(len(self.signed), 3)
@@ -489,6 +474,18 @@ class TestTheOpeningBurn(TestBase):
         self.m._send_opening_burn.assert_not_called()
         self.m.collateral_manager.burn.assert_called_once()
 
+    def test_a_burn_that_lands_in_the_first_request_still_rechecks_the_hotkey(self):
+        # An entity registration raced the opening while its burn was being mined
+        self._start(mainnet=NOW_MS)
+        self.m._opening_checks.side_effect = OpeningRejected("An entity hotkey cannot open a trading account")
+        self.m._slack_notifier = MagicMock()
+        opened, message, _ = self._open()
+        self.assertFalse(opened)
+        self.assertIn("entity", message)
+        self.assertTrue(self.m._burn_intents[HOTKEY]["landed"])
+        self.m._miner_account_client.open_standard_account.assert_not_called()
+        self.m._slack_notifier.send_message.assert_called_once()
+
     def test_a_crash_after_the_record_was_written_opens_nothing_new(self):
         self._start(mainnet=NOW_MS)
         self.m._burn_intents[HOTKEY] = {"record": burned().to_dict(), "landed": True, "created_ms": NOW_MS,
@@ -517,10 +514,12 @@ class TestTheOpeningBurn(TestBase):
         self.addCleanup(shutil.rmtree, directory)
         path = os.path.join(directory, "standard_miner_burn_intents.json")
         self.m._burn_intents_file = MagicMock(return_value=path)
+        self.m._burn_intents_marker = lambda: ValidatorContractManager._burn_intents_marker(self.m)
         self.m._burn_intents = {HOTKEY: {"record": burned().to_dict(), "landed": False, "created_ms": NOW_MS,
                                          "burn": {"tx_hash": "0xa", "raw_tx": "0xb", "nonce": 7, "amount_rao": 5}}}
         ValidatorContractManager._save_burn_intents(self.m)
-        self.assertEqual(os.listdir(directory), ["standard_miner_burn_intents.json"])
+        self.assertEqual(sorted(os.listdir(directory)),
+                         ["standard_miner_burn_intents.json", "standard_miner_burn_intents.marker"])
         restarted = bare_contract_manager()
         restarted._burn_intents_file = MagicMock(return_value=path)
         self.assertEqual(ValidatorContractManager._load_burn_intents(restarted), self.m._burn_intents)
@@ -529,19 +528,68 @@ class TestTheOpeningBurn(TestBase):
             f.write('{"standard_miner_hotkey": {"rec')
         self.assertEqual(ValidatorContractManager._load_burn_intents(restarted), {})
         self.assertTrue(restarted._burn_intents_unreadable)
-        missing = bare_contract_manager()
-        missing._burn_intents_file = MagicMock(return_value=os.path.join(directory, "none.json"))
-        self.assertEqual(ValidatorContractManager._load_burn_intents(missing), {})
-        self.assertFalse(missing._burn_intents_unreadable)
+        # Never written here: no pending burns. Written once and now missing (deleted, left behind): paused
+        fresh = bare_contract_manager()
+        fresh._burn_intents_file = MagicMock(return_value=os.path.join(directory, "none.json"))
+        self.assertEqual(ValidatorContractManager._load_burn_intents(fresh), {})
+        self.assertFalse(fresh._burn_intents_unreadable)
+        os.remove(path)
+        lost = bare_contract_manager()
+        lost._burn_intents_file = MagicMock(return_value=path)
+        self.assertEqual(ValidatorContractManager._load_burn_intents(lost), {})
+        self.assertTrue(lost._burn_intents_unreadable)
+
+    def test_the_settler_opens_a_landed_burn_and_never_signs(self):
+        self._start(mainnet=NOW_MS)
+        self._pending_first()
+        self._open()
+        burn = self.m._burn_intents[HOTKEY]["burn"]
+        self.m._slack_notifier = MagicMock()
+        self.m.settle_pending_burns()
+        self.m._miner_account_client.open_standard_account.assert_not_called()
+        # Unsettled past the alert time: alerted once an hour, not every pass
+        self.m._burn_intents[HOTKEY]["created_ms"] -= ValiConfig.STANDARD_MINER_BURN_ALERT_MS
+        self.m.settle_pending_burns()
+        self.m.settle_pending_burns()
+        self.m._slack_notifier.send_message.assert_called_once()
+        # A hotkey whose opening is running is left to it
+        with self.m._account_lock(HOTKEY):
+            self.outcomes[burn["tx_hash"]] = opening_burn.LANDED
+            self.m.settle_pending_burns()
+        self.m._miner_account_client.open_standard_account.assert_not_called()
+        # Landed: the account opens with no request from the miner
+        self.m.settle_pending_burns()
+        self.m._miner_account_client.open_standard_account.assert_called_once_with(HOTKEY, burned())
+        self.m._broadcast_standard_miner_opening.assert_called_once_with(HOTKEY, burned())
+        self.assertEqual(self.m._burn_intents, {})
+        self.assertEqual(len(self.signed), 1)
+        self.m.collateral_manager.burn.assert_called_once()
+
+    def test_the_settler_drops_a_burn_proven_never_to_land_and_signs_nothing(self):
+        self._start(mainnet=NOW_MS)
+        self._pending_first()
+        self._open()
+        self.outcomes[self.m._burn_intents[HOTKEY]["burn"]["tx_hash"]] = opening_burn.REPLACED
+        self.m.settle_pending_burns()
+        self.assertEqual(self.m._burn_intents, {})
+        self.assertEqual(len(self.signed), 1)
+        self.m._miner_account_client.open_standard_account.assert_not_called()
+
+
+OWNER = "0x00000000000000000000000000000000000000aa"
+OURS = "0x" + "ab" * 32
+THEIRS = "0x" + "cd" * 32
 
 
 class FakeEth:
-    """The few eth calls opening_burn makes, on a chain whose finalized block, nonces and transactions are set."""
+    """The eth calls opening_burn makes, on a chain whose finalized block, owner nonces, block contents and receipt are
+    set. Block n has hash "0xblock<n>"."""
 
-    def __init__(self, head=100, finalized=97, nonce_at=None, receipt=None, known=False, finalized_served=True):
-        self.block_number, self.finalized, self.nonce_at = head, finalized, nonce_at or (lambda block: 0)
-        self.receipt, self.known, self.finalized_served = receipt, known, finalized_served
-        self.sent = []
+    def __init__(self, finalized=97, nonce_at=None, receipt=None, known=False, finalized_served=True, blocks=None):
+        self.finalized, self.nonce_at = finalized, nonce_at or (lambda block: 0)
+        self.receipt, self.finalized_served, self.blocks = receipt, finalized_served, blocks or {}
+        self.block_number = finalized + 3
+        self.sent, self.read_blocks = [], []
 
     def get_transaction_receipt(self, tx_hash):
         if isinstance(self.receipt, Exception):
@@ -550,18 +598,16 @@ class FakeEth:
             raise TransactionNotFound("not found")
         return self.receipt
 
-    def get_block(self, tag):
-        if not self.finalized_served:
-            raise ValueError("unknown block tag")
-        return {"number": self.finalized}
+    def get_block(self, block, full_transactions=False):
+        if block == "finalized":
+            if not self.finalized_served:
+                raise ValueError("unknown block tag")
+            return {"number": self.finalized}
+        self.read_blocks.append(block)
+        return {"hash": f"0xblock{block}", "transactions": self.blocks.get(block, [])}
 
     def get_transaction_count(self, address, block_identifier):
         return self.nonce_at(block_identifier)
-
-    def get_transaction(self, tx_hash):
-        if not self.known:
-            raise TransactionNotFound("not found")
-        return {"hash": tx_hash}
 
     def send_raw_transaction(self, raw):
         self.sent.append(raw)
@@ -569,63 +615,91 @@ class FakeEth:
 
 
 class TestTheBurnTransaction(TestBase):
-    """opening_burn.outcome: landed only on a successful receipt in a settled block; reverted on a failed one; replaced
-    when its nonce is used by a settled block with no such transaction known; pending otherwise."""
+    """opening_burn.outcome, on the finalized block only: landed or reverted from its receipt; replaced only on positive
+    proof (the block in which the owner's nonce passed it holds another transaction with that nonce); pending
+    otherwise, however the node fails or lags."""
 
-    BURN = {"tx_hash": "0xabc", "raw_tx": "0x01", "nonce": 41, "amount_rao": 5_000_000_000}
+    BURN = {"tx_hash": OURS, "raw_tx": "0x01", "nonce": 41, "amount_rao": 5_000_000_000, "signed_block": 50}
 
-    def _read(self, eth):
-        return opening_burn.outcome(None, self.BURN, "0xowner", web3=SimpleNamespace(eth=eth))
+    def _read(self, eth, burn=None):
+        return opening_burn.outcome(None, burn or self.BURN, OWNER, web3=SimpleNamespace(eth=eth))
 
-    def test_a_receipt_settles_it_once_its_block_is_final(self):
-        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 97, "status": 1})), opening_burn.LANDED)
-        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 98, "status": 1})), opening_burn.PENDING)
-        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 97, "status": 0})), opening_burn.REVERTED)
-        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 98, "status": 0})), opening_burn.PENDING)
-        # A node without the finalized block: STANDARD_MINER_BURN_CONFIRMATIONS deep
-        depth = ValiConfig.STANDARD_MINER_BURN_CONFIRMATIONS
-        for block, expected in ((100 - depth, opening_burn.LANDED), (101 - depth, opening_burn.PENDING)):
-            eth = FakeEth(head=100, receipt={"blockNumber": block, "status": 1}, finalized_served=False)
-            self.assertEqual(self._read(eth), expected)
+    def test_a_receipt_settles_it_once_its_block_is_final_and_canonical(self):
+        def receipt(block, status, block_hash=None):
+            return {"blockNumber": block, "status": status, "blockHash": block_hash or f"0xblock{block}"}
+        self.assertEqual(self._read(FakeEth(receipt=receipt(97, 1))), opening_burn.LANDED)
+        self.assertEqual(self._read(FakeEth(receipt=receipt(98, 1))), opening_burn.PENDING)
+        self.assertEqual(self._read(FakeEth(receipt=receipt(97, 0))), opening_burn.REVERTED)
+        self.assertEqual(self._read(FakeEth(receipt=receipt(98, 0))), opening_burn.PENDING)
+        self.assertEqual(self._read(FakeEth(receipt=receipt(97, 1, "0xfork"))), opening_burn.PENDING)
+        # A node that does not serve the finalized block settles nothing
+        self.assertEqual(self._read(FakeEth(receipt=receipt(10, 1), finalized_served=False)), opening_burn.PENDING)
 
-    def test_without_a_receipt_only_its_nonce_taken_by_another_makes_it_never(self):
-        used = lambda block: 42 if block == 97 else 0  # the nonce is used by the finalized block
-        self.assertEqual(self._read(FakeEth(nonce_at=used)), opening_burn.REPLACED)
-        self.assertEqual(self._read(FakeEth(nonce_at=used, known=True)), opening_burn.PENDING)  # mined, receipt late
-        self.assertEqual(self._read(FakeEth(nonce_at=lambda block: 41)), opening_burn.PENDING)  # not used yet
-        self.assertEqual(self._read(FakeEth(nonce_at=lambda block: 42 if block == "latest" else 41)),
-                         opening_burn.PENDING)
+    def _replacing(self, tx_from=OWNER, tx_hash=THEIRS, tx_nonce=41, used_from=60):
+        """The owner's nonce passes 41 at block used_from, which holds the given transaction."""
+        return FakeEth(nonce_at=lambda block: 42 if block >= used_from else 41,
+                       blocks={used_from: [{"from": tx_from, "nonce": tx_nonce, "hash": HexBytes(tx_hash)}]})
+
+    def test_replaced_only_on_proof_from_the_block_that_used_its_nonce(self):
+        eth = self._replacing()
+        self.assertEqual(self._read(eth), opening_burn.REPLACED)
+        self.assertEqual(eth.read_blocks[-1], 60)
+        # The block holds this burn (its receipt not served: a lagging index or a pruned receipt): not replaced
+        self.assertEqual(self._read(self._replacing(tx_hash=OURS)), opening_burn.PENDING)
+        # No transaction from the owner with that nonce found there: not shown
+        self.assertEqual(self._read(self._replacing(tx_from="0x" + "11" * 20)), opening_burn.PENDING)
+        self.assertEqual(self._read(self._replacing(tx_nonce=40)), opening_burn.PENDING)
+        # The nonce not used yet by the finalized block
+        self.assertEqual(self._read(FakeEth(nonce_at=lambda block: 41)), opening_burn.PENDING)
+        # Too long after its signing to read the state on a pruned node, or no signing block: left for an operator
+        late = {**self.BURN, "signed_block": 97 - ValiConfig.STANDARD_MINER_BURN_PROOF_WINDOW_BLOCKS - 1}
+        self.assertEqual(self._read(self._replacing(), burn=late), opening_burn.PENDING)
+        unknown = {key: value for key, value in self.BURN.items() if key != "signed_block"}
+        self.assertEqual(self._read(self._replacing(), burn=unknown), opening_burn.PENDING)
+        # Already used at its signing block (cannot be): not shown
+        self.assertEqual(self._read(self._replacing(used_from=40)), opening_burn.PENDING)
 
     def test_a_node_error_is_pending(self):
         self.assertEqual(self._read(FakeEth(receipt=ConnectionError("429"))), opening_burn.PENDING)
-        eth = FakeEth()
-        eth.get_transaction_count = MagicMock(side_effect=ConnectionError("429"))
+        eth = self._replacing()
+        eth.get_block = MagicMock(side_effect=ConnectionError("429"))
         self.assertEqual(self._read(eth), opening_burn.PENDING)
 
     def test_sending_again_is_harmless_and_signing_sends_nothing(self):
         eth = FakeEth()
         opening_burn.send(None, self.BURN, web3=SimpleNamespace(eth=eth))
         self.assertEqual(eth.sent, [bytes.fromhex("01")])
-        built = {}
+        built, order = {}, []
 
         def build_transaction(fields):
             built.update(fields)
             return {"tx": "slash"}
-        contract = MagicMock()
-        contract.functions.slash.return_value.build_transaction.side_effect = build_transaction
-        eth = SimpleNamespace(contract=MagicMock(return_value=contract),
-                              get_transaction_count=MagicMock(return_value=41),
-                              account=SimpleNamespace(sign_transaction=MagicMock(return_value=SimpleNamespace(
-                                  hash=bytes.fromhex("ab" * 32), raw_transaction=bytes.fromhex("cd")))),
-                              send_raw_transaction=MagicMock())
+        slash_contract = MagicMock()
+        slash_contract.functions.slash.return_value.build_transaction.side_effect = build_transaction
+
+        class Eth:
+            contract = MagicMock(return_value=slash_contract)
+            account = SimpleNamespace(sign_transaction=MagicMock(return_value=SimpleNamespace(
+                hash=bytes.fromhex("ab" * 32), raw_transaction=bytes.fromhex("cd"))))
+            send_raw_transaction = MagicMock()
+
+            @property
+            def block_number(self):
+                order.append("block")
+                return 50
+
+            def get_transaction_count(self, address, block_identifier):
+                order.append(("nonce", address, block_identifier))
+                return 41
+        eth = Eth()
         manager = SimpleNamespace(program_address="0xprogram", abi=[], network=SimpleNamespace(evm_chain_id=964))
         hotkey = Keypair.create_from_uri("//Bob").ss58_address
-        burn = opening_burn.sign_slash(manager, hotkey, 5_000_000_000, "0xowner", "key", web3=SimpleNamespace(eth=eth))
-        self.assertEqual(burn, {"tx_hash": "0x" + "ab" * 32, "raw_tx": "0xcd", "nonce": 41,
-                                "amount_rao": 5_000_000_000})
-        self.assertEqual(built, {"chainId": 964, "from": "0xowner", "nonce": 41})
-        eth.get_transaction_count.assert_called_once_with("0xowner", block_identifier="pending")
-        eth.send_raw_transaction.assert_not_called()
+        burn = opening_burn.sign_slash(manager, hotkey, 5_000_000_000, OWNER, "key", web3=SimpleNamespace(eth=eth))
+        self.assertEqual(burn, {"tx_hash": OURS, "raw_tx": "0xcd", "nonce": 41, "amount_rao": 5_000_000_000,
+                                "signed_block": 50})
+        self.assertEqual(built, {"chainId": 964, "from": OWNER, "nonce": 41})
+        self.assertEqual(order, ["block", ("nonce", OWNER, "pending")])
+        Eth.send_raw_transaction.assert_not_called()
         self.assertEqual(opening_burn.theta_to_rao(LOCKED), 5_000_000_000)
         self.assertEqual(opening_burn.theta_to_rao(0.1 + 0.2), 300_000_000)
 

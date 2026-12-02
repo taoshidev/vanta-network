@@ -92,6 +92,9 @@ class ContractServer(RPCServerBase):
             start_server=start_server,
             start_daemon=False,  # Contract server doesn't need a daemon loop
         )
+        if not running_unit_tests and not is_backtesting:
+            # Only this process settles opening burns: others that build the manager must not send them
+            self._manager.start_burn_settler()
 
     # ==================== RPCServerBase Abstract Methods ====================
 
