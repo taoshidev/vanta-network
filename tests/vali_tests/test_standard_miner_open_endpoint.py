@@ -73,14 +73,14 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertTrue(reply["successfully_processed"])
         self.assertEqual(reply["success_message"], OPENED[1])
         self.assertEqual(reply["account"], RECORD)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False)
 
     def test_the_request_the_cli_signs_is_accepted(self):
         payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"burn_collateral", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):

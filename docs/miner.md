@@ -74,11 +74,11 @@ The theta that backed the account size at the opening price is **locked**: locke
 
 From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`, not set yet; a separate date on the testnet), an account that opens burns its collateral instead of locking it. Accounts opened before that date keep the locked theta rules above, and entity subaccounts are unchanged.
 
-1. **At opening** the collateral the account is sized on (the same amount that would have been locked) is burned from the collateral contract before the account exists. If the burn does not go through, nothing opens and nothing is taken. Its value at the opening price is the account's **cost**: account size × collateral percentage, for example $1,500 for a $100,000 account at tier 3.
+1. **At opening** the collateral the account is sized on (the same amount that would have been locked) is burned from the collateral contract before the account exists. The opening request signs your consent to the burn (`vanta account open` does this when you confirm). Its value at the opening price is the account's **cost**: account size × collateral percentage, for example $1,500 for a $100,000 account at tier 3. One burn takes at most 1,000 theta, so an account that would need more is refused. If the burn cannot be confirmed right away, the opening is refused for now, deposits and withdrawals wait, and sending the request again opens the account once the burn shows, without burning again; a burn that has not shown after 30 minutes is treated as never sent.
 2. **The rest of your deposit** stays in the contract and can be withdrawn at any time, open or closed, without a slash. A withdrawal never closes the account.
 3. **Trading and payouts** are the same as for any standard account.
-4. **The account ends** when you close it with `vanta account close` (signed by your coldkey), when it goes 60 days without an order (inactivity counts as closing it), or when it is eliminated. Closing closes every open position at market, and the hotkey cannot open another account.
-5. **The refund**: when the account is closed or goes inactive, and its net PnL since it was first funded (Funded, Grow and Pro together: realized PnL less fees, plus dividend credits, counted once every position is closed) is above its cost, the cost is refunded in dollars, paid as emission over 7 days at each day's price. Otherwise nothing is refunded. It is all or nothing.
+4. **The account ends** when you close it with `vanta account close` (signed by your coldkey), when it goes 60 days without an order (inactivity counts as closing it), or when it is eliminated. Close every position first: the close itself trades nothing. An account at or past a loss limit, or under plagiarism review, cannot be closed. After closing, the hotkey cannot open another account, and payouts not yet received are forfeited.
+5. **The refund**: when the account is closed or goes inactive, and its net PnL since it was first funded (Funded, Grow and Pro together: realized PnL less fees, plus dividend credits, counted once every position is closed) is above its cost, the cost is refunded in dollars. It is paid as emission over about 7 days at each day's price, starting at the next 00:00 or 12:00 UTC, while the hotkey stays registered; in a week whose emissions do not cover everything owed it is cut pro rata like every other payout and the rest follows. Otherwise nothing is refunded. It is all or nothing, and a refund once granted is never reopened.
 6. **Any elimination forfeits the refund**: a daily loss, drawdown or other breach, plagiarism, or a hotkey that left the metagraph (deregistration). Nothing is slashed, since the collateral was already burned.
 
 ### Stages
@@ -847,7 +847,7 @@ A miner on the [standard account track](#standard-account-track) opens its accou
 vanta account open --tier 2
 ```
 
-An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) is closed for good with the command below, which closes every open position and says whether the cost is refunded. An account that locks its collateral closes by withdrawing into the locked theta instead.
+An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) is closed for good with the command below, once every position is closed; it says whether the cost is refunded. An account that locks its collateral closes by withdrawing into the locked theta instead.
 
 ```bash
 vanta account close

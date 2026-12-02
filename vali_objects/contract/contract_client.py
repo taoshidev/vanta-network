@@ -106,15 +106,17 @@ class ContractClient(RPCClientBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._server.refresh_miner_account_size_rpc(hotkey)
 
-    def open_standard_miner_account(self, hotkey: str, leverage_tier: int) -> tuple:
-        """Open a standard miner's account: (opened, message for the miner, record dict). Not retried: a transport
-        error goes back to the miner, who sends a fresh request."""
-        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier), retry=False)
+    def open_standard_miner_account(self, hotkey: str, leverage_tier: int, burn_consent: bool = False) -> tuple:
+        """Open a standard miner's account: (opened, message for the miner, record dict). burn_consent: the miner signed
+        that the opening burns its collateral. Not retried: a transport error goes back to the miner, who sends a fresh
+        request."""
+        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier, burn_consent),
+                                retry=False)
 
-    def close_standard_miner_account(self, hotkey: str) -> tuple:
-        """Close an account that burned its collateral: (closed, message for the miner, record dict). Not retried: a
-        transport error goes back to the miner, who sends a fresh request."""
-        return self._invoke_rpc("close_standard_miner_account_rpc", args=(hotkey,), retry=False)
+    def close_standard_miner_account(self, hotkey: str, netuid: Optional[int] = None) -> tuple:
+        """Close an account that burned its collateral (netuid: the subnet the request was signed for): (closed, message
+        for the miner, record dict). Not retried: a transport error goes back to the miner, who sends a fresh request."""
+        return self._invoke_rpc("close_standard_miner_account_rpc", args=(hotkey, netuid), retry=False)
 
     def receive_standard_miner_opening(
         self, synapse: template.protocol.StandardMinerOpening

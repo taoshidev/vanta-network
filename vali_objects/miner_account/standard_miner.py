@@ -41,10 +41,18 @@ class StandardMinerAccount:
     # Once an account that burned its collateral has ended: the refund it earned in dollars (its cost, when it closed or
     # went inactive with net PnL since funded above it), else 0. None while it is open
     refund_usd: Optional[float] = None
+    # Why the account ended (an EliminationReason value), fixed by the close: a later attempt under another reason never
+    # changes what the refund is decided on
+    closed_reason: Optional[str] = None
+    # The emission paid from this time on (the first emissions ledger chunk boundary after the refund was decided)
+    # counts toward the refund; and when the mothership saw it fully paid, after which it is never paid again
+    refund_from_ms: Optional[int] = None
+    refund_done_ms: Optional[int] = None
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
-        for name in ("opened_at_ms", "opening_leverage_tier", "closed_at_ms", "reopened_at_ms"):
+        for name in ("opened_at_ms", "opening_leverage_tier", "closed_at_ms", "reopened_at_ms", "refund_from_ms",
+                     "refund_done_ms"):
             value = getattr(self, name)
             if value is None:
                 continue
@@ -73,6 +81,8 @@ class StandardMinerAccount:
                 raise ValueError(f"{name} must be a {'positive' if name == 'burned_theta' else 'non-negative'} "
                                  f"number, not {value!r}")
             object.__setattr__(self, name, value)
+        if self.closed_reason is not None and not isinstance(self.closed_reason, str):
+            raise ValueError(f"closed_reason must be a string, not {self.closed_reason!r}")
         if None in (self.opened_at_ms, self.opening_leverage_tier, self.asset_class, self.account_size,
                     self.locked_theta, self.opening_price_usd):
             raise ValueError("a required field of the record is None")
@@ -94,10 +104,16 @@ class StandardMinerAccount:
 
     @property
     def stage(self) -> tuple:
-        """Mothership-set progress (closed, its refund decided, granted a pro size): of two records the later stage
-        wins, unless a close was undone (supersedes). The size traded is not a stage: each validator sets it at its own
-        bucket move."""
-        return (self.is_closed, self.refund_usd is not None, self.pro_account_size is not None)
+        """Mothership-set progress (closed, its refund decided, its refund paid, granted a pro size): of two records the
+        later stage wins, unless a close was undone (supersedes). The size traded is not a stage: each validator sets it
+        at its own bucket move."""
+        return (self.is_closed, self.refund_usd is not None, self.refund_done_ms is not None,
+                self.pro_account_size is not None)
+
+    def with_end_of(self, other: "StandardMinerAccount") -> "StandardMinerAccount":
+        """This copy with the other's close, its reason and its refund: what a write from a copy read earlier keeps."""
+        return replace(self, reopened_at_ms=other.reopened_at_ms,
+                       **{name: getattr(other, name) for name in END_FIELDS})
 
     def supersedes(self, other: "StandardMinerAccount") -> bool:
         """Whether this copy of the record outranks another: the one reopened later, else the later stage."""
@@ -217,15 +233,28 @@ LIVE_DRAWDOWN_REASONS = (EliminationReason.ACCOUNT_CLOSED, EliminationReason.INA
                          EliminationReason.DEREGISTERED)
 
 
+# What the close of an account and its refund set, kept together through record merges and cleared by a reopening
+END_FIELDS = ("closed_at_ms", "closed_reason", "refund_usd", "refund_from_ms", "refund_done_ms")
+
+
 # The ways an account that burned its collateral can end and keep its refund: its miner closed it, or it went inactive.
 # Every other elimination (a drawdown limit, deregistration, plagiarism...) forfeits it
 REFUND_KEEPING_REASONS = frozenset({EliminationReason.ACCOUNT_CLOSED, EliminationReason.INACTIVE})
 
 
+# The buckets an account is funded in: Earn (SUBACCOUNT_FUNDED and the transition), Grow and Pro
+FUNDED_BUCKETS = frozenset({MinerBucket.SUBACCOUNT_FUNDED.value, MinerBucket.PRO_CHALLENGE_TRANSITION.value,
+                            MinerBucket.PRO_CHALLENGE_FROM_STANDARD.value, MinerBucket.PRO_FUNDED.value})
+
+
 def funded_since_ms(bucket_history: Optional[list]) -> Optional[int]:
-    """When the account first became funded (its first SUBACCOUNT_FUNDED entry not reverted), None if it never did."""
-    for entry in sorted(bucket_history or [], key=lambda e: e.get("start_time_ms") or 0):
-        if entry.get("bucket") == MinerBucket.SUBACCOUNT_FUNDED.value and entry.get("reverted_ms") is None:
+    """When the account first became funded (its first entry, not reverted, in a funded bucket: an admin can move an
+    account past SUBACCOUNT_FUNDED), None if it never did. Raises when there is no history at all, so the refund is
+    decided later rather than as never funded."""
+    if bucket_history is None:
+        raise ValueError("no bucket history to find the funded time in")
+    for entry in sorted(bucket_history, key=lambda e: e.get("start_time_ms") or 0):
+        if entry.get("bucket") in FUNDED_BUCKETS and entry.get("reverted_ms") is None:
             return entry.get("start_time_ms")
     return None
 
@@ -236,9 +265,16 @@ def net_pnl_since_usd(positions, since_ms: int) -> float:
     SUBACCOUNT_FUNDED and again at the pro size); an ended account has every position closed, so the unrealized part
     is nothing then."""
     total = 0.0
+    seen = set()
     for position in positions:
         if position.open_ms < since_ms:
             continue
+        # A position left both live and archived (a switch cut short) is counted once
+        uuid = getattr(position, "position_uuid", None)
+        if uuid is not None:
+            if uuid in seen:
+                continue
+            seen.add(uuid)
         credits = sum(entry.amount for entry in position.dividend_history
                       if entry.type == "long_credit" and entry.applied)
         total += position.realized_pnl + position.unrealized_pnl - position.total_fees + credits

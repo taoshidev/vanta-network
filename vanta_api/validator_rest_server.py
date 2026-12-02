@@ -1617,13 +1617,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
                                          'signature a hex string and timestamp an integer'}), 400
 
-            signed = json.dumps({
+            signed_fields = {
                 "leverage_tier": leverage_tier,
                 "miner_coldkey": data['miner_coldkey'],
                 "miner_hotkey": data['miner_hotkey'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
-            }, sort_keys=True).encode('utf-8')
+            }
+            if 'burn_collateral' in data:
+                # The miner's consent to an opening that burns its collateral, signed with the rest
+                if not isinstance(data['burn_collateral'], bool):
+                    return jsonify({'error': 'burn_collateral must be true or false'}), 400
+                signed_fields["burn_collateral"] = data['burn_collateral']
+            signed = json.dumps(signed_fields, sort_keys=True).encode('utf-8')
             try:
                 is_valid = keypair.verify(signed, signature)
             except ValueError:  # a signature of the wrong length
@@ -1648,7 +1654,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'Internal server error processing account opening'}), 500
 
         try:
-            opened, message, account = self.contract_manager.open_standard_miner_account(data['miner_hotkey'], leverage_tier)
+            opened, message, account = self.contract_manager.open_standard_miner_account(
+                data['miner_hotkey'], leverage_tier, data.get('burn_collateral') is True)
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,
@@ -1670,15 +1677,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "miner_coldkey": "5FxY...",
             "miner_hotkey": "5GhDr...",
+            "netuid": 8,
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<the coldkey signature, hex without 0x>",
             "version": "3.2.0"
           }'
 
-        The signature is the coldkey's over the sorted JSON of close_account (true), miner_coldkey, miner_hotkey, nonce
-        and timestamp; nonce and timestamp are single use within the NonceManager window. A rejection is a 400 with the
-        reason; a validator service that did not answer is a 503.
+        The signature is the coldkey's over the sorted JSON of close_account (true), miner_coldkey, miner_hotkey, netuid
+        (the subnet: 8 on mainnet, 116 on testnet), nonce and timestamp; nonce and timestamp are single use within the
+        NonceManager window. Every position must be closed first. A rejection is a 400 with the reason; a validator
+        service that did not answer is a 503.
         """
         if not self.contract_manager:
             return jsonify({'error': 'Collateral operations not available'}), 503
@@ -1695,7 +1704,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if vanta_cli_error:
                 return jsonify({'error': vanta_cli_error}), 400
 
-            required_fields = ['miner_coldkey', 'miner_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['miner_coldkey', 'miner_hotkey', 'netuid', 'nonce', 'timestamp', 'signature']
             missing_fields = [field for field in required_fields if field not in data]
             if missing_fields:
                 return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)}'}), 400
@@ -1705,15 +1714,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 Keypair(ss58_address=data['miner_hotkey'])
                 signature = bytes.fromhex(data['signature'])
                 timestamp = int(data['timestamp'])
+                if isinstance(data['netuid'], bool) or not isinstance(data['netuid'], int):
+                    raise ValueError("netuid")
             except Exception:
-                return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
-                                         'signature a hex string and timestamp an integer'}), 400
+                return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, signature a hex '
+                                         'string, timestamp and netuid integers'}), 400
 
-            # close_account is part of what is signed, so no other request's signature closes an account
+            # close_account and the subnet are part of what is signed, so no other request's signature, and no request
+            # signed for another network, closes an account
             signed = json.dumps({
                 "close_account": True,
                 "miner_coldkey": data['miner_coldkey'],
                 "miner_hotkey": data['miner_hotkey'],
+                "netuid": data['netuid'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
@@ -1724,9 +1737,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Account close request unauthorized'}), 401
 
-            if not self._verify_coldkey_owns_hotkey(data['miner_coldkey'], data['miner_hotkey']):
-                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
-
+            # The cheap checks before the chain is asked who owns the hotkey
             nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
                 address=f"{data['miner_coldkey']}::{data['miner_hotkey']}",
                 nonce=str(data['nonce']),
@@ -1734,12 +1745,21 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             )
             if not nonce_ok:
                 return jsonify({'error': f'{nonce_error}'}), 401
+            record = self._miner_account_client.get_standard_account(data['miner_hotkey'])
+            if record is None or not record.burns_collateral:
+                return jsonify({'successfully_processed': False,
+                                'error_message': 'This hotkey has no account that closes this way (an account that '
+                                                 'keeps its collateral closes by withdrawing into it)'}), 400
+
+            if not self._verify_coldkey_owns_hotkey(data['miner_coldkey'], data['miner_hotkey']):
+                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
         except Exception as e:
             logger.error(f"Error validating account close request: {e}")
             return jsonify({'error': 'Internal server error processing account close'}), 500
 
         try:
-            closed, message, account = self.contract_manager.close_standard_miner_account(data['miner_hotkey'])
+            closed, message, account = self.contract_manager.close_standard_miner_account(data['miner_hotkey'],
+                                                                                          data['netuid'])
         except Exception as e:
             logger.error(f"Account close for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,
@@ -3675,6 +3695,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         elimination = self._elimination_client.get_elimination(hotkey)
         if elimination and elimination.get('reason') == EliminationReason.ACCOUNT_CLOSED.value:
             return f'The account of {hotkey} was closed by its miner ({elimination["reason"]}) and cannot be reopened'
+        # A refund granted is never paid twice: reopening would let the account close and earn it again
+        record = self._miner_account_client.get_standard_account(hotkey)
+        if isinstance(record, StandardMinerAccount) and record.burns_collateral and record.refund_usd:
+            return (f'The account of {hotkey} was granted a refund of ${record.refund_usd:,.2f} when it ended and '
+                    f'cannot be reopened')
         # A fixed-size account closes only by its miner's withdrawal, row or not
         size_lock = getattr(self._miner_account_client.get_account(hotkey), 'size_lock', None)
         if isinstance(size_lock, AccountSizeLock) and size_lock.is_closed:

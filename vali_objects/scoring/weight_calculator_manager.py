@@ -286,24 +286,45 @@ class WeightCalculatorManager(CacheController):
                 total += cp.chunk_emissions_usd * (cp.chunk_end_ms - since_ms) / (cp.chunk_end_ms - cp.chunk_start_ms)
         return total
 
-    def _standard_refunds_usd(self, registered_hotkeys: set, all_emissions_ledgers: dict) -> dict:
+    def _standard_refunds_usd(self, registered_hotkeys: set, all_emissions_ledgers: dict, now_ms: int) -> dict:
         """hotkey -> (today's refund, what is still owed), in dollars, for each closed account that burned its collateral
-        and earned a refund at its close: the refund less the emission received since the close (in-flight payouts
-        included), a day paying at most a STANDARD_MINER_REFUND_PAYOUT_DAYS share of it. Only registered hotkeys can be
-        paid."""
+        and earned a refund: the refund less the emission received from its refund_from_ms on, and less what the
+        emissions ledger has not recorded yet (it runs half a day or more behind; taken as paid at the day's rate, so
+        an overestimate only pauses the refund until the ledger catches up). A day pays at most a
+        STANDARD_MINER_REFUND_PAYOUT_DAYS share. Nothing is paid while the ledger is stale, or does not reach back to
+        the start of the refund (what was paid is then unknown); a refund the mothership marked done is never paid
+        again. Only registered hotkeys can be paid."""
         refunds = {}
         for hotkey, record in self._miner_account_client.get_standard_accounts().items():
             if (hotkey not in registered_hotkeys or not record.burns_collateral or not record.is_closed
-                    or not record.refund_usd):
+                    or not record.refund_usd or record.refund_done_ms is not None):
                 continue
+            from_ms = record.refund_from_ms if record.refund_from_ms is not None else record.closed_at_ms
+            if now_ms < from_ms:
+                continue  # counted from the ledger chunk after the decision, which this one is not yet
             ledger = all_emissions_ledgers.get(hotkey)
-            received = self.emissions_received_since_usd(ledger.checkpoints if ledger else [], record.closed_at_ms)
-            owed = record.refund_usd - received
+            checkpoints = ledger.checkpoints if ledger else []
+            if not checkpoints or checkpoints[0].chunk_start_ms > from_ms:
+                logger.warning(f"[REFUND] [{hotkey}] the emissions ledger does not reach back to {from_ms}: refund held")
+                continue
+            newest_end_ms = max(cp.chunk_end_ms for cp in checkpoints)
+            if now_ms - newest_end_ms > ValiConfig.STANDARD_MINER_REFUND_LEDGER_MAX_AGE_MS:
+                logger.warning(f"[REFUND] [{hotkey}] the emissions ledger is stale (newest chunk ended "
+                               f"{newest_end_ms}): refund held")
+                continue
+            received = self.emissions_received_since_usd(checkpoints, from_ms)
+            if received >= record.refund_usd - self.REFUND_DONE_TOLERANCE_USD:
+                self._miner_account_client.set_standard_refund_done(hotkey, now_ms)
+                continue
+            daily_cap = record.refund_usd / ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS
+            in_flight = daily_cap * max(0, now_ms - max(newest_end_ms, from_ms)) / ValiConfig.DAILY_MS
+            owed = record.refund_usd - received - in_flight
             if owed <= self.REFUND_DONE_TOLERANCE_USD:
                 continue
-            daily = min(owed, record.refund_usd / ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS)
+            daily = min(owed, daily_cap)
             refunds[hotkey] = (daily, owed)
-            logger.info(f"[REFUND] [{hotkey}] ${owed:.2f} of ${record.refund_usd:.2f} still owed; ${daily:.2f} today")
+            logger.info(f"[REFUND] [{hotkey}] ${owed:.2f} of ${record.refund_usd:.2f} still owed "
+                        f"(${in_flight:.2f} taken as paid but not yet recorded); ${daily:.2f} today")
         return refunds
 
     def _paid_hotkeys(self) -> Tuple[List[str], set]:
@@ -546,7 +567,7 @@ class WeightCalculatorManager(CacheController):
         # Closed accounts that burned their collateral are refunded what their close earned, as owed emission: capped like
         # a standard miner's (no dust, no share of a surplus), a day's share at a time (STANDARD_MINER_REFUND_PAYOUT_DAYS)
         # whatever day of the week it is
-        standard_refunds = self._standard_refunds_usd(set(hotkey_to_idx), all_emissions_ledgers)
+        standard_refunds = self._standard_refunds_usd(set(hotkey_to_idx), all_emissions_ledgers, current_time_ms)
         capped_hotkeys = standard_miners | set(standard_refunds)
 
         total_remaining_payout_usd = sum(miner_remaining_payouts_usd.values())
@@ -577,10 +598,9 @@ class WeightCalculatorManager(CacheController):
                 )
 
         days_until_target = 7 - current_dt.weekday()
-        # What the refunds come to over the days left counts in the week's total, so that when the week's emissions
-        # fall short they are paid pro rata with everyone else
-        total_remaining_payout_usd += sum(min(owed, daily * days_until_target)
-                                          for daily, owed in standard_refunds.values())
+        # What the refunds still owe counts in the week's total, as a week's payout does, so that when the week's
+        # emissions do not cover everything owed they are paid pro rata with everyone else
+        total_remaining_payout_usd += sum(owed for _daily, owed in standard_refunds.values())
         # Estimate projected emissions in USD for weight normalization
         projected_alpha_available = DebtBasedScoring._estimate_alpha_emissions_until_target(
             metagraph_client=self._metagraph_client,

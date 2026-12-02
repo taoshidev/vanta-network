@@ -607,7 +607,7 @@ class EliminationManager(CacheController):
             if standard_record is not None:
                 # Closed right after its slash so nothing trades while the rest is retried; the record reaches peers by
                 # its broadcast, and the account bucket is this validator's own view, which the order gate reads
-                self._miner_account_client.close_standard_account(hotkey, elimination_time_ms)
+                self._miner_account_client.close_standard_account(hotkey, elimination_time_ms, reason=reason.value)
                 self._miner_account_client.set_miner_bucket(hotkey, MinerBucket.ELIMINATED)
             elif closed_lock is not None:
                 # Closed right after its slash, so a retry after a restart never slashes it again
@@ -669,6 +669,9 @@ class EliminationManager(CacheController):
         record = self._miner_account_client.get_standard_account(hotkey)
         if not isinstance(record, StandardMinerAccount) or not record.burns_collateral or record.refund_usd is not None:
             return
+        if record.closed_reason is not None:
+            # The reason the account was closed for stands, whichever attempt decides
+            reason = EliminationReason(record.closed_reason)
         net_pnl_usd = None
         if reason in REFUND_KEEPING_REASONS:
             funded_ms = funded_since_ms(self._challenge_period_client.get_bucket_history(hotkey))
@@ -872,7 +875,7 @@ class EliminationManager(CacheController):
             if elimination is None:
                 continue
             try:
-                self._decide_standard_refund(hotkey, EliminationReason(elimination.reason))
+                self._decide_standard_refund(hotkey, EliminationReason(record.closed_reason or elimination.reason))
             except Exception as e:
                 logger.error(f"[REFUND] The refund of {hotkey} is still undecided: {e}")
 

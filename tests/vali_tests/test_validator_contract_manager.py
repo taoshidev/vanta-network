@@ -442,6 +442,7 @@ class TestSlashBurnProportion(TestBase):
         from vali_objects.contract.validator_contract_manager import ValidatorContractManager
 
         m = object.__new__(ValidatorContractManager)
+        m._burn_intents = {}
         m.is_mothership = True
         m.is_testnet = False
         m.wallet = MagicMock()

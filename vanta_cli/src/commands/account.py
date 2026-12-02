@@ -28,9 +28,16 @@ LeverageTier = Annotated[Optional[int], typer.Option(
 )]
 
 
+def network_netuid(network: str) -> int:
+    """The subnet a request is signed for, so it is never accepted on the other network."""
+    return 116 if network == "test" else 8
+
+
 def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int) -> dict:
-    """The signed request the validator verifies; its nonce and timestamp make it single use."""
+    """The signed request the validator verifies; its nonce and timestamp make it single use. burn_collateral is the
+    miner's consent to an opening that burns its collateral, which an opening under the burn rules requires."""
     opening_data = {
+        "burn_collateral": True,
         "leverage_tier": leverage_tier,
         "miner_coldkey": coldkey.ss58_address,
         "miner_hotkey": hotkey_ss58,
@@ -42,12 +49,14 @@ def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int) -> dict:
     return {**opening_data, "signature": signature}
 
 
-def close_request(coldkey, hotkey_ss58: str) -> dict:
-    """The signed close request; close_account is signed too, so no other request's signature closes an account."""
+def close_request(coldkey, hotkey_ss58: str, netuid: int) -> dict:
+    """The signed close request; close_account and the subnet are signed too, so no other request's signature, and no
+    request signed for the other network, closes an account."""
     close_data = {
         "close_account": True,
         "miner_coldkey": coldkey.ss58_address,
         "miner_hotkey": hotkey_ss58,
+        "netuid": netuid,
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
@@ -113,9 +122,10 @@ def open_account(
                   "to tier 3. A higher tier allows more leverage but opens a smaller account from the same "
                   "collateral.[/yellow]")
     console.print("[yellow]An account opened under the burn rules (from the burn start date on) burns the collateral "
-                  "it is sized on when it opens, and the rest of your deposit stays withdrawable. The dollar cost is refunded (over 7 days) only if you "
-                  "close the account, or it goes inactive, with net PnL since funded above that cost; any other "
-                  "elimination, deregistration included, forfeits it.[/yellow]")
+                  "it is sized on when it opens, and the rest of your deposit stays withdrawable. The dollar cost is "
+                  "refunded (paid as emission over about 7 days) only if you close the account, or it goes inactive, "
+                  "with net PnL since funded above that cost; any other elimination, deregistration included, "
+                  "forfeits it. Confirming signs your consent to the burn.[/yellow]")
 
     if prompt:
         confirm = typer.confirm(f"Open the trading account of miner {hotkey.ss58_address} at tier {leverage_tier}?")
@@ -196,10 +206,11 @@ def close_account(
         return False
 
     console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey.ss58_address}")
-    console.print("[yellow]Closing ends the account for good: every open position is closed at market, and the hotkey "
-                  "cannot open another account. The opening cost is refunded in dollars, over 7 days, only if the net "
-                  "PnL since the account was funded is above it; otherwise nothing is refunded. Weekly payouts already "
-                  "owed are still paid.[/yellow]")
+    console.print("[yellow]Close every position first. Closing ends the account for good, and the hotkey cannot open "
+                  "another account. Payouts not yet received are forfeited. The opening cost is refunded in dollars, "
+                  "paid as emission over about 7 days while the hotkey stays registered, only if the net PnL since the "
+                  "account was funded is above it; otherwise nothing is refunded. An account past a loss limit or "
+                  "under plagiarism review cannot be closed.[/yellow]")
 
     if prompt:
         confirm = typer.confirm(f"Close the trading account of miner {hotkey.ss58_address} for good?")
@@ -207,7 +218,7 @@ def close_account(
             console.print("[yellow]Account close cancelled[/yellow]")
             return False
 
-    payload = close_request(coldkey, hotkey.ss58_address)
+    payload = close_request(coldkey, hotkey.ss58_address, network_netuid(network))
     base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
 
     console.print("\n[cyan]Sending account close request...[/cyan]")
