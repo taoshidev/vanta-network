@@ -270,6 +270,42 @@ class WeightCalculatorManager(CacheController):
                         *PIPELINE_PAID_BUCKETS]
     PAID_BUCKETS = [MinerBucket.PROBATION, MinerBucket.MAINCOMP, *PIPELINE_PAID_BUCKETS]
 
+    # A refund is done once this little is left of it (the emissions ledger prices each chunk on its own)
+    REFUND_DONE_TOLERANCE_USD = 0.01
+
+    @staticmethod
+    def emissions_received_since_usd(emissions_checkpoints, since_ms: int) -> float:
+        """The dollars of emission a hotkey received from since_ms on, a chunk that straddles it counted in proportion."""
+        total = 0.0
+        for cp in emissions_checkpoints or []:
+            if cp.chunk_end_ms <= since_ms:
+                continue
+            if cp.chunk_start_ms >= since_ms or cp.chunk_end_ms <= cp.chunk_start_ms:
+                total += cp.chunk_emissions_usd
+            else:
+                total += cp.chunk_emissions_usd * (cp.chunk_end_ms - since_ms) / (cp.chunk_end_ms - cp.chunk_start_ms)
+        return total
+
+    def _standard_refunds_usd(self, registered_hotkeys: set, all_emissions_ledgers: dict) -> dict:
+        """hotkey -> (today's refund, what is still owed), in dollars, for each closed account that burned its collateral
+        and earned a refund at its close: the refund less the emission received since the close (in-flight payouts
+        included), a day paying at most a STANDARD_MINER_REFUND_PAYOUT_DAYS share of it. Only registered hotkeys can be
+        paid."""
+        refunds = {}
+        for hotkey, record in self._miner_account_client.get_standard_accounts().items():
+            if (hotkey not in registered_hotkeys or not record.burns_collateral or not record.is_closed
+                    or not record.refund_usd):
+                continue
+            ledger = all_emissions_ledgers.get(hotkey)
+            received = self.emissions_received_since_usd(ledger.checkpoints if ledger else [], record.closed_at_ms)
+            owed = record.refund_usd - received
+            if owed <= self.REFUND_DONE_TOLERANCE_USD:
+                continue
+            daily = min(owed, record.refund_usd / ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS)
+            refunds[hotkey] = (daily, owed)
+            logger.info(f"[REFUND] [{hotkey}] ${owed:.2f} of ${record.refund_usd:.2f} still owed; ${daily:.2f} today")
+        return refunds
+
     def _paid_hotkeys(self) -> Tuple[List[str], set]:
         """The hotkeys paid through the per-hotkey settlements (legacy funded miners, and the real hotkeys of the
         pipeline's paying buckets), and the latter on their own: the standard miners among them."""
@@ -507,6 +543,12 @@ class WeightCalculatorManager(CacheController):
             for hotkey, payout_penalized in all_required_payouts.items()
         }
 
+        # Closed accounts that burned their collateral are refunded what their close earned, as owed emission: capped like
+        # a standard miner's (no dust, no share of a surplus), a day's share at a time (STANDARD_MINER_REFUND_PAYOUT_DAYS)
+        # whatever day of the week it is
+        standard_refunds = self._standard_refunds_usd(set(hotkey_to_idx), all_emissions_ledgers)
+        capped_hotkeys = standard_miners | set(standard_refunds)
+
         total_remaining_payout_usd = sum(miner_remaining_payouts_usd.values())
         logger.info(
             f"[PAYOUT] SUMMARY ({len(miner_remaining_payouts_usd)} miners): "
@@ -535,6 +577,10 @@ class WeightCalculatorManager(CacheController):
                 )
 
         days_until_target = 7 - current_dt.weekday()
+        # What the refunds come to over the days left counts in the week's total, so that when the week's emissions
+        # fall short they are paid pro rata with everyone else
+        total_remaining_payout_usd += sum(min(owed, daily * days_until_target)
+                                          for daily, owed in standard_refunds.values())
         # Estimate projected emissions in USD for weight normalization
         projected_alpha_available = DebtBasedScoring._estimate_alpha_emissions_until_target(
             metagraph_client=self._metagraph_client,
@@ -562,6 +608,8 @@ class WeightCalculatorManager(CacheController):
             hotkey: remaining / days_until_target
             for hotkey, remaining in miner_remaining_payouts_usd.items()
         }
+        for hotkey, (daily, _owed) in standard_refunds.items():
+            miner_daily_target_payouts_usd[hotkey] = miner_daily_target_payouts_usd.get(hotkey, 0.0) + daily
         projected_daily_usd = projected_usd_available / days_until_target
 
         # A standard miner's weight is a share of the day's emissions: its target is what it is still owed (closed weeks
@@ -579,34 +627,38 @@ class WeightCalculatorManager(CacheController):
             paid_usd = sum(cp.chunk_emissions_usd for cp in emissions_checkpoints
                            if cp.chunk_start_ms >= owed_since_ms + MS_IN_WEEK)
             capped_targets[hotkey] = max(0.0, owed_usd - paid_usd) / days_until_target
+        for hotkey, (daily, _owed) in standard_refunds.items():
+            # Counted from the emissions received since the close, so it is already what is still owed
+            capped_targets[hotkey] = capped_targets.get(hotkey, 0.0) + daily
         # Whether the week's emissions cover everything owed decides the cap for the whole week
         emissions_cover_owed = projected_daily_usd > 0 and projected_daily_usd * 7 >= total_remaining_payout_usd
-        cap_applied = emissions_cover_owed and any(hotkey in miner_daily_target_payouts_usd for hotkey in standard_miners)
+        cap_applied = emissions_cover_owed and any(hotkey in miner_daily_target_payouts_usd for hotkey in capped_hotkeys)
 
         # Normalize daily payouts against projected daily emissions to get raw weights
         raw_debt_weights = DebtBasedScoring._compute_raw_weights_from_payouts(
             miner_daily_target_payouts_usd=miner_daily_target_payouts_usd,
             projected_daily_emissions_usd=projected_daily_usd,
             verbose=verbose,
-            capped_hotkeys=standard_miners,
+            capped_hotkeys=capped_hotkeys,
             capped_targets=capped_targets,
             emissions_cover_owed=emissions_cover_owed,
         )
 
         # Enforce minimum dust weights per bucket for all eligible hotkeys
         miner_weights_with_minimums = DebtBasedScoring._apply_minimum_weights(
-            eligible_hotkeys=hotkeys_to_compute_weights_for,
+            eligible_hotkeys=hotkeys_to_compute_weights_for + [hotkey for hotkey in standard_refunds
+                                                               if hotkey not in hotkeys_to_compute_weights_for],
             raw_debt_weights=raw_debt_weights,
             ledger_dict=filtered_debt_ledgers,
             challengeperiod_client=self._challengeperiod_client,
             miner_account_client=self._miner_account_client,
             current_time_ms=current_time_ms,
             verbose=verbose,
-            no_dust_hotkeys=standard_miners,
+            no_dust_hotkeys=capped_hotkeys,
         )
         if cap_applied:
             miner_weights_with_minimums = DebtBasedScoring._hold_capped_weights(
-                miner_weights_with_minimums, standard_miners, raw_debt_weights)
+                miner_weights_with_minimums, capped_hotkeys, raw_debt_weights)
 
         if verbose:
             logger.info(

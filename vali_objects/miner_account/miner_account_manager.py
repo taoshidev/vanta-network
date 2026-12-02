@@ -1144,7 +1144,11 @@ class MinerAccountManager(ValidatorBroadcastBase):
             if held is not None:
                 reopened, held_reopened = record.reopened_at_ms or -1, held.reopened_at_ms or -1
                 if reopened < held_reopened or (reopened == held_reopened and held.is_closed and not record.is_closed):
-                    record = replace(record, closed_at_ms=held.closed_at_ms, reopened_at_ms=held.reopened_at_ms)
+                    record = replace(record, closed_at_ms=held.closed_at_ms, reopened_at_ms=held.reopened_at_ms,
+                                     refund_usd=held.refund_usd)
+                elif reopened == held_reopened and held.refund_usd is not None and record.refund_usd is None:
+                    # A copy read before its close's refund was decided keeps the decision
+                    record = replace(record, refund_usd=held.refund_usd)
             account.standard_account = record
             self._save_accounts_to_disk()
         self._broadcast_standard_miner_record(hotkey, record)
@@ -1164,6 +1168,21 @@ class MinerAccountManager(ValidatorBroadcastBase):
         logger.info(f"Closed the standard miner account of {hotkey}")
         return True
 
+    def set_standard_refund(self, hotkey: str, refund_usd: float) -> bool:
+        """Record what a closed account that burned its collateral is refunded (0 for none), as the mothership alone
+        does, once: a decision made stands. Returns whether the record held has its refund decided."""
+        record = self.get_standard_account(hotkey)
+        if record is None or not record.burns_collateral or not record.is_closed:
+            return False
+        if record.refund_usd is not None:
+            return True
+        if not self.is_mothership:
+            logger.info(f"The refund of {hotkey} is decided by the mothership")
+            return False
+        self.set_standard_account(hotkey, replace(record, refund_usd=refund_usd))
+        logger.info(f"Standard miner account of {hotkey}: refund of ${refund_usd:,.2f}")
+        return True
+
     def reopen_standard_account(self, hotkey: str, reopened_at_ms: int) -> bool:
         """Undo the close of a standard miner's account, as the mothership alone does when an admin reverts the
         elimination; the reopening outranks the close on every copy. Returns whether the record held is open."""
@@ -1176,7 +1195,9 @@ class MinerAccountManager(ValidatorBroadcastBase):
             logger.info(f"Standard miner account of {hotkey} reopens when the mothership says so")
             return False
         reopened_at_ms = max(reopened_at_ms, (record.reopened_at_ms or 0) + 1)
-        self.set_standard_account(hotkey, replace(record, closed_at_ms=None, reopened_at_ms=reopened_at_ms))
+        # A reopened account is open again: whatever refund its close decided no longer stands
+        self.set_standard_account(hotkey, replace(record, closed_at_ms=None, reopened_at_ms=reopened_at_ms,
+                                                  refund_usd=None))
         logger.info(f"Reopened the standard miner account of {hotkey}")
         return True
 

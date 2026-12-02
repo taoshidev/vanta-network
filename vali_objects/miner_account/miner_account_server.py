@@ -307,6 +307,10 @@ class MinerAccountServer(RPCServerBase):
         """Close a standard miner's account; returns whether the record held is closed."""
         return self._manager.close_standard_account(hotkey, closed_at_ms)
 
+    def set_standard_refund(self, hotkey: str, refund_usd: float) -> bool:
+        """Record what a closed account that burned its collateral is refunded; returns whether it is decided."""
+        return self._manager.set_standard_refund(hotkey, refund_usd)
+
     def reopen_standard_account(self, hotkey: str, reopened_at_ms: int) -> bool:
         """Undo the close of a standard miner's account; returns whether the record held is open."""
         return self._manager.reopen_standard_account(hotkey, reopened_at_ms)

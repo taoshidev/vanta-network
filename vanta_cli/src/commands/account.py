@@ -1,4 +1,4 @@
-"""`vanta account`: Trading account opening for a miner on the standard account rules."""
+"""`vanta account`: Trading account opening and closing for a miner on the standard account rules."""
 from datetime import datetime, timezone
 import getpass
 import json
@@ -40,6 +40,21 @@ def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int) -> dict:
     message = json.dumps(opening_data, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
     return {**opening_data, "signature": signature}
+
+
+def close_request(coldkey, hotkey_ss58: str) -> dict:
+    """The signed close request; close_account is signed too, so no other request's signature closes an account."""
+    close_data = {
+        "close_account": True,
+        "miner_coldkey": coldkey.ss58_address,
+        "miner_hotkey": hotkey_ss58,
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+    }
+    message = json.dumps(close_data, sort_keys=True)
+    signature = coldkey.sign(message.encode('utf-8')).hex()
+    payload = {key: value for key, value in close_data.items() if key != "close_account"}
+    return {**payload, "signature": signature}
 
 
 @app.command("open", rich_help_panel="Trading account")
@@ -97,6 +112,10 @@ def open_account(
                   "afterwards, and the tier you choose is fixed until the challenge is passed, which moves the account "
                   "to tier 3. A higher tier allows more leverage but opens a smaller account from the same "
                   "collateral.[/yellow]")
+    console.print("[yellow]An account opened under the burn rules (from the burn start date on) burns the collateral "
+                  "it is sized on when it opens, and the rest of your deposit stays withdrawable. The dollar cost is refunded (over 7 days) only if you "
+                  "close the account, or it goes inactive, with net PnL since funded above that cost; any other "
+                  "elimination, deregistration included, forfeits it.[/yellow]")
 
     if prompt:
         confirm = typer.confirm(f"Open the trading account of miner {hotkey.ss58_address} at tier {leverage_tier}?")
@@ -128,8 +147,13 @@ def open_account(
             table.add_row("Account size", f"${account.get('account_size') or 0:,.2f}")
             table.add_row("Leverage tier", f"{tier} ({LEVERAGE_TIERS.get(tier, '')})")
             table.add_row("Asset class", str(account.get('asset_class')))
-            table.add_row("Locked collateral", f"{account.get('locked_theta') or 0:.4f} Theta")
-            table.add_row("Theta price at opening", f"${account.get('opening_price_usd') or 0:,.4f}")
+            price = account.get('opening_price_usd') or 0
+            if account.get('burned_theta') is not None:
+                table.add_row("Burned collateral", f"{account['burned_theta']:.4f} Theta")
+                table.add_row("Opening cost (refundable)", f"${account['burned_theta'] * price:,.2f}")
+            else:
+                table.add_row("Locked collateral", f"{account.get('locked_theta') or 0:.4f} Theta")
+            table.add_row("Theta price at opening", f"${price:,.4f}")
             console.print(table)
             return True
         else:
@@ -142,4 +166,66 @@ def open_account(
             return False
     except Exception as e:
         console.print(f"[red]❌ Error during account opening: {e}[/red]")
+        return False
+
+
+@app.command("close", rich_help_panel="Trading account")
+def close_account(
+    wallet_name: WalletName = None,
+    wallet_path: WalletPath = None,
+    wallet_hotkey: WalletHotkey = None,
+    network: Network = "finney",
+    prompt: PromptFlag = True,
+):
+    """
+    Close for good a trading account that burned its collateral when it opened, and claim its refund
+    """
+    wallet = wallet_ask(wallet_name, wallet_path, wallet_hotkey)
+
+    title = Text("🔗 VANTA NETWORK 🔗", style="bold blue")
+    subtitle = Text("Trading Account Close", style="italic cyan")
+    console.print(Panel.fit(f"{title}\n{subtitle}", style="bold blue", border_style="bright_blue"))
+
+    password = getpass.getpass(prompt='Enter your password: ')
+
+    try:
+        coldkey = wallet.get_coldkey(password=password)
+        hotkey = wallet.hotkey
+    except Exception as e:
+        console.print(f"[red]Failed to unlock wallet: {e}[/red]")
+        return False
+
+    console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey.ss58_address}")
+    console.print("[yellow]Closing ends the account for good: every open position is closed at market, and the hotkey "
+                  "cannot open another account. The opening cost is refunded in dollars, over 7 days, only if the net "
+                  "PnL since the account was funded is above it; otherwise nothing is refunded. Weekly payouts already "
+                  "owed are still paid.[/yellow]")
+
+    if prompt:
+        confirm = typer.confirm(f"Close the trading account of miner {hotkey.ss58_address} for good?")
+        if not confirm:
+            console.print("[yellow]Account close cancelled[/yellow]")
+            return False
+
+    payload = close_request(coldkey, hotkey.ss58_address)
+    base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
+
+    console.print("\n[cyan]Sending account close request...[/cyan]")
+    console.print(f"[dim]Using network: {network}[/dim]")
+
+    try:
+        response = make_api_request("/account/close", payload, base_url=base_url)
+
+        if response is None:
+            console.print("[red]Account close failed[/red]")
+            return False
+
+        if response.get("successfully_processed"):
+            console.print(f"[green]✅ {response.get('success_message') or 'Account closed'}[/green]")
+            return True
+        error_message = response.get("error_message") or response.get("error") or "An unknown error occurred."
+        console.print(f"[red]❌ Account close failed: {error_message}[/red]")
+        return False
+    except Exception as e:
+        console.print(f"[red]❌ Error during account close: {e}[/red]")
         return False

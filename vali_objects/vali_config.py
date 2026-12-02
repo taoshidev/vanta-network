@@ -628,6 +628,22 @@ class ValiConfig:
             return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS_TESTNET
         return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS
 
+    # Opening time (ms) from which a standard account burns the collateral it opens on, and its miner is refunded that
+    # cost in dollars on closing (or going inactive) with net PnL since funded above it; an eliminated account gets
+    # nothing. Accounts opened before keep the collateral in the contract. None = off; set it after every validator runs
+    # the release that reads it, and never move it back
+    STANDARD_MINER_BURN_START_MS = None
+    STANDARD_MINER_BURN_START_MS_TESTNET = None
+    # A refund is paid over this many days: a day pays at most this share of it
+    STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
+
+    @staticmethod
+    def standard_miner_burn_start_ms(is_testnet: bool = False) -> int | None:
+        """This network's STANDARD_MINER_BURN_START_MS; None while it is off."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_BURN_START_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_BURN_START_MS
+
     @staticmethod
     def grow_payout_multiplier(auto_promotion_multiple: int | None = None) -> float:
         """The PRO_CHALLENGE_FROM_STANDARD payout multiplier of an auto-promotion at this multiple; the lowest for

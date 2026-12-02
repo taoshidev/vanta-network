@@ -121,6 +121,21 @@ Open the trading account of a miner on the [standard account track](miner.md#sta
 - `--tier` - Leverage tier: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
 - `--prompt/--no-prompt` - Whether to prompt for confirmation
 
+Under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) the collateral the account is sized on is burned at opening and the command shows the theta burned and its dollar cost; the rest of the deposit stays withdrawable.
+
+#### Close Account
+```bash
+vanta account close [OPTIONS]
+```
+Close for good an account opened under the [burn rules](miner.md#accounts-opened-under-the-burn-rules): every open position is closed at market, nothing is slashed, and the reply says whether the opening cost is refunded (in dollars, over 7 days, when the net PnL since the account was funded is above it). The request is signed by your coldkey. An account that locks its collateral closes by withdrawing into the locked theta (`vanta collateral withdraw`) instead.
+
+**Options:**
+- `--wallet-name, --name` - Name of the wallet (required)
+- `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)
+- `--hotkey, --wallet_hotkey` - Hotkey name
+- `--network` - Network to connect to (default: `finney`)
+- `--prompt/--no-prompt` - Whether to prompt for confirmation
+
 ### Entity Management
 
 These commands are for entity miners. See the [entity miner guide](entity_miner.md) for the full workflow.

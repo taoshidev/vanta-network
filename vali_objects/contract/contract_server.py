@@ -157,6 +157,10 @@ class ContractServer(RPCServerBase):
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
         return self._manager.open_standard_miner_account(hotkey, leverage_tier)
 
+    def close_standard_miner_account_rpc(self, hotkey: str) -> tuple:
+        """Close, at its miner's request, an account that burned its collateral."""
+        return self._manager.close_standard_miner_account(hotkey)
+
     def receive_standard_miner_opening_rpc(
         self, synapse: template.protocol.StandardMinerOpening
     ) -> template.protocol.StandardMinerOpening:

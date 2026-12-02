@@ -255,7 +255,7 @@ Comprehensive dashboard for a regular (non-entity) miner hotkey. Aggregates the 
 
 A miner on the [standard account track](miner.md#standard-account-track) that is an auto-promotion candidate also gets the `auto_promotion` section: see [Auto-promotion Progress](#auto-promotion-progress).
 
-For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms` and `reopened_at_ms`. It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
+For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms`, `reopened_at_ms`, `burned_theta` (the theta burned at opening for an account under the [burn rules](miner.md#accounts-opened-under-the-burn-rules); `null` for an account that locks its collateral) and `refund_usd` (once such an account has ended: the dollars it is refunded, 0 for none; `null` until then). It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
 
 **Authentication:** Requires **tier 100 API access**.
 
@@ -893,7 +893,42 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 
 The account size is the collateral's USD value at the opening theta price divided by the tier's collateral percentage (0.7% / 1.1% / 1.5%), capped at $100,000, and the theta that backs it at that price is locked.
 
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`), the opening burns that theta from the collateral contract instead (`burned_theta` in the account) and the rest of the deposit withdraws freely; an opening whose burn does not go through is rejected and nothing is taken. See [the burn rules](miner.md#accounts-opened-under-the-burn-rules).
+
 A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+
+### Close Account
+
+`POST /account/close`
+
+Closes for good an account opened under the [burn rules](miner.md#accounts-opened-under-the-burn-rules), processed by the mothership: every open position is closed, the elimination `ACCOUNT_CLOSED` is recorded with nothing slashed, and the refund is decided (the opening cost in dollars when the net PnL since the account was first funded is above it, paid as emission over `ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS` days; otherwise none).
+
+**Request Body:**
+```json
+{
+  "miner_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
+  "miner_hotkey": "5FrLxJsyJ5x9n2rmxFwosFraxFCKcXZDngEP9H7qjkKgHLcK",
+  "nonce": "a-single-use-string",
+  "timestamp": 1751409821967,
+  "signature": "1234567890abcdef...",
+  "version": "3.2.0"
+}
+```
+
+**Response:**
+```json
+{
+  "successfully_processed": true,
+  "success_message": "The account is closed and is refunded $1,500.00 over the next 7 days",
+  "account": {"...": "the account record, with closed_at_ms and refund_usd set"}
+}
+```
+
+**Parameters:**
+- `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp`, `version`: as for [Open Account](#open-account)
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `close_account` (`true`), `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`. `close_account` is signed but not sent, so no other request's signature closes an account
+
+Validation errors are answered as for [Open Account](#open-account). A rejection is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey has no account; the account locks its collateral (it closes by withdrawing into the locked theta); or it was eliminated, which forfeits the refund. Sending the request again for a closed account returns its refund. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
 ## Limit Orders
 

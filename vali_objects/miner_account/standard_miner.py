@@ -35,6 +35,12 @@ class StandardMinerAccount:
     payout_scale: Optional[float] = None  # the Grow payout multiplier, fixed with the pro size
     closed_at_ms: Optional[int] = None
     reopened_at_ms: Optional[int] = None  # when an admin last undid a close; a later reopening outranks a close
+    # The collateral burned at opening (accounts opened from STANDARD_MINER_BURN_START_MS on); None = it stays in the
+    # contract as the locked theta
+    burned_theta: Optional[float] = None
+    # Once an account that burned its collateral has ended: the refund it earned in dollars (its cost, when it closed or
+    # went inactive with net PnL since funded above it), else 0. None while it is open
+    refund_usd: Optional[float] = None
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -56,6 +62,17 @@ class StandardMinerAccount:
             if not math.isfinite(value) or value < 0 or (value == 0 and name != "payout_scale"):
                 raise ValueError(f"{name} must be a positive number, not {value!r}")
             object.__setattr__(self, name, value)
+        for name in ("burned_theta", "refund_usd"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if isinstance(value, bool):
+                raise ValueError(f"{name} must be a number, not {value!r}")
+            value = float(value)
+            if not math.isfinite(value) or value < 0 or (value == 0 and name == "burned_theta"):
+                raise ValueError(f"{name} must be a {'positive' if name == 'burned_theta' else 'non-negative'} "
+                                 f"number, not {value!r}")
+            object.__setattr__(self, name, value)
         if None in (self.opened_at_ms, self.opening_leverage_tier, self.asset_class, self.account_size,
                     self.locked_theta, self.opening_price_usd):
             raise ValueError("a required field of the record is None")
@@ -65,10 +82,22 @@ class StandardMinerAccount:
         return self.closed_at_ms is not None
 
     @property
+    def burns_collateral(self) -> bool:
+        """Whether the account burned its collateral at opening (no collateral at risk in the contract: its cost is
+        refunded or not when it ends)."""
+        return self.burned_theta is not None
+
+    @property
+    def cost_usd(self) -> Optional[float]:
+        """What the burned collateral was worth at opening, in dollars: the refund an account can earn."""
+        return self.burned_theta * self.opening_price_usd if self.burns_collateral else None
+
+    @property
     def stage(self) -> tuple:
-        """Mothership-set progress (closed, granted a pro size): of two records the later stage wins, unless a close was
-        undone (supersedes). The size traded is not a stage: each validator sets it at its own bucket move."""
-        return (self.is_closed, self.pro_account_size is not None)
+        """Mothership-set progress (closed, its refund decided, granted a pro size): of two records the later stage
+        wins, unless a close was undone (supersedes). The size traded is not a stage: each validator sets it at its own
+        bucket move."""
+        return (self.is_closed, self.refund_usd is not None, self.pro_account_size is not None)
 
     def supersedes(self, other: "StandardMinerAccount") -> bool:
         """Whether this copy of the record outranks another: the one reopened later, else the later stage."""
@@ -186,6 +215,42 @@ def opening_drawdown_rules() -> dict:
 # Eliminations that take the closing share on the drawdown at that moment: the miner left, or its UID did
 LIVE_DRAWDOWN_REASONS = (EliminationReason.ACCOUNT_CLOSED, EliminationReason.INACTIVE, EliminationReason.ZOMBIE,
                          EliminationReason.DEREGISTERED)
+
+
+# The ways an account that burned its collateral can end and keep its refund: its miner closed it, or it went inactive.
+# Every other elimination (a drawdown limit, deregistration, plagiarism...) forfeits it
+REFUND_KEEPING_REASONS = frozenset({EliminationReason.ACCOUNT_CLOSED, EliminationReason.INACTIVE})
+
+
+def funded_since_ms(bucket_history: Optional[list]) -> Optional[int]:
+    """When the account first became funded (its first SUBACCOUNT_FUNDED entry not reverted), None if it never did."""
+    for entry in sorted(bucket_history or [], key=lambda e: e.get("start_time_ms") or 0):
+        if entry.get("bucket") == MinerBucket.SUBACCOUNT_FUNDED.value and entry.get("reverted_ms") is None:
+            return entry.get("start_time_ms")
+    return None
+
+
+def net_pnl_since_usd(positions, since_ms: int) -> float:
+    """The net dollars of the positions opened from since_ms on, live and archived: PnL less fees, plus the long
+    dividend credits paid. Summed position by position, since the balance is re-based on every account switch (at
+    SUBACCOUNT_FUNDED and again at the pro size); an ended account has every position closed, so the unrealized part
+    is nothing then."""
+    total = 0.0
+    for position in positions:
+        if position.open_ms < since_ms:
+            continue
+        credits = sum(entry.amount for entry in position.dividend_history
+                      if entry.type == "long_credit" and entry.applied)
+        total += position.realized_pnl + position.unrealized_pnl - position.total_fees + credits
+    return total
+
+
+def refund_earned_usd(record: "StandardMinerAccount", reason: EliminationReason, net_pnl_usd: Optional[float]) -> float:
+    """The refund an account that burned its collateral earns as it ends: its cost in dollars when it closed or went
+    inactive with net PnL since funded above that cost (None: never funded), else nothing."""
+    if reason not in REFUND_KEEPING_REASONS or net_pnl_usd is None:
+        return 0.0
+    return record.cost_usd if net_pnl_usd > record.cost_usd else 0.0
 
 
 def closing_slash_proportion(drawdown: Optional[dict]) -> float:
