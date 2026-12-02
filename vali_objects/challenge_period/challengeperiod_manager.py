@@ -194,13 +194,16 @@ class MinerBucketState:
     entries: list[BucketEntry]
     drawdown: DrawdownStats = field(default_factory=DrawdownStats)
     drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING
-    # Subaccount's chosen intraday drawdown threshold (fraction). Set once at creation; overrides the
-    # bucket's intraday threshold in every bucket (read through the intraday_drawdown_threshold
-    # property). None keeps the bucket default.
+    # The account's own drawdown limits (fractions), set once at creation. Each replaces the bucket's default where it
+    # applies; None keeps the default. PRO_FUNDED ignores all four and runs its own defaults.
+    # Daily loss limit.
     intraday_drawdown_threshold_override: float | None = None
-    # EOD high-water-mark drawdown threshold chosen at creation (PRO_CHALLENGE_FROM_STANDARD only). Like the
-    # intraday override it is ignored in PRO_FUNDED, which always runs the pro defaults.
+    # Drawdown limit from the EOD high-water mark.
     eod_hwm_threshold_override: float | None = None
+    # Drawdown limit from the starting balance, checked only while the static rules apply (before the pro buckets).
+    static_drawdown_threshold_override: float | None = None
+    # Daily loss limit in Grow (PRO_CHALLENGE_FROM_STANDARD) only, used there instead of the daily loss limit above.
+    grow_intraday_drawdown_threshold_override: float | None = None
     rank: int | None = None
     pro_stats: ProStats = field(default_factory=ProStats)
     auto_promotion: AutoPromotion | None = None
@@ -246,6 +249,8 @@ class MinerBucketState:
             "drawdown_criteria": self.drawdown_criteria.value,
             "intraday_drawdown_threshold_override": self.intraday_drawdown_threshold_override,
             "eod_hwm_threshold_override": self.eod_hwm_threshold_override,
+            "static_drawdown_threshold_override": self.static_drawdown_threshold_override,
+            "grow_intraday_drawdown_threshold_override": self.grow_intraday_drawdown_threshold_override,
             "rank": self.rank,
             "pro_stats": self.pro_stats.to_dict(),
             "auto_promotion": self.auto_promotion.to_dict() if self.auto_promotion else None,
@@ -263,6 +268,8 @@ class MinerBucketState:
             drawdown_criteria=criteria,
             intraday_drawdown_threshold_override=data.get("intraday_drawdown_threshold_override"),
             eod_hwm_threshold_override=data.get("eod_hwm_threshold_override"),
+            static_drawdown_threshold_override=data.get("static_drawdown_threshold_override"),
+            grow_intraday_drawdown_threshold_override=data.get("grow_intraday_drawdown_threshold_override"),
             rank=data.get("rank"),
             pro_stats=ProStats.from_dict(data.get("pro_stats")),
             auto_promotion=AutoPromotion.from_dict(data.get("auto_promotion")),
@@ -275,7 +282,8 @@ class MinerBucketState:
         criteria_str = self.drawdown_criteria.value
         return (
             f"{self.hotkey} {self.current_bucket.value} {start} rank={self.rank} criteria={criteria_str} idt_override={self.intraday_drawdown_threshold_override} "
-            f"eod_override={self.eod_hwm_threshold_override} "
+            f"eod_override={self.eod_hwm_threshold_override} static_override={self.static_drawdown_threshold_override} "
+            f"grow_idt_override={self.grow_intraday_drawdown_threshold_override} "
             f"equity={dd.current_equity:.4f} balance={dd.current_balance:.4f} daily_open={f'{dd.daily_open_equity:.4f}' if dd.daily_open_equity is not None else 'None'} "
             f"daily_open_balance={f'{dd.daily_open_balance:.4f}' if dd.daily_open_balance is not None else 'None'} | "
             f"intraday_dd={dd.intraday_drawdown_pct:.2f}% eod_dd={dd.eod_drawdown_pct:.2f}% "
@@ -312,9 +320,12 @@ class MinerBucketState:
         return self.current_bucket_start_ms
 
     def _intraday_threshold_for(self, bucket: MinerBucket, threshold_time_ms: int | None) -> float:
-        """An intraday drawdown threshold chosen at creation applies in every bucket but PRO_FUNDED. Otherwise
-        static accounts use a flat intraday threshold regardless of bucket or registration time, and pro buckets
-        keep their own threshold even when the subaccount was created static."""
+        """The daily loss limit in a bucket: the account's Grow limit in Grow, else its own limit in every bucket but
+        PRO_FUNDED. Otherwise static accounts use a flat intraday threshold regardless of bucket or registration time,
+        and pro buckets keep their own threshold even when the subaccount was created static."""
+        grow_threshold = self.grow_intraday_drawdown_threshold_override
+        if grow_threshold is not None and bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
+            return grow_threshold
         if self.intraday_drawdown_threshold_override is not None and bucket != MinerBucket.PRO_FUNDED:
             return self.intraday_drawdown_threshold_override
         if self.drawdown_criteria == DrawdownCriteria.STATIC and not bucket.is_pro:
@@ -377,6 +388,13 @@ class MinerBucketState:
         if bucket == MinerBucket.ELIMINATED and len(self.entries) >= 2:
             bucket = self.entries[-2].bucket
         return not bucket.is_pro
+
+    @property
+    def static_drawdown_threshold(self) -> float:
+        """The drawdown limit from the starting balance under the static rules."""
+        if self.static_drawdown_threshold_override is not None:
+            return self.static_drawdown_threshold_override
+        return ValiConfig.SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD
 
     @property
     def soft_breach(self) -> bool:
@@ -743,7 +761,7 @@ class ChallengePeriodManager(CacheController):
         bucket = state.current_bucket
         if bucket.is_pro:
             return None
-        threshold_pct = ValiConfig.SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD * 100
+        threshold_pct = state.static_drawdown_threshold * 100
         if state.drawdown.static_drawdown_pct > threshold_pct:
             logger.warning(f"[CHALLENGE] BREACH static drawdown {threshold_pct}%: {state}")
             return cls._drawdown_reason(bucket, "STATIC")
@@ -2011,10 +2029,12 @@ class ChallengePeriodManager(CacheController):
         drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING,
         intraday_drawdown_threshold: float | None = None,
         eod_hwm_threshold: float | None = None,
+        static_drawdown_threshold: float | None = None,
+        grow_intraday_drawdown_threshold: float | None = None,
     ) -> bool:
         """
         Set or update a miner's bucket information, replace_top to override most recent entry.
-        drawdown_criteria, intraday_drawdown_threshold and eod_hwm_threshold are set only on first creation
+        drawdown_criteria and the four drawdown limits (see MinerBucketState) are set only on first creation
         and ignored for existing states.
 
         Only persists to disk on first creation - both are write-once, and updates to
@@ -2027,7 +2047,9 @@ class ChallengePeriodManager(CacheController):
             if hotkey not in self.miner_states:
                 self.miner_states[hotkey] = MinerBucketState(hotkey, [BucketEntry(bucket, start_time_ms)], drawdown_criteria=drawdown_criteria,
                                                           intraday_drawdown_threshold_override=intraday_drawdown_threshold,
-                                                          eod_hwm_threshold_override=eod_hwm_threshold)
+                                                          eod_hwm_threshold_override=eod_hwm_threshold,
+                                                          static_drawdown_threshold_override=static_drawdown_threshold,
+                                                          grow_intraday_drawdown_threshold_override=grow_intraday_drawdown_threshold)
                 is_new = True
                 self._save_to_disk()
             else:
@@ -2082,6 +2104,9 @@ class ChallengePeriodManager(CacheController):
                     ('eod', old.eod_drawdown_pct, new.eod_drawdown_pct, state.eod_drawdown_threshold_pct),
                     ('trailing', old.trailing_drawdown_pct, new.trailing_drawdown_pct, state.eod_drawdown_threshold_pct),
                 )
+                if state.static_rules_apply:
+                    rules += (('static', old.static_drawdown_pct, new.static_drawdown_pct,
+                               state.static_drawdown_threshold * 100),)
                 for rule, before, after, threshold in rules:
                     if after > threshold and after > before:
                         return False, (f"{rule} drawdown would go from {before:.2f}% to {after:.2f}%, past the "
@@ -2211,7 +2236,7 @@ class ChallengePeriodManager(CacheController):
             **state.drawdown.to_dict(),
             "intraday_drawdown_threshold": intraday_threshold,
             "eod_drawdown_threshold": eod_threshold,
-            "static_drawdown_threshold": ValiConfig.SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD,
+            "static_drawdown_threshold": state.static_drawdown_threshold,
             "static_eod_drawdown_threshold": ValiConfig.SUBACCOUNT_STATIC_EOD_DRAWDOWN_THRESHOLD,
             "drawdown_criteria": criteria.value,
             "static_rules_apply": state.static_rules_apply,
