@@ -121,7 +121,7 @@ Open the trading account of a miner on the [standard account track](miner.md#sta
 - `--tier` - Leverage tier: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
 - `--prompt/--no-prompt` - Whether to prompt for confirmation
 
-Under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) the collateral the account is sized on is burned at opening and the command shows the theta burned and its dollar cost; the rest of the deposit stays withdrawable. Confirming signs your consent to the burn (`burn_collateral`), which an opening under the burn rules requires.
+Under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) the collateral the account is sized on is burned at opening and the command shows the theta burned and its dollar cost; the rest of the deposit stays withdrawable. Confirming signs your consent to the burn (`burn_collateral`) and the subnet it is for (`netuid`, from `--network`), which an opening under the burn rules requires.
 
 #### Close Account
 ```bash

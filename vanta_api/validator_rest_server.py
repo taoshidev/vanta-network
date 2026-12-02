@@ -1575,8 +1575,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           }'
 
         leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. The signature
-        is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce and timestamp;
-        nonce and timestamp are single use within the NonceManager window, so every request is freshly signed. A
+        is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce and timestamp, plus
+        burn_collateral and netuid when sent (an opening under the burn rules needs both: burn_collateral true and the
+        validator's netuid); nonce and timestamp are single use within the NonceManager window, so every request is
+        freshly signed. A
         rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
         """
         if not self.contract_manager:
@@ -1629,6 +1631,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 if not isinstance(data['burn_collateral'], bool):
                     return jsonify({'error': 'burn_collateral must be true or false'}), 400
                 signed_fields["burn_collateral"] = data['burn_collateral']
+            if 'netuid' in data:
+                # The subnet the request is for, signed with the rest: an opening that burns needs it
+                if not isinstance(data['netuid'], int) or isinstance(data['netuid'], bool):
+                    return jsonify({'error': 'netuid must be an integer'}), 400
+                signed_fields["netuid"] = data['netuid']
             signed = json.dumps(signed_fields, sort_keys=True).encode('utf-8')
             try:
                 is_valid = keypair.verify(signed, signature)
@@ -1655,7 +1662,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         try:
             opened, message, account = self.contract_manager.open_standard_miner_account(
-                data['miner_hotkey'], leverage_tier, data.get('burn_collateral') is True)
+                data['miner_hotkey'], leverage_tier, data.get('burn_collateral') is True, data.get('netuid'))
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,

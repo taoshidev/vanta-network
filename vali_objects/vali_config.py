@@ -636,9 +636,14 @@ class ValiConfig:
     STANDARD_MINER_BURN_START_MS_TESTNET = None
     # A refund is paid over this many days: a day pays at most this share of it
     STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
-    # An opening burn whose outcome is unknown has this long to show in the collateral balance before it is taken as
-    # not landed and the opening may start afresh
-    STANDARD_MINER_BURN_SETTLE_MS = 30 * 60 * 1000
+    # An opening burn settles from its own signed transaction: landed once its receipt is in the finalized block (or,
+    # where the node does not serve it, this many blocks deep), and never given up while it can still be mined; one
+    # still unsettled this long after it was signed alerts the operator
+    STANDARD_MINER_BURN_CONFIRMATIONS = 3
+    STANDARD_MINER_BURN_ALERT_MS = 30 * 60 * 1000
+    # A burn whose nonce another transaction took is given up only once every read for this long says so (a node's
+    # transaction index can lag its state)
+    STANDARD_MINER_BURN_REPLACED_CONFIRM_MS = 10 * 60 * 1000
     # Refunds pay nothing while the emissions ledger's newest chunk ended longer ago than this (what is owed waits)
     STANDARD_MINER_REFUND_LEDGER_MAX_AGE_MS = 36 * 60 * 60 * 1000
 

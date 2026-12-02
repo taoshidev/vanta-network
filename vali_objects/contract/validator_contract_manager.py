@@ -26,6 +26,7 @@ from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.utils.elimination.elimination_client import EliminationClient
 from vali_objects.validator_broadcast_base import ValidatorBroadcastBase
 from vali_objects.position_management.position_manager_client import PositionManagerClient
+from vali_objects.contract import opening_burn
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode
@@ -102,8 +103,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         # One account opening at a time per hotkey
         self._account_locks: Dict[str, threading.Lock] = {}
         self._account_locks_guard = threading.Lock()
-        # Account openings whose burn is not settled (sent, or landed before the record was written), kept on disk:
-        # a retry or a restart opens the account on the record the burn paid for, never burning again (mothership)
+        # Account openings whose burn is not settled (signed, sent, or landed before the record was written), kept on
+        # disk with the signed transaction: a retry or a restart sends that same transaction again and opens the account
+        # on the record it paid for once it lands, never signing another while it can still land (mothership)
+        self._burn_intents_lock = threading.Lock()
+        self._burn_intents_unreadable = False
         self._burn_intents: Dict[str, dict] = self._load_burn_intents()
 
         # Create RPC clients (forward compatibility - no parameter passing)
@@ -149,6 +153,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self.OWNERSHIP_FAILURE_COOLDOWN_S = 30.0
 
         self._slack_notifier = slack_notifier
+        if self._burn_intents_unreadable and self.is_mothership:
+            self._alert(f"The pending account opening burns in {self._burn_intents_file()} cannot be read: openings "
+                        f"under the burn rules are refused until the file is repaired")
 
         # --collateral.chain_endpoint (e.g. a self-hosted node at ws://10.0.0.5:9944) carries
         # collateral traffic only; the metagraph and weight setting stay on --subtensor.chain_endpoint.
@@ -453,10 +460,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 deposit_amount = next(
                     arg["value"] for arg in extrinsic.value["call"]["call_args"] if arg["name"] == "alpha_amount")
                 deposit_amount_theta = self.to_theta(deposit_amount)
-                if self.has_pending_burn(miner_hotkey):
-                    return {"successfully_processed": False,
-                            "error_message": "An account opening's burn is being settled; deposit once the account is "
-                                             "open (send the opening request again)"}
 
                 # # Check collateral balance limit before processing
                 # try:
@@ -578,22 +581,27 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         """
         return self._set_miner_account_size(hotkey, TimeUtil.now_in_millis())
 
-    def open_standard_miner_account(self, hotkey: str, leverage_tier: int,
-                                    burn_consent: bool = False) -> tuple[bool, str, Optional[dict]]:
+    def open_standard_miner_account(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
+                                    netuid: Optional[int] = None) -> tuple[bool, str, Optional[dict]]:
         """Mothership only: open a hotkey's account, sized from its collateral at today's price, and broadcast it.
         From the burn start on, the opening burns the collateral it is sized on, and only with the miner's signed
-        consent (burn_consent). Returns (opened, message for the miner, record dict); an opened account comes back, a
-        missing step redone."""
+        consent (burn_consent) for this subnet (netuid). Returns (opened, message for the miner, record dict); an opened
+        account comes back, a missing step redone."""
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Account openings are only processed by the mothership validator", None
         with self._account_lock(hotkey):
             try:
                 record = self._settle_burn_intent(hotkey)
                 already_opened = False
-                if record is None:
+                if record is not None:
+                    # The burn landed: the account opens on the record it paid for, if the hotkey still may open one
+                    existing = self._landed_burn_opening(hotkey, record)
+                    if existing is not None:
+                        record, already_opened = existing, True
+                else:
                     record, already_opened = self._standard_miner_opening(hotkey, leverage_tier)
                     if not already_opened:
-                        record = self._burn_opening_collateral(hotkey, record, burn_consent)
+                        record = self._burn_opening_collateral(hotkey, record, burn_consent, netuid)
             except OpeningRejected as e:
                 logger.info(f"Account opening for {hotkey} rejected: {e}")
                 return False, str(e), None
@@ -619,90 +627,214 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         logger.info(f"{hotkey}: {message}")
         return True, message, record.to_dict()
 
-    # A burn whose outcome is unknown is given this long to show in the balance before it is taken as not landed
     BURN_TOLERANCE_THETA = 1e-6
+    # How long an opening waits for its burn to settle before answering the miner to send the request again
+    BURN_WAIT_S = 90.0
+    BURN_POLL_S = 6.0
 
     def _burn_intents_file(self) -> str:
         return ValiBkpUtils.get_vali_dir(running_unit_tests=self.running_unit_tests) + "standard_miner_burn_intents.json"
 
     def _load_burn_intents(self) -> Dict[str, dict]:
+        """The pending burns on disk. A file that exists but cannot be read pauses every opening under the burn rules
+        (a burn it held could still land, and a fresh opening would burn again) until an operator repairs it."""
+        path = self._burn_intents_file()
+        if not os.path.exists(path):
+            return {}
         try:
-            if os.path.exists(self._burn_intents_file()):
-                with open(self._burn_intents_file()) as f:
-                    return dict(json.load(f))
+            with open(path) as f:
+                return dict(json.load(f))
         except Exception as e:
-            logger.critical(f"Could not read the pending account opening burns: {e}")
-        return {}
+            self._burn_intents_unreadable = True
+            logger.critical(f"Could not read the pending account opening burns in {path}: {e}. Openings under the burn "
+                            f"rules are refused until the file is repaired")
+            return {}
 
     def _save_burn_intents(self) -> None:
-        ValiBkpUtils.write_file(self._burn_intents_file(), self._burn_intents)
+        """Called under _burn_intents_lock: the whole file written beside it, flushed to disk, then moved into place, so
+        a crash leaves the old file or the new one, never part of one."""
+        path = self._burn_intents_file()
+        directory = os.path.dirname(path)
+        os.makedirs(directory, exist_ok=True)
+        temp = path + ".tmp"
+        with open(temp, "w") as f:
+            json.dump(self._burn_intents, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+        try:
+            descriptor = os.open(directory, os.O_RDONLY)
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+        except OSError:
+            pass
 
-    def _drop_burn_intent(self, hotkey: str) -> None:
-        if self._burn_intents.pop(hotkey, None) is not None:
+    def _update_burn_intent(self, hotkey: str, **fields) -> None:
+        with self._burn_intents_lock:
+            self._burn_intents[hotkey].update(fields)
             self._save_burn_intents()
 
+    def _drop_burn_intent(self, hotkey: str) -> None:
+        with self._burn_intents_lock:
+            if self._burn_intents.pop(hotkey, None) is not None:
+                self._save_burn_intents()
+
     def has_pending_burn(self, hotkey: str) -> bool:
-        """Whether an account opening's burn for this hotkey is not settled yet: its collateral balance must not move
-        (a deposit or a withdrawal would hide whether the burn landed)."""
+        """Whether an account opening's burn for this hotkey is not settled yet."""
         return hotkey in self._burn_intents
 
-    def _burn_opening_collateral(self, hotkey: str, record: StandardMinerAccount,
-                                 burn_consent: bool) -> StandardMinerAccount:
+    def _owner_secrets(self) -> tuple[str, str]:
+        return ValiUtils.get_secret("collateral_owner_address"), ValiUtils.get_secret("collateral_owner_private_key")
+
+    def _sign_opening_burn(self, hotkey: str, amount_rao: int) -> dict:
+        owner_address, owner_private_key = self._owner_secrets()
+        try:
+            return opening_burn.sign_slash(self.collateral_manager, hotkey, amount_rao, owner_address, owner_private_key)
+        finally:
+            del owner_private_key
+
+    def _send_opening_burn(self, burn: dict) -> None:
+        opening_burn.send(self.collateral_manager, burn)
+
+    def _opening_burn_outcome(self, burn: dict) -> str:
+        return opening_burn.outcome(self.collateral_manager, burn, ValiUtils.get_secret("collateral_owner_address"))
+
+    def _burn_slashed_alpha(self, hotkey: str, amount_rao: int) -> None:
+        """Burns the vault's share of a landed opening burn, as slash_miner_collateral does for a slash: once (marked in
+        the intent before it is sent); a failure leaves it in the slashed pool for an operator, as for any slash."""
+        intent = self._burn_intents.get(hotkey)
+        if intent is None or intent.get("alpha_burn_sent"):
+            return
+        self._update_burn_intent(hotkey, alpha_burn_sent=True)
+        burn_amount_rao = int(amount_rao * ValiConfig.SLASH_BURN_PROPORTION)
+        vault_password = ValiUtils.get_secret("gcp_vali_pw_name")
+        try:
+            self.collateral_manager.burn(amount=burn_amount_rao, vault_stake=self.wallet.hotkey.ss58_address,
+                                         vault_wallet=self.wallet, wallet_password=vault_password)
+            logger.info(f"Burned {burn_amount_rao} rao of the opening burn for {hotkey}")
+        except Exception as e:
+            logger.critical(f"The opening burn for {hotkey} landed but burning {burn_amount_rao} rao of it failed; it "
+                            f"remains in the slashedCollateral pool: {e}")
+        finally:
+            del vault_password
+
+    def _alert(self, message: str) -> None:
+        logger.critical(message)
+        if self._slack_notifier:
+            try:
+                self._slack_notifier.send_message(f"🚨 {message}", level="error", bypass_cooldown=True)
+            except Exception as e:
+                logger.error(f"Slack alert failed: {e}")
+
+    def _await_opening_burn(self, hotkey: str, wait_s: float) -> str:
+        """Sends the intent's signed burn (again) and reads its outcome until it settles or wait_s passes: LANDED (the
+        intent marked, the vault's share burned), NEVER (it can never be mined: reverted, or its nonce taken by another
+        transaction on every read for STANDARD_MINER_BURN_REPLACED_CONFIRM_MS; the intent dropped) or PENDING."""
+        burn = self._burn_intents[hotkey]["burn"]
+        deadline = time.monotonic() + wait_s
+        while True:
+            self._send_opening_burn(burn)
+            result = self._opening_burn_outcome(burn)
+            if result == opening_burn.LANDED:
+                self._update_burn_intent(hotkey, landed=True, replaced_since_ms=None)
+                self._burn_slashed_alpha(hotkey, burn["amount_rao"])
+                return opening_burn.LANDED
+            never = result == opening_burn.REVERTED
+            if result == opening_burn.REPLACED:
+                now_ms = TimeUtil.now_in_millis()
+                since_ms = self._burn_intents[hotkey].get("replaced_since_ms")
+                if since_ms is None:
+                    self._update_burn_intent(hotkey, replaced_since_ms=now_ms)
+                never = since_ms is not None and now_ms - since_ms >= ValiConfig.STANDARD_MINER_BURN_REPLACED_CONFIRM_MS
+            elif self._burn_intents[hotkey].get("replaced_since_ms") is not None:
+                self._update_burn_intent(hotkey, replaced_since_ms=None)
+            if never:
+                logger.warning(f"The opening burn {burn['tx_hash']} for {hotkey} can never land ({result}); dropping it")
+                self._drop_burn_intent(hotkey)
+                return opening_burn.NEVER
+            if time.monotonic() >= deadline:
+                return opening_burn.PENDING
+            time.sleep(self.BURN_POLL_S)
+
+    def _burn_opening_collateral(self, hotkey: str, record: StandardMinerAccount, burn_consent: bool,
+                                 netuid: Optional[int] = None) -> StandardMinerAccount:
         """From STANDARD_MINER_BURN_START_MS on, an opening burns the collateral it is sized on (the locked theta) out of
-        the contract before the account exists; the rest of the deposit stays and withdraws freely. The burn is written
-        to disk before it is sent, so a retry or a restart settles it from there and never sizes or burns again."""
+        the contract before the account exists; the rest of the deposit stays and withdraws freely. The burn is one
+        signed transaction, written to disk before it is sent: a retry or a restart sends it again and settles it from
+        its receipt (opening_burn), so it never burns twice and never opens without it."""
         start_ms = ValiConfig.standard_miner_burn_start_ms(self.is_testnet)
         if start_ms is None or record.opened_at_ms < start_ms:
             return record
         if not burn_consent:
             raise OpeningRejected("This opening burns the collateral the account is sized on: the request must sign "
                                   "burn_collateral: true (update vanta-cli)")
+        own_netuid = getattr(self.config, "netuid", None)
+        if own_netuid is not None and (netuid is None or isinstance(netuid, bool) or int(netuid) != int(own_netuid)):
+            raise OpeningRejected(f"This opening burns collateral: the request must sign the subnet it is for (netuid "
+                                  f"{own_netuid}) (update vanta-cli)")
+        if self._burn_intents_unreadable:
+            raise OpeningRejected("Openings that burn collateral are paused while this validator's record of pending "
+                                  "burns is repaired; nothing was taken. Try again later")
         if record.locked_theta > self.max_theta + self.BURN_TOLERANCE_THETA:
             raise OpeningRejected(f"The account needs {record.locked_theta:.4f} theta burned, more than the "
                                   f"{self.max_theta:.0f} theta one burn takes: open a smaller account (a lower deposit "
                                   f"or tier)")
-        balance_before = self.get_miner_collateral_balance(hotkey)
-        if balance_before is None or balance_before < record.locked_theta - self.BURN_TOLERANCE_THETA:
+        balance = self.get_miner_collateral_balance(hotkey)
+        if balance is None or balance < record.locked_theta - self.BURN_TOLERANCE_THETA:
             raise OpeningRejected("The collateral balance could not be read; try again shortly")
         record = replace(record, burned_theta=record.locked_theta)
-        self._burn_intents[hotkey] = {"record": record.to_dict(), "balance_before": balance_before,
-                                      "created_ms": TimeUtil.now_in_millis(), "landed": False}
-        self._save_burn_intents()
-        if not self.slash_miner_collateral(hotkey, record.locked_theta):
-            # It may still land: the intent stays, and the next request settles it
-            logger.critical(f"The opening burn of {record.locked_theta} theta for {hotkey} is unconfirmed")
-            raise OpeningRejected("The burn of the collateral could not be confirmed yet. Send the request again in a few "
-                                  "minutes: nothing more is taken, and the account opens once the burn shows")
-        self._burn_intents[hotkey]["landed"] = True
-        self._save_burn_intents()
-        return record
+        try:
+            burn = self._sign_opening_burn(hotkey, opening_burn.theta_to_rao(record.locked_theta))
+        except Exception as e:
+            logger.error(f"Could not sign the opening burn for {hotkey}: {e}")
+            raise OpeningRejected("The burn of the collateral could not be prepared; nothing was taken. Try again "
+                                  "shortly")
+        with self._burn_intents_lock:
+            self._burn_intents[hotkey] = {"record": record.to_dict(), "burn": burn,
+                                          "created_ms": TimeUtil.now_in_millis(), "landed": False}
+            try:
+                self._save_burn_intents()
+            except Exception as e:
+                self._burn_intents.pop(hotkey, None)
+                logger.error(f"Could not write the opening burn for {hotkey}; not sending it: {e}")
+                raise OpeningRejected("The burn of the collateral could not be recorded; nothing was taken. Try again "
+                                      "shortly")
+        logger.info(f"Sending the opening burn {burn['tx_hash']} of {record.locked_theta} theta for {hotkey}")
+        result = self._await_opening_burn(hotkey, self.BURN_WAIT_S)
+        if result == opening_burn.LANDED:
+            return record
+        if result == opening_burn.NEVER:
+            raise OpeningRejected("The burn of the collateral did not go through; nothing was taken. Send the request "
+                                  "again")
+        logger.warning(f"The opening burn {burn['tx_hash']} for {hotkey} is not settled yet")
+        raise OpeningRejected("The burn of the collateral is not confirmed yet. Send the request again in a few "
+                              "minutes: nothing more is taken, and the account opens once the burn is confirmed")
 
     def _settle_burn_intent(self, hotkey: str) -> Optional[StandardMinerAccount]:
-        """The record an earlier opening burned for, once its burn shows: the account opens on it with nothing burned
-        again. None when there is none, or when its burn did not land (the intent is dropped and the opening starts
-        afresh). Raises OpeningRejected while it cannot be told yet."""
+        """The record an earlier opening's burn paid for, once its transaction landed: the account opens on it with
+        nothing burned again. None when there is none, or when it can never land (dropped: the opening starts afresh).
+        Raises OpeningRejected while it can still land; it is never given up on a timer, only alerted on."""
         intent = self._burn_intents.get(hotkey)
         if intent is None:
             return None
         record = StandardMinerAccount.from_dict(intent["record"])
         if intent.get("landed"):
+            self._burn_slashed_alpha(hotkey, intent["burn"]["amount_rao"])
             return record
-        balance = self.get_miner_collateral_balance(hotkey)
-        if balance is None:
-            raise OpeningRejected("The collateral balance could not be read; try again shortly")
-        if balance <= intent["balance_before"] - record.burned_theta + self.BURN_TOLERANCE_THETA:
-            logger.warning(f"The unconfirmed opening burn for {hotkey} landed; opening its account")
-            intent["landed"] = True
-            self._save_burn_intents()
+        result = self._await_opening_burn(hotkey, 0.0)
+        if result == opening_burn.LANDED:
+            logger.warning(f"The opening burn for {hotkey} landed; opening its account")
             return record
-        if TimeUtil.now_in_millis() - intent["created_ms"] < ValiConfig.STANDARD_MINER_BURN_SETTLE_MS:
-            raise OpeningRejected("The burn of the collateral is still being confirmed. Send the request again in a few "
-                                  "minutes: nothing more is taken")
-        logger.critical(f"The opening burn for {hotkey} did not land in "
-                        f"{ValiConfig.STANDARD_MINER_BURN_SETTLE_MS // 60_000} minutes (balance {balance}, before "
-                        f"{intent['balance_before']}); dropping it: {intent}")
-        self._drop_burn_intent(hotkey)
-        return None
+        if result == opening_burn.NEVER:
+            return None
+        if TimeUtil.now_in_millis() - intent["created_ms"] >= ValiConfig.STANDARD_MINER_BURN_ALERT_MS:
+            self._alert(f"The opening burn {intent['burn']['tx_hash']} for {hotkey} is unsettled after "
+                        f"{(TimeUtil.now_in_millis() - intent['created_ms']) // 60_000} minutes (nonce "
+                        f"{intent['burn']['nonce']}). It is never dropped on a timer: check it on chain")
+        raise OpeningRejected("The burn of the collateral is still being confirmed. Send the request again in a few "
+                              "minutes: nothing more is taken")
 
     def close_standard_miner_account(self, hotkey: str, netuid: Optional[int] = None) -> tuple[bool, str, Optional[dict]]:
         """Mothership only: close, at its miner's signed request, an account that burned its collateral: ACCOUNT_CLOSED
@@ -781,9 +913,22 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if not result.get("successfully_processed"):
             raise RuntimeError(f"Could not move {hotkey} onto all markets: {result.get('error_message')}")
 
-    def _standard_miner_opening(self, hotkey: str, leverage_tier: int) -> tuple[StandardMinerAccount, bool]:
-        """The record an opening earns and whether it existed, or OpeningRejected: only a post-cutoff hotkey with collateral
-        that is not eliminated, a validator, an entity or trading on the existing rules opens (an open account stays)."""
+    def _landed_burn_opening(self, hotkey: str, record: StandardMinerAccount) -> Optional[StandardMinerAccount]:
+        """After an opening's burn landed: the account already written (a step after it failed), or None to write the
+        burned record. A hotkey that may no longer open one (eliminated, an entity or a validator since) is refused with
+        the landed burn kept, never burned again, and the operator alerted: the miner paid for an account it did not
+        get."""
+        try:
+            return self._opening_checks(hotkey)
+        except OpeningRejected as e:
+            self._alert(f"The opening burn for {hotkey} landed ({record.burned_theta} theta, "
+                        f"{self._burn_intents.get(hotkey, {}).get('burn', {}).get('tx_hash')}) but its account cannot "
+                        f"open: {e}. The landed burn is kept; refund or open it by hand")
+            raise
+
+    def _opening_checks(self, hotkey: str) -> Optional[StandardMinerAccount]:
+        """The open account a hotkey already has, None when it may open one, or OpeningRejected: only a post-cutoff
+        hotkey that is not eliminated, a validator, an entity or trading on the existing rules opens."""
         after_cutoff = self._metagraph_client.is_registered_after_cutoff(hotkey)
         if after_cutoff is None:
             raise OpeningRejected("This hotkey is not in the last metagraph sync; try again shortly")
@@ -797,7 +942,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if existing is not None:
             if existing.is_closed:
                 raise OpeningRejected("This account is closed and cannot reopen")
-            return existing, True
+            return existing
         hotkeys, stake_weights = self._metagraph_client.get_hotkeys(), self._metagraph_client.get_stake_weight()
         index = hotkeys.index(hotkey) if hotkey in hotkeys else -1
         if 0 <= index < len(stake_weights) and is_validator_stake_weight(stake_weights[index]):
@@ -806,6 +951,14 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             raise OpeningRejected("An entity hotkey cannot open a trading account")
         if self._challenge_period_client.has_miner(hotkey):
             raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account")
+        return None
+
+    def _standard_miner_opening(self, hotkey: str, leverage_tier: int) -> tuple[StandardMinerAccount, bool]:
+        """The record an opening earns and whether it existed, or OpeningRejected (_opening_checks): sized from the
+        collateral at today's price (an open account stays)."""
+        existing = self._opening_checks(hotkey)
+        if existing is not None:
+            return existing, True
         collateral_theta = self.get_miner_collateral_balance(hotkey)
         if collateral_theta is None:
             raise OpeningRejected("The collateral balance could not be read; try again shortly")
@@ -881,11 +1034,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 error_msg = f"Insufficient collateral balance. Available: {theta_current_balance}, Requested: {amount}"
                 logger.error(error_msg)
                 return {"successfully_processed": False, "error_message": error_msg}
-
-            if self.has_pending_burn(miner_hotkey):
-                return {"successfully_processed": False,
-                        "error_message": "An account opening's burn is being settled; withdraw once the account is open "
-                                         "(send the opening request again)"}
 
             free_above = self.max_theta
             record = self._miner_account_client.get_standard_account(miner_hotkey)

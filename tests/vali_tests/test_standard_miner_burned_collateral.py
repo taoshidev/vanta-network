@@ -6,6 +6,9 @@ funded above that cost; nothing otherwise), the signed close, and the refund pai
 STANDARD_MINER_REFUND_PAYOUT_DAYS days. Every service is mocked: no test servers are started.
 """
 import json
+import os
+import shutil
+import tempfile
 import threading
 import unittest
 import uuid
@@ -16,15 +19,18 @@ from unittest.mock import MagicMock, Mock, patch
 from bittensor_wallet import Keypair
 from flask import Flask
 
+from web3.exceptions import TransactionNotFound
+
+from entity_management.entity_manager import EntityManager
 from tests.vali_tests.base_objects.test_base import TestBase
 from time_util.time_util import MS_IN_WEEK, TimeUtil
+from vali_objects.contract import opening_burn
 from vali_objects.contract.validator_contract_manager import ValidatorContractManager
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager
-from vali_objects.miner_account.standard_miner import (REFUND_KEEPING_REASONS, StandardMinerAccount, funded_since_ms,
-                                                       net_pnl_since_usd, refund_earned_usd)
-from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
+from vali_objects.miner_account.standard_miner import (REFUND_KEEPING_REASONS, OpeningRejected, StandardMinerAccount,
+                                                       funded_since_ms, net_pnl_since_usd, refund_earned_usd)
 from vali_objects.scoring.debt_based_scoring import DebtBasedScoring, PayoutSettlement
 from vali_objects.scoring.weight_calculator_manager import WeightCalculatorManager
 from vali_objects.utils.elimination.elimination_manager import EliminationManager
@@ -237,22 +243,28 @@ def bare_contract_manager() -> ValidatorContractManager:
     m._account_locks = {}
     m._account_locks_guard = threading.Lock()
     m._burn_intents = {}
+    m._burn_intents_lock = threading.Lock()
+    m._burn_intents_unreadable = False
     m._save_burn_intents = MagicMock()
+    m._slack_notifier = None
+    m.BURN_WAIT_S = 0.0
+    m.BURN_POLL_S = 0.0
     return m
 
 
 class TestTheOpeningBurn(TestBase):
-    """From the start date on, an opening burns the locked theta, with the miner's signed consent, before the record is
-    written; the burn is kept on disk until the record exists, so neither a retry nor a restart burns twice; before the
-    start, or with the switch off, nothing changes."""
+    """From the start date on, an opening burns the locked theta, with the miner's signed consent for this subnet, as
+    one signed transaction written to disk before it is sent. It opens only once that transaction landed; while it can
+    still land, every retry sends the same transaction again and nothing else is signed, however long it takes; only
+    once it can never land does a new opening sign a new one. Before the start, or with the switch off, nothing
+    changes. The chain is faked at the transaction: signed, sent, and its outcome."""
 
     def setUp(self):
         super().setUp()
         m = bare_contract_manager()
-        self.balance = 10.0
-        m.get_miner_collateral_balance = MagicMock(side_effect=lambda hotkey: self.balance)
-        m.slash_miner_collateral = MagicMock(side_effect=self._slash)
+        m.get_miner_collateral_balance = MagicMock(return_value=10.0)
         m._standard_miner_opening = MagicMock(side_effect=lambda hotkey, tier: (record(), False))
+        m._opening_checks = MagicMock(return_value=None)
         m._challenge_period_client = MagicMock()
         m._challenge_period_client.has_miner.return_value = False
         m._trade_all_markets = MagicMock()
@@ -260,17 +272,25 @@ class TestTheOpeningBurn(TestBase):
         m._miner_account_client.open_standard_account.side_effect = lambda hotkey, rec: rec
         m._broadcast_standard_miner_opening = MagicMock()
         m._add_opening_state = MagicMock()
-        m._elimination_client = MagicMock()
-        m._elimination_client.get_elimination.return_value = None
-        m._entity_collateral_client = MagicMock()
-        m._entity_collateral_client.compute_entity_required_collateral.return_value = 0.0
+        m.slash_miner_collateral = MagicMock(side_effect=AssertionError("an opening burn never goes through the "
+                                                                        "capped slash"))
+        m.collateral_manager = MagicMock()
+        m.wallet = MagicMock()
+        m._sign_opening_burn = MagicMock(side_effect=self._sign)
+        m._send_opening_burn = MagicMock()
+        m._opening_burn_outcome = MagicMock(side_effect=lambda burn: self.outcomes[burn["tx_hash"]])
+        secrets = patch("vali_objects.contract.validator_contract_manager.ValiUtils.get_secret", return_value="secret")
+        secrets.start()
+        self.addCleanup(secrets.stop)
         self.m = m
-        self.lands = True
+        self.signed = []
+        self.outcomes = {}
 
-    def _slash(self, hotkey, amount):
-        if self.lands:
-            self.balance -= amount
-        return self.lands
+    def _sign(self, hotkey, amount_rao):
+        tx_hash = f"0xtx{len(self.signed) + 1}"
+        self.signed.append((hotkey, amount_rao))
+        self.outcomes[tx_hash] = opening_burn.LANDED
+        return {"tx_hash": tx_hash, "raw_tx": "0xraw", "nonce": 40 + len(self.signed), "amount_rao": amount_rao}
 
     def _start(self, mainnet=None, testnet=None):
         for name, value in (("STANDARD_MINER_BURN_START_MS", mainnet), ("STANDARD_MINER_BURN_START_MS_TESTNET", testnet)):
@@ -278,86 +298,158 @@ class TestTheOpeningBurn(TestBase):
             switch.start()
             self.addCleanup(switch.stop)
 
-    def _open(self, consent=True):
-        return self.m.open_standard_miner_account(HOTKEY, 3, consent)
+    def _open(self, consent=True, netuid=8):
+        return self.m.open_standard_miner_account(HOTKEY, 3, consent, netuid)
+
+    def _pending_first(self):
+        """The next signed burn stays pending until told otherwise."""
+        sign = self.m._sign_opening_burn.side_effect
+
+        def sign_pending(hotkey, amount_rao):
+            burn = sign(hotkey, amount_rao)
+            self.outcomes[burn["tx_hash"]] = opening_burn.PENDING
+            self.m._sign_opening_burn.side_effect = sign
+            return burn
+        self.m._sign_opening_burn.side_effect = sign_pending
 
     def test_off_or_before_the_start_nothing_is_burned(self):
         for mainnet in (None, NOW_MS + 1):
             with self.subTest(start=mainnet):
                 self._start(mainnet=mainnet, testnet=NOW_MS)
-                self.m.slash_miner_collateral.reset_mock()
-                opened, message, account = self._open(consent=False)
+                opened, message, account = self._open(consent=False, netuid=None)
                 self.assertTrue(opened, message)
-                self.m.slash_miner_collateral.assert_not_called()
                 self.assertIsNone(account["burned_theta"])
                 self.assertIn("locking", message)
+        self.assertEqual(self.signed, [])
 
-    def test_from_the_start_the_locked_theta_is_burned_with_consent_and_recorded(self):
+    def test_from_the_start_the_locked_theta_is_burned_once_with_consent_for_this_subnet(self):
         self._start(mainnet=NOW_MS)
-        opened, message, _ = self._open(consent=False)
-        self.assertFalse(opened)
-        self.assertIn("burn_collateral", message)
-        self.m.slash_miner_collateral.assert_not_called()
+        for consent, netuid, refusal in ((False, 8, "burn_collateral"), (True, None, "netuid 8"),
+                                         (True, 116, "netuid 8"), (True, True, "netuid 8")):
+            with self.subTest(consent=consent, netuid=netuid):
+                opened, message, _ = self._open(consent=consent, netuid=netuid)
+                self.assertFalse(opened)
+                self.assertIn(refusal, message)
+        self.assertEqual(self.signed, [])
         opened, message, account = self._open()
         self.assertTrue(opened, message)
-        self.m.slash_miner_collateral.assert_called_once_with(HOTKEY, LOCKED)
+        self.assertEqual(self.signed, [(HOTKEY, 5_000_000_000)])
+        self.m._send_opening_burn.assert_called_once()
         self.assertEqual(account["burned_theta"], LOCKED)
         self.assertIn("burning", message)
         self.assertIn("$500.00", message)
         self.assertIn("withdraws freely", message)
         self.assertEqual(self.m._burn_intents, {})
-        self.assertEqual(self.balance, 5.0)
         self.m._broadcast_standard_miner_opening.assert_called_once_with(HOTKEY, burned())
+        # The vault's share is burned once, from the landed transaction's amount
+        self.m.collateral_manager.burn.assert_called_once()
+        self.assertEqual(self.m.collateral_manager.burn.call_args.kwargs["amount"],
+                         int(5_000_000_000 * ValiConfig.SLASH_BURN_PROPORTION))
 
     def test_the_testnet_reads_its_own_start(self):
         self._start(mainnet=None, testnet=NOW_MS)
         self.m.is_testnet = True
-        _, _, account = self._open()
+        self.m.config = SimpleNamespace(netuid=116)
+        _, _, account = self._open(netuid=116)
         self.assertEqual(account["burned_theta"], LOCKED)
 
-    def test_more_than_one_burn_takes_is_refused(self):
+    def test_what_is_refused_before_anything_is_signed(self):
         self._start(mainnet=NOW_MS)
-        self.balance = 5_000.0
         self.m._standard_miner_opening.side_effect = lambda hotkey, tier: (record(locked_theta=1_500.0), False)
-        opened, message, _ = self._open()
-        self.assertFalse(opened)
-        self.assertIn("one burn takes", message)
-        self.m.slash_miner_collateral.assert_not_called()
+        self.assertIn("one burn takes", self._open()[1])
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier: (record(), False)
+        self.m.get_miner_collateral_balance.return_value = LOCKED - 0.01  # withdrawn since the sizing read
+        self.assertIn("could not be read", self._open()[1])
+        self.m.get_miner_collateral_balance.return_value = 10.0
+        self.m._burn_intents_unreadable = True
+        self.assertIn("paused", self._open()[1])
+        self.assertEqual(self.signed, [])
+        self.assertEqual(self.m._burn_intents, {})
 
-    def test_an_unconfirmed_burn_that_lands_later_opens_without_a_second_burn(self):
+    def test_a_burn_that_cannot_be_signed_or_written_is_never_sent(self):
         self._start(mainnet=NOW_MS)
-        self.lands = False
+        self.m._sign_opening_burn.side_effect = RuntimeError("execution reverted: balance too low")
         opened, message, _ = self._open()
         self.assertFalse(opened)
-        self.assertIn("could not be confirmed", message)
-        self.assertFalse(self.m._burn_intents[HOTKEY]["landed"])
+        self.assertIn("nothing was taken", message)
+        self.m._sign_opening_burn.side_effect = self._sign
+        self.m._save_burn_intents.side_effect = OSError("disk full")
+        opened, message, _ = self._open()
+        self.assertFalse(opened)
+        self.assertIn("nothing was taken", message)
+        self.m._send_opening_burn.assert_not_called()
+        self.assertEqual(self.m._burn_intents, {})
+
+    def test_a_pending_burn_is_sent_again_and_never_replaced_however_long_it_takes(self):
+        self._start(mainnet=NOW_MS)
+        self._pending_first()
+        opened, message, _ = self._open()
+        self.assertFalse(opened)
+        self.assertIn("not confirmed yet", message)
+        burn = self.m._burn_intents[HOTKEY]["burn"]
         self.m._miner_account_client.open_standard_account.assert_not_called()
-        # The balance has not moved yet: still waiting, nothing sent again
-        opened, message, _ = self._open()
-        self.assertFalse(opened)
-        self.assertIn("still being confirmed", message)
-        # Meanwhile the collateral stays where it is
-        self.assertIn("being settled", self.m.query_withdrawal_request(1.0, HOTKEY)["error_message"])
-        # It lands: the account opens on the record the burn was for
-        self.balance -= LOCKED
+        # Retries, the alert time long past: the same transaction is sent again, nothing new is signed
+        self.m._slack_notifier = MagicMock()
+        for _ in range(3):
+            opened, message, _ = self._open()
+            self.assertFalse(opened)
+            self.assertIn("still being confirmed", message)
+        self.m._slack_notifier.send_message.assert_not_called()
+        self.m._burn_intents[HOTKEY]["created_ms"] -= ValiConfig.STANDARD_MINER_BURN_ALERT_MS
+        self.assertFalse(self._open()[0])
+        self.m._slack_notifier.send_message.assert_called_once()
+        self.assertEqual(len(self.signed), 1)
+        self.assertTrue(all(call.args == (burn,) for call in self.m._send_opening_burn.call_args_list))
+        self.assertEqual(self.m._send_opening_burn.call_count, 5)
+        # It lands: the account opens on the record it paid for, not sized again
+        self.outcomes[burn["tx_hash"]] = opening_burn.LANDED
         opened, message, account = self._open()
         self.assertTrue(opened, message)
-        self.assertEqual(self.m.slash_miner_collateral.call_count, 1)
+        self.assertEqual(len(self.signed), 1)
         self.assertEqual(self.m._standard_miner_opening.call_count, 1)
         self.assertEqual(account["burned_theta"], LOCKED)
         self.assertEqual(self.m._burn_intents, {})
+        self.m.collateral_manager.burn.assert_called_once()
 
-    def test_an_unconfirmed_burn_that_never_shows_is_dropped_after_the_settle_time(self):
+    def test_a_burn_that_can_never_land_is_dropped_and_a_new_opening_signs_afresh(self):
         self._start(mainnet=NOW_MS)
-        self.lands = False
-        self._open()
-        self.m._burn_intents[HOTKEY]["created_ms"] -= ValiConfig.STANDARD_MINER_BURN_SETTLE_MS + 1
-        self.lands = True
+        # Reverted at once (the collateral was withdrawn meanwhile): refused, nothing taken
+        sign = self.m._sign_opening_burn.side_effect
+        self.m._sign_opening_burn.side_effect = lambda hotkey, amount: {
+            **sign(hotkey, amount), "tx_hash": "0xreverted"}
+        self.outcomes["0xreverted"] = opening_burn.REVERTED
+        opened, message, _ = self._open()
+        self.assertFalse(opened)
+        self.assertIn("did not go through", message)
+        self.assertEqual(self.m._burn_intents, {})
+        self.m.collateral_manager.burn.assert_not_called()
+        # Pending, then its nonce is taken by another transaction: given up only once every read says so for
+        # STANDARD_MINER_BURN_REPLACED_CONFIRM_MS (a lagging transaction index reads the same); a read in between that
+        # does not starts the wait again
+        self.m._sign_opening_burn.side_effect = sign
+        self._pending_first()
+        self.assertFalse(self._open()[0])
+        first = self.m._burn_intents[HOTKEY]["burn"]["tx_hash"]
+        self.outcomes[first] = opening_burn.REPLACED
+        clock = [NOW_MS]
+        now = patch.object(TimeUtil, "now_in_millis", side_effect=lambda: clock[0])
+        now.start()
+        self.addCleanup(now.stop)
+        self.assertIn("still being confirmed", self._open()[1])
+        clock[0] += ValiConfig.STANDARD_MINER_BURN_REPLACED_CONFIRM_MS - 1
+        self.assertIn("still being confirmed", self._open()[1])
+        self.outcomes[first] = opening_burn.PENDING
+        self.assertFalse(self._open()[0])
+        self.assertIsNone(self.m._burn_intents[HOTKEY]["replaced_since_ms"])
+        self.outcomes[first] = opening_burn.REPLACED
+        self.assertFalse(self._open()[0])
+        clock[0] += ValiConfig.STANDARD_MINER_BURN_REPLACED_CONFIRM_MS
+        self.assertEqual(len(self.signed), 2)
         opened, message, account = self._open()
         self.assertTrue(opened, message)
-        self.assertEqual(self.m.slash_miner_collateral.call_count, 2)
-        self.assertEqual(self.balance, 5.0)  # burned once
-        self.assertEqual(self.m._burn_intents, {})
+        self.assertEqual(len(self.signed), 3)
+        self.assertEqual(account["burned_theta"], LOCKED)
+        self.m.collateral_manager.burn.assert_called_once()
 
     def test_a_record_that_failed_to_write_after_the_burn_opens_on_retry_without_a_second_burn(self):
         self._start(mainnet=NOW_MS)
@@ -366,36 +458,50 @@ class TestTheOpeningBurn(TestBase):
             self._open()
         self.assertTrue(self.m._burn_intents[HOTKEY]["landed"])
         self.m._miner_account_client.open_standard_account.side_effect = lambda hotkey, rec: rec
+        self.m._send_opening_burn.reset_mock()
         opened, message, account = self._open()
         self.assertTrue(opened, message)
-        self.m.slash_miner_collateral.assert_called_once()
+        self.assertEqual(len(self.signed), 1)
+        self.m._send_opening_burn.assert_not_called()
         self.m._standard_miner_opening.assert_called_once()
+        self.m.collateral_manager.burn.assert_called_once()
         self.assertEqual(account["burned_theta"], LOCKED)
         self.assertEqual(self.m._burn_intents, {})
 
-    def test_a_pending_burn_survives_a_restart(self):
+    def test_a_landed_burn_whose_hotkey_may_no_longer_open_is_kept_and_alerted(self):
         self._start(mainnet=NOW_MS)
-        self.lands = False
+        self._pending_first()
         self._open()
-        path = ValiBkpUtils.get_vali_dir(running_unit_tests=True) + "standard_miner_burn_intents_test.json"
-        self.addCleanup(lambda: __import__("os").path.exists(path) and __import__("os").remove(path))
-        self.m._burn_intents_file = MagicMock(return_value=path)
-        ValidatorContractManager._save_burn_intents(self.m)
-        restarted = bare_contract_manager()
-        restarted._burn_intents_file = MagicMock(return_value=path)
-        self.assertEqual(ValidatorContractManager._load_burn_intents(restarted), self.m._burn_intents)
+        burn = self.m._burn_intents[HOTKEY]["burn"]
+        self.outcomes[burn["tx_hash"]] = opening_burn.LANDED
+        self.m._opening_checks.side_effect = OpeningRejected("An entity hotkey cannot open a trading account")
+        self.m._slack_notifier = MagicMock()
+        opened, message, _ = self._open()
+        self.assertFalse(opened)
+        self.assertIn("entity", message)
+        self.m._slack_notifier.send_message.assert_called_once()
+        self.assertTrue(self.m._burn_intents[HOTKEY]["landed"])
+        self.m._miner_account_client.open_standard_account.assert_not_called()
+        # Asked again, nothing is signed or sent again
+        self.m._send_opening_burn.reset_mock()
+        self.assertFalse(self._open()[0])
+        self.assertEqual(len(self.signed), 1)
+        self.m._send_opening_burn.assert_not_called()
+        self.m.collateral_manager.burn.assert_called_once()
 
-    def test_deposits_wait_while_a_burn_is_pending(self):
+    def test_a_crash_after_the_record_was_written_opens_nothing_new(self):
         self._start(mainnet=NOW_MS)
-        self.lands = False
-        self._open()
-        self.m.collateral_manager = MagicMock()
-        self.m.collateral_manager.decode_extrinsic.return_value = SimpleNamespace(value={"call": {"call_args": [
-            {"name": "hotkey", "value": HOTKEY}, {"name": "alpha_amount", "value": 10 ** 9}]}})
-        result = self.m.process_deposit_request("00")
-        self.assertFalse(result["successfully_processed"])
-        self.assertIn("being settled", result["error_message"])
-        self.m.collateral_manager.deposit.assert_not_called()
+        self.m._burn_intents[HOTKEY] = {"record": burned().to_dict(), "landed": True, "created_ms": NOW_MS,
+                                        "alpha_burn_sent": True,
+                                        "burn": {"tx_hash": "0xold", "raw_tx": "0x", "nonce": 1, "amount_rao": 1}}
+        self.m._opening_checks.return_value = burned()
+        self.m._challenge_period_client.has_miner.return_value = True
+        opened, message, _ = self._open()
+        self.assertTrue(opened)
+        self.assertIn("already opened", message)
+        self.assertEqual(self.signed, [])
+        self.m.collateral_manager.burn.assert_not_called()
+        self.assertEqual(self.m._burn_intents, {})
 
     def test_an_account_already_opened_is_not_burned_again(self):
         self._start(mainnet=NOW_MS)
@@ -404,7 +510,147 @@ class TestTheOpeningBurn(TestBase):
         opened, message, _ = self._open()
         self.assertTrue(opened)
         self.assertIn("already opened", message)
-        self.m.slash_miner_collateral.assert_not_called()
+        self.assertEqual(self.signed, [])
+
+    def test_the_pending_burns_survive_a_restart_and_an_unreadable_file_pauses_openings(self):
+        directory = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, directory)
+        path = os.path.join(directory, "standard_miner_burn_intents.json")
+        self.m._burn_intents_file = MagicMock(return_value=path)
+        self.m._burn_intents = {HOTKEY: {"record": burned().to_dict(), "landed": False, "created_ms": NOW_MS,
+                                         "burn": {"tx_hash": "0xa", "raw_tx": "0xb", "nonce": 7, "amount_rao": 5}}}
+        ValidatorContractManager._save_burn_intents(self.m)
+        self.assertEqual(os.listdir(directory), ["standard_miner_burn_intents.json"])
+        restarted = bare_contract_manager()
+        restarted._burn_intents_file = MagicMock(return_value=path)
+        self.assertEqual(ValidatorContractManager._load_burn_intents(restarted), self.m._burn_intents)
+        self.assertFalse(restarted._burn_intents_unreadable)
+        with open(path, "w") as f:
+            f.write('{"standard_miner_hotkey": {"rec')
+        self.assertEqual(ValidatorContractManager._load_burn_intents(restarted), {})
+        self.assertTrue(restarted._burn_intents_unreadable)
+        missing = bare_contract_manager()
+        missing._burn_intents_file = MagicMock(return_value=os.path.join(directory, "none.json"))
+        self.assertEqual(ValidatorContractManager._load_burn_intents(missing), {})
+        self.assertFalse(missing._burn_intents_unreadable)
+
+
+class FakeEth:
+    """The few eth calls opening_burn makes, on a chain whose finalized block, nonces and transactions are set."""
+
+    def __init__(self, head=100, finalized=97, nonce_at=None, receipt=None, known=False, finalized_served=True):
+        self.block_number, self.finalized, self.nonce_at = head, finalized, nonce_at or (lambda block: 0)
+        self.receipt, self.known, self.finalized_served = receipt, known, finalized_served
+        self.sent = []
+
+    def get_transaction_receipt(self, tx_hash):
+        if isinstance(self.receipt, Exception):
+            raise self.receipt
+        if self.receipt is None:
+            raise TransactionNotFound("not found")
+        return self.receipt
+
+    def get_block(self, tag):
+        if not self.finalized_served:
+            raise ValueError("unknown block tag")
+        return {"number": self.finalized}
+
+    def get_transaction_count(self, address, block_identifier):
+        return self.nonce_at(block_identifier)
+
+    def get_transaction(self, tx_hash):
+        if not self.known:
+            raise TransactionNotFound("not found")
+        return {"hash": tx_hash}
+
+    def send_raw_transaction(self, raw):
+        self.sent.append(raw)
+        raise ValueError("already known")
+
+
+class TestTheBurnTransaction(TestBase):
+    """opening_burn.outcome: landed only on a successful receipt in a settled block; reverted on a failed one; replaced
+    when its nonce is used by a settled block with no such transaction known; pending otherwise."""
+
+    BURN = {"tx_hash": "0xabc", "raw_tx": "0x01", "nonce": 41, "amount_rao": 5_000_000_000}
+
+    def _read(self, eth):
+        return opening_burn.outcome(None, self.BURN, "0xowner", web3=SimpleNamespace(eth=eth))
+
+    def test_a_receipt_settles_it_once_its_block_is_final(self):
+        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 97, "status": 1})), opening_burn.LANDED)
+        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 98, "status": 1})), opening_burn.PENDING)
+        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 97, "status": 0})), opening_burn.REVERTED)
+        self.assertEqual(self._read(FakeEth(receipt={"blockNumber": 98, "status": 0})), opening_burn.PENDING)
+        # A node without the finalized block: STANDARD_MINER_BURN_CONFIRMATIONS deep
+        depth = ValiConfig.STANDARD_MINER_BURN_CONFIRMATIONS
+        for block, expected in ((100 - depth, opening_burn.LANDED), (101 - depth, opening_burn.PENDING)):
+            eth = FakeEth(head=100, receipt={"blockNumber": block, "status": 1}, finalized_served=False)
+            self.assertEqual(self._read(eth), expected)
+
+    def test_without_a_receipt_only_its_nonce_taken_by_another_makes_it_never(self):
+        used = lambda block: 42 if block == 97 else 0  # the nonce is used by the finalized block
+        self.assertEqual(self._read(FakeEth(nonce_at=used)), opening_burn.REPLACED)
+        self.assertEqual(self._read(FakeEth(nonce_at=used, known=True)), opening_burn.PENDING)  # mined, receipt late
+        self.assertEqual(self._read(FakeEth(nonce_at=lambda block: 41)), opening_burn.PENDING)  # not used yet
+        self.assertEqual(self._read(FakeEth(nonce_at=lambda block: 42 if block == "latest" else 41)),
+                         opening_burn.PENDING)
+
+    def test_a_node_error_is_pending(self):
+        self.assertEqual(self._read(FakeEth(receipt=ConnectionError("429"))), opening_burn.PENDING)
+        eth = FakeEth()
+        eth.get_transaction_count = MagicMock(side_effect=ConnectionError("429"))
+        self.assertEqual(self._read(eth), opening_burn.PENDING)
+
+    def test_sending_again_is_harmless_and_signing_sends_nothing(self):
+        eth = FakeEth()
+        opening_burn.send(None, self.BURN, web3=SimpleNamespace(eth=eth))
+        self.assertEqual(eth.sent, [bytes.fromhex("01")])
+        built = {}
+
+        def build_transaction(fields):
+            built.update(fields)
+            return {"tx": "slash"}
+        contract = MagicMock()
+        contract.functions.slash.return_value.build_transaction.side_effect = build_transaction
+        eth = SimpleNamespace(contract=MagicMock(return_value=contract),
+                              get_transaction_count=MagicMock(return_value=41),
+                              account=SimpleNamespace(sign_transaction=MagicMock(return_value=SimpleNamespace(
+                                  hash=bytes.fromhex("ab" * 32), raw_transaction=bytes.fromhex("cd")))),
+                              send_raw_transaction=MagicMock())
+        manager = SimpleNamespace(program_address="0xprogram", abi=[], network=SimpleNamespace(evm_chain_id=964))
+        hotkey = Keypair.create_from_uri("//Bob").ss58_address
+        burn = opening_burn.sign_slash(manager, hotkey, 5_000_000_000, "0xowner", "key", web3=SimpleNamespace(eth=eth))
+        self.assertEqual(burn, {"tx_hash": "0x" + "ab" * 32, "raw_tx": "0xcd", "nonce": 41,
+                                "amount_rao": 5_000_000_000})
+        self.assertEqual(built, {"chainId": 964, "from": "0xowner", "nonce": 41})
+        eth.get_transaction_count.assert_called_once_with("0xowner", block_identifier="pending")
+        eth.send_raw_transaction.assert_not_called()
+        self.assertEqual(opening_burn.theta_to_rao(LOCKED), 5_000_000_000)
+        self.assertEqual(opening_burn.theta_to_rao(0.1 + 0.2), 300_000_000)
+
+
+class TestEntityRegistrationWhileABurnIsPending(TestBase):
+    """A hotkey whose account opening's burn is not settled cannot register as an entity."""
+
+    def test_refused(self):
+        manager = object.__new__(EntityManager)
+        manager.running_unit_tests = True
+        manager.is_mothership = True
+        manager._entities_lock = threading.RLock()
+        manager.entities = {}
+        manager._registrations_in_progress = set()
+        manager._position_client = MagicMock()
+        manager._position_client.get_positions_for_one_hotkey.return_value = []
+        manager._miner_account_client = MagicMock()
+        manager._miner_account_client.get_standard_account.return_value = None
+        manager._contract_client = MagicMock()
+        manager._contract_client.has_pending_burn.return_value = True
+        registered, message = manager.register_entity(HOTKEY)
+        self.assertFalse(registered)
+        self.assertIn("opening a trading account", message)
+        manager._contract_client.slash_miner_collateral.assert_not_called()
+        self.assertEqual(manager._registrations_in_progress, set())
 
 
 class TestFreeWithdrawals(TestBase):

@@ -33,14 +33,16 @@ def network_netuid(network: str) -> int:
     return 116 if network == "test" else 8
 
 
-def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int) -> dict:
+def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, netuid: int) -> dict:
     """The signed request the validator verifies; its nonce and timestamp make it single use. burn_collateral is the
-    miner's consent to an opening that burns its collateral, which an opening under the burn rules requires."""
+    miner's consent to an opening that burns its collateral, and netuid the subnet it is given for, both of which an
+    opening under the burn rules requires."""
     opening_data = {
         "burn_collateral": True,
         "leverage_tier": leverage_tier,
         "miner_coldkey": coldkey.ss58_address,
         "miner_hotkey": hotkey_ss58,
+        "netuid": netuid,
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
@@ -133,7 +135,7 @@ def open_account(
             console.print("[yellow]Account opening cancelled[/yellow]")
             return False
 
-    payload = opening_request(coldkey, hotkey.ss58_address, leverage_tier)
+    payload = opening_request(coldkey, hotkey.ss58_address, leverage_tier, network_netuid(network))
     base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
 
     console.print("\n[cyan]Sending account opening request...[/cyan]")
