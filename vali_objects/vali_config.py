@@ -700,7 +700,8 @@ class ValiConfig:
     # pipeline under its own hotkey. None = off; set a block after every validator runs the release that sets it.
     STANDARD_MINER_CUTOFF_BLOCK = 9500888  # ≈ 2026-11-14 00:00 UTC (12s blocks from 9499381 at 18:58:36 UTC on 11/13)
     STANDARD_MINER_CUTOFF_BLOCK_TESTNET = 8439345  # ≈ 2026-11-14 00:00 UTC (12s blocks from 8437839 at 18:58:48 UTC on 11/13)
-    # Account size at opening = collateral USD value / the tier's collateral percentage, within the bounds
+    # Account size at opening = collateral USD value / the collateral percentage, within the bounds. Before the drawdown
+    # tiers start, the percentage is the leverage tier's and the minimum is STANDARD_MINER_MIN_ACCOUNT_SIZE.
     STANDARD_MINER_COLLATERAL_PCT_BY_TIER = {1: 0.007, 2: 0.011, 3: 0.015}  # Base, Boost I, Boost II
     STANDARD_MINER_MIN_ACCOUNT_SIZE = 5_000
     STANDARD_MINER_MAX_ACCOUNT_SIZE = 100_000
@@ -714,6 +715,19 @@ class ValiConfig:
     # standard. A tier added later must reach every validator before an account opens on it (StandardMinerAccount
     # rejects an unknown tier).
     STANDARD_MINER_DRAWDOWN_TIERS = {"standard": (0.03, 0.05), "medium": (0.04, 0.07), "high": (0.05, 0.08)}
+    # From the drawdown tiers' start: the collateral percentage is the drawdown tier's (the same at every leverage tier)
+    # and the minimum account size is $25K. Once STANDARD_MINER_SLOT_CAP standard accounts are open, a new opening costs
+    # STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER times its tier's percentage. Keep the highest percentage times the
+    # multiplier at or below 1, so the collateral never exceeds the account size.
+    STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER = {"standard": 0.014, "medium": 0.0225, "high": 0.0335}
+    STANDARD_MINER_TIERED_MIN_ACCOUNT_SIZE = 25_000
+    STANDARD_MINER_SLOT_CAP = 2_300
+    STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER = 10.0
+    # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
+    # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
+    # validator runs that one.
+    STANDARD_MINER_TIERS_START_MS = None
+    STANDARD_MINER_TIERS_START_MS_TESTNET = None
     # The leverage tier a standard miner trades from SUBACCOUNT_FUNDED on, whatever tier it opened on
     STANDARD_MINER_FUNDED_LEVERAGE_TIER = 3
 
@@ -723,6 +737,13 @@ class ValiConfig:
         if is_testnet:
             return ValiConfig.STANDARD_MINER_CUTOFF_BLOCK_TESTNET
         return ValiConfig.STANDARD_MINER_CUTOFF_BLOCK
+
+    @staticmethod
+    def standard_miner_tiers_start_ms(is_testnet: bool = False) -> int | None:
+        """When this network's drawdown tiers start; None while they are off."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_TIERS_START_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_TIERS_START_MS
 
     # From this time (ms; the cutoff block's moment) a miner on the existing rules keeps the size in force when first
     # seen trading, and withdrawing the theta behind it closes the account. None = no new locks (written ones stay).

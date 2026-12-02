@@ -106,10 +106,12 @@ class ContractClient(RPCClientBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._server.refresh_miner_account_size_rpc(hotkey)
 
-    def open_standard_miner_account(self, hotkey: str, leverage_tier: int) -> tuple:
+    def open_standard_miner_account(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+                                    confirmed_collateral_pct: Optional[float] = None) -> tuple:
         """Open a standard miner's account: (opened, message for the miner, record dict). Not retried: a transport
         error goes back to the miner, who sends a fresh request."""
-        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier), retry=False)
+        return self._invoke_rpc("open_standard_miner_account_rpc",
+                                args=(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct), retry=False)
 
     def receive_standard_miner_opening(
         self, synapse: template.protocol.StandardMinerOpening
