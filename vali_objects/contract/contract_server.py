@@ -158,6 +158,10 @@ class ContractServer(RPCServerBase):
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
         return self._manager.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct)
 
+    def quote_standard_miner_opening_rpc(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
+        """What opening a standard miner's account would give now, by drawdown tier. Read only."""
+        return self._manager.quote_standard_miner_opening(hotkey, leverage_tier)
+
     def receive_standard_miner_opening_rpc(
         self, synapse: template.protocol.StandardMinerOpening
     ) -> template.protocol.StandardMinerOpening:

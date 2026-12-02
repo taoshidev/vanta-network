@@ -365,6 +365,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/asset-selection", methods=["POST"])(self.asset_selection)
         self.app.route("/asset-selection/update/", methods=["POST"])(self.update_asset_selection)
         self.app.route("/account/open", methods=["POST"])(self.open_account)
+        self.app.route("/account/quote/<hotkey>", methods=["GET"])(self.quote_account_opening)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
         self.app.route("/development/order", methods=["POST"])(self.process_development_order)
 
@@ -1458,6 +1459,32 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error getting collateral balance for {miner_address}: {e}")
             return jsonify({'error': 'Internal server error retrieving balance'}), 500
+
+    def quote_account_opening(self, hotkey):
+        """
+        What opening this hotkey's trading account would give now, for each drawdown tier that is open, from its current
+        collateral: the tier's limits, collateral percentage, account size and locked theta. Read only and public;
+        vanta-cli shows it before the miner confirms a tier, and sends that tier's percentage with the opening.
+
+        Example:
+        curl "http://localhost:48888/account/quote/5GhDr...?leverage_tier=2"
+
+        A missing or invalid leverage_tier is a 400. A validator other than the mothership, or a service that did not
+        answer, is a 503.
+        """
+        if not self.contract_manager:
+            return jsonify({'error': 'Collateral operations not available'}), 503
+        leverage_tier = request.args.get("leverage_tier", type=int)
+        if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
+            return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
+        try:
+            quote = self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier)
+        except Exception as e:
+            logger.error(f"Opening quote for {hotkey} could not be computed: {e}")
+            return jsonify({'error': 'A validator service did not answer; try again shortly'}), 503
+        if "error" in quote:
+            return jsonify(quote), 503
+        return jsonify(quote)
 
     def asset_selection(self):
         """Process asset selection request."""

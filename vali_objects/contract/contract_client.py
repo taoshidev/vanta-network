@@ -113,6 +113,10 @@ class ContractClient(RPCClientBase):
         return self._invoke_rpc("open_standard_miner_account_rpc",
                                 args=(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct), retry=False)
 
+    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
+        """What opening a standard miner's account would give now, by drawdown tier. Read only."""
+        return self._server.quote_standard_miner_opening_rpc(hotkey, leverage_tier)
+
     def receive_standard_miner_opening(
         self, synapse: template.protocol.StandardMinerOpening
     ) -> template.protocol.StandardMinerOpening:
