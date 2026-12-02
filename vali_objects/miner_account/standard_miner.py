@@ -161,15 +161,18 @@ class OpeningRejected(ValueError):
 
 # The answer, from the tiers' start, to a request without the drawdown tier or the confirmed collateral percentage
 UPGRADE_MESSAGE = ("Opening an account now needs a drawdown tier and the collateral percentage you confirmed, which this "
-                   "vanta-cli does not send. Update Vanta to get vanta-cli 3.3.0 or later: pull the repo, then run "
-                   "`pip install -r requirements.txt && python3 -m pip install -e .` (docs/miner.md, Installing the "
-                   "Vanta CLI).")
+                   f"vanta-cli does not send. Update to vanta-cli 3.3.0 or later: {ValiConfig.VANTA_CLI_UPDATE_STEPS}.")
+
+
+def is_valid_confirmed_collateral_pct(value) -> bool:
+    """A collateral percentage as a fraction (0.0225 = 2.25%): a number above 0 and at most 1. The range comparison
+    also turns away NaN, infinities and integers too large for a float."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 1
 
 
 def check_confirmed_collateral_pct(confirmed: float, percentage: float) -> None:
     """Refuse an opening whose collateral percentage is now higher than the one the miner confirmed from the quote."""
-    if (isinstance(confirmed, bool) or not isinstance(confirmed, (int, float)) or not math.isfinite(confirmed)
-            or not 0 < confirmed <= 1):
+    if not is_valid_confirmed_collateral_pct(confirmed):
         raise OpeningRejected("The confirmed collateral percentage must be a number above 0 and at most 1")
     if percentage > confirmed * (1 + 1e-9):
         raise OpeningRejected(f"The collateral percentage is now {percentage:.2%}, above the {confirmed:.2%} you "

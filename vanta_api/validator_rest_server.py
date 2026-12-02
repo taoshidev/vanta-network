@@ -28,6 +28,7 @@ from shared_objects.subtensor_ops.subtensor_ops_client import SubtensorOpsClient
 from shared_objects.locks.position_lock_client import PositionLockClient
 from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient
 from vali_objects.contract.contract_client import ContractClient
+from vali_objects.miner_account.standard_miner import is_valid_confirmed_collateral_pct
 from vali_objects.data_export.core_outputs_client import CoreOutputsClient
 from vali_objects.enums.miner_bucket_enum import EXISTING_RULES_BUCKETS, MinerBucket
 from vali_objects.enums.order_type_enum import OrderType
@@ -1682,8 +1683,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     def open_account(self):
         """
         Open the trading account of a miner registered after the standard miner cutoff block: sized once from
-        its collateral at today's theta price and the chosen leverage tier, by the mothership, on all markets. The
-        miner deposits collateral first.
+        its collateral at today's theta price, by the mothership, on all markets. The miner deposits collateral first.
 
         Example:
         curl -X POST http://localhost:48888/account/open \\
@@ -1692,16 +1692,23 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "miner_coldkey": "5FxY...",
             "miner_hotkey": "5GhDr...",
             "leverage_tier": 2,
+            "drawdown_tier": "medium",
+            "confirmed_collateral_pct": 0.0225,
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<the coldkey signature, hex without 0x>",
-            "version": "3.2.0"
+            "version": "3.3.0"
           }'
 
-        leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. The signature
-        is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce and timestamp;
-        nonce and timestamp are single use within the NonceManager window, so every request is freshly signed. A
-        rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
+        leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. drawdown_tier
+        (one of ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS) and confirmed_collateral_pct (the collateral percentage the
+        miner confirmed from GET /account/quote, as a fraction: 0.0225 = 2.25%) come from vanta-cli 3.3.0 on. From the
+        drawdown tiers' start an opening needs both; whenever confirmed_collateral_pct is sent, the opening is refused
+        if the percentage is now higher. The signature is the
+        coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and whichever of
+        the two the request carries; nonce and timestamp are single use within the NonceManager window, so every request
+        is freshly signed. A rejection is a 400 with the reason; a validator service that did not answer the opening
+        itself is a 503.
         """
         if not self.contract_manager:
             return jsonify({'error': 'Collateral operations not available'}), 503
@@ -1732,6 +1739,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
                 return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
 
+            # Sent, and signed, by vanta-cli 3.3.0 on; an older request carries neither
+            tier_fields = {field: data[field] for field in ("drawdown_tier", "confirmed_collateral_pct") if field in data}
+            if "drawdown_tier" in tier_fields and (
+                    not isinstance(tier_fields["drawdown_tier"], str)
+                    or tier_fields["drawdown_tier"] not in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS):
+                return jsonify({'error': f'drawdown_tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}'}), 400
+            if ("confirmed_collateral_pct" in tier_fields
+                    and not is_valid_confirmed_collateral_pct(tier_fields["confirmed_collateral_pct"])):
+                return jsonify({'error': 'confirmed_collateral_pct must be a number above 0 and at most 1'}), 400
+
             try:
                 keypair = Keypair(ss58_address=data['miner_coldkey'])
                 Keypair(ss58_address=data['miner_hotkey'])
@@ -1746,7 +1763,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "miner_coldkey": data['miner_coldkey'],
                 "miner_hotkey": data['miner_hotkey'],
                 "nonce": data['nonce'],
-                "timestamp": data['timestamp']
+                "timestamp": data['timestamp'],
+                **tier_fields,
             }, sort_keys=True).encode('utf-8')
             try:
                 is_valid = keypair.verify(signed, signature)
@@ -1772,7 +1790,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'Internal server error processing account opening'}), 500
 
         try:
-            opened, message, account = self.contract_manager.open_standard_miner_account(data['miner_hotkey'], leverage_tier)
+            opened, message, account = self.contract_manager.open_standard_miner_account(data['miner_hotkey'], leverage_tier,
+                                                                                         **tier_fields)
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,
@@ -4695,13 +4714,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             minimum = tuple(int(x) for x in ValiConfig.VANTA_CLI_MINIMUM_VERSION.split('.')[:3])
 
             if current < minimum:
-                return (f"Your vanta-cli version {version} is outdated and no longer supported. "
-                        f"Please upgrade to vanta-cli >= {ValiConfig.VANTA_CLI_MINIMUM_VERSION}: "
-                        f"pip install --upgrade git+https://github.com/taoshidev/vanta-cli.git")
+                return (f"Your vanta-cli version {version} is outdated and no longer supported. Update to vanta-cli "
+                        f"{ValiConfig.VANTA_CLI_MINIMUM_VERSION} or later: {ValiConfig.VANTA_CLI_UPDATE_STEPS}")
         except (ValueError, AttributeError, IndexError):
             # Invalid version format - treat as error for security
-            return (f"Invalid vanta-cli version format: {version}. "
-                    f"Please reinstall vanta-cli: pip install --upgrade git+https://github.com/taoshidev/vanta-cli.git")
+            return f"Invalid vanta-cli version format: {version}. Reinstall vanta-cli: {ValiConfig.VANTA_CLI_UPDATE_STEPS}"
         return None
 
 
