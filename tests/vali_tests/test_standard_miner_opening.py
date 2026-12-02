@@ -163,8 +163,10 @@ class TestOpening(TestBase):
         self.assertEqual(self.challenge_period_client.get_miner_start_time(NEW), opened_record.opened_at_ms)
         state = self.challenge_period_client.to_checkpoint_dict()[NEW]
         self.assertEqual(state["drawdown_criteria"], DrawdownCriteria.STATIC.value)
-        self.assertEqual(state["intraday_drawdown_threshold_override"], ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD)
-        self.assertEqual(state["eod_hwm_threshold_override"], ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD)
+        self.assertEqual((state["intraday_drawdown_threshold_override"], state["static_drawdown_threshold_override"]),
+                         ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS["standard"])
+        self.assertEqual((state["grow_intraday_drawdown_threshold_override"], state["eod_hwm_threshold_override"]),
+                         (ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD, ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD))
 
         # Deposits afterwards are recorded at the fixed size, once per balance
         self.contract_client.set_test_collateral_balance(NEW, int(40 * RAO))
@@ -470,9 +472,18 @@ class TestFirstSight(TestBase):
         state = self.manager.miner_states[NEW]
         self.assertEqual((state.current_bucket, state.current_bucket_start_ms), (MinerBucket.SUBACCOUNT_CHALLENGE, NOW_MS))
         self.assertEqual(state.drawdown_criteria, DrawdownCriteria.STATIC)
-        self.assertEqual(state.intraday_drawdown_threshold_override, ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD)
-        self.assertEqual(state.eod_hwm_threshold_override, ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD)
+        self.assertEqual((state.intraday_drawdown_threshold_override, state.static_drawdown_threshold_override),
+                         ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS["standard"])
+        self.assertEqual((state.grow_intraday_drawdown_threshold_override, state.eod_hwm_threshold_override),
+                         (ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD, ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD))
         self.accounts.set_leverage_tier.assert_called_once_with(NEW, TIER)
+
+    def test_an_opened_hotkey_gets_its_drawdown_tiers_limits(self):
+        self.assertTrue(self._first_sight(NEW, None, record(drawdown_tier="medium")))
+        state = self.manager.miner_states[NEW]
+        self.assertEqual((state.intraday_drawdown_threshold, state.static_drawdown_threshold), (0.04, 0.07))
+        state.add_bucket_entry(MinerBucket.PRO_CHALLENGE_FROM_STANDARD, NOW_MS + 2)
+        self.assertEqual((state.intraday_drawdown_threshold, state.eod_drawdown_threshold), (0.03, 0.05))
 
     def test_nothing_before_the_opening_or_while_the_registration_is_unknown(self):
         self.assertFalse(self._first_sight(NEW, True, None))
@@ -598,13 +609,23 @@ class TestOpeningTransport(TestBase):
         self.assertEqual(self.challenge_period_client.get_miner_start_time(NEW), NOW_MS)
         state = self.challenge_period_client.to_checkpoint_dict()[NEW]
         self.assertEqual(state["drawdown_criteria"], DrawdownCriteria.STATIC.value)
-        self.assertEqual(state["intraday_drawdown_threshold_override"], ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD)
-        self.assertEqual(state["eod_hwm_threshold_override"], ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD)
+        self.assertEqual((state["intraday_drawdown_threshold_override"], state["static_drawdown_threshold_override"]),
+                         ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS["standard"])
+        self.assertEqual((state["grow_intraday_drawdown_threshold_override"], state["eod_hwm_threshold_override"]),
+                         (ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD, ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD))
         # A repeat, even with other values, changes nothing
         self.assertTrue(self._receive({"hotkey": NEW, "record": record(opening_leverage_tier=3, opened_at_ms=NOW_MS + 1).to_dict()}))
         self.assertEqual(self.account_client.get_standard_account(NEW), record())
         self.assertEqual(self.account_client.get_account(NEW).leverage_tier, TIER)
         self.assertEqual(self.challenge_period_client.get_miner_start_time(NEW), NOW_MS)
+
+    def test_a_peer_gives_a_medium_account_its_tiers_limits(self):
+        self.assertTrue(self._receive({"hotkey": NEW, "record": record(drawdown_tier="medium").to_dict()}))
+        self.assertEqual(self.account_client.get_standard_account(NEW).drawdown_tier, "medium")
+        state = self.challenge_period_client.to_checkpoint_dict()[NEW]
+        self.assertEqual((state["intraday_drawdown_threshold_override"], state["static_drawdown_threshold_override"],
+                          state["grow_intraday_drawdown_threshold_override"], state["eod_hwm_threshold_override"]),
+                         (0.04, 0.07, 0.03, 0.05))
 
     def test_a_peer_keeps_a_record_further_along(self):
         self.account_client.set_standard_account(NEW, record(pro_account_size=250_000.0))
@@ -634,6 +655,7 @@ class TestOpeningTransport(TestBase):
             ({"hotkey": NEW, "record": "not a record"}, MOTHERSHIP),
             ({"hotkey": NEW, "record": {"opened_at_ms": NOW_MS}}, MOTHERSHIP),  # fields missing
             ({"hotkey": NEW, "record": {**record().to_dict(), "account_size": -1.0}}, MOTHERSHIP),
+            ({"hotkey": NEW, "record": {**record().to_dict(), "drawdown_tier": "extreme"}}, MOTHERSHIP),  # unknown tier
             ({"hotkey": f"{ENTITY}_1", "record": record().to_dict()}, MOTHERSHIP),  # a subaccount
         ):
             with self.subTest(opening=opening, sender=sender):

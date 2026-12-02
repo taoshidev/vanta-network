@@ -194,15 +194,16 @@ class MinerBucketState:
     entries: list[BucketEntry]
     drawdown: DrawdownStats = field(default_factory=DrawdownStats)
     drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING
-    # The account's own drawdown limits (fractions), set once at creation. Each replaces the bucket's default where it
-    # applies; None keeps the default. PRO_FUNDED ignores all four and runs its own defaults.
-    # Daily loss limit.
+    # The account's own drawdown limits (fractions), set once at creation and used instead of the bucket's defaults.
+    # PRO_FUNDED ignores all four and runs its own.
+    # Daily loss limit. None = the bucket's default.
     intraday_drawdown_threshold_override: float | None = None
-    # Drawdown limit from the EOD high-water mark.
+    # Drawdown limit from the EOD high-water mark. None = the bucket's default.
     eod_hwm_threshold_override: float | None = None
     # Drawdown limit from the starting balance, checked only while the static rules apply (before the pro buckets).
+    # None = SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD.
     static_drawdown_threshold_override: float | None = None
-    # Daily loss limit in Grow (PRO_CHALLENGE_FROM_STANDARD) only, used there instead of the daily loss limit above.
+    # Daily loss limit in Grow (PRO_CHALLENGE_FROM_STANDARD) only. None = Grow uses the daily loss limit above.
     grow_intraday_drawdown_threshold_override: float | None = None
     rank: int | None = None
     pro_stats: ProStats = field(default_factory=ProStats)
@@ -320,9 +321,11 @@ class MinerBucketState:
         return self.current_bucket_start_ms
 
     def _intraday_threshold_for(self, bucket: MinerBucket, threshold_time_ms: int | None) -> float:
-        """The daily loss limit in a bucket: the account's Grow limit in Grow, else its own limit in every bucket but
-        PRO_FUNDED. Otherwise static accounts use a flat intraday threshold regardless of bucket or registration time,
-        and pro buckets keep their own threshold even when the subaccount was created static."""
+        """The daily loss limit in a bucket, the first that applies:
+        1. the account's Grow limit, in Grow
+        2. the account's own limit, in every bucket but PRO_FUNDED
+        3. a flat SUBACCOUNT_STATIC_INTRADAY_DRAWDOWN_THRESHOLD, for a static account outside the pro buckets
+        4. the bucket's default"""
         grow_threshold = self.grow_intraday_drawdown_threshold_override
         if grow_threshold is not None and bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
             return grow_threshold
@@ -618,13 +621,14 @@ class ChallengePeriodManager(CacheController):
                     continue
             elif state.drawdown_criteria == DrawdownCriteria.STATIC:
                 # Static rules: standard miners, and subaccounts created static (never HL-linked)
-                # Rule 1: Static drawdown — equity (including unrealized PnL) cannot drop more than 5% below starting balance
+                # Rule 1: Static drawdown — equity (including unrealized PnL) cannot drop more than the account's static
+                # limit (state.static_drawdown_threshold) below the starting balance
                 if reason := self._check_static_drawdown(state):
                     eliminations[hotkey] = reason
                     continue
 
-                # Rule 2: Daily loss limit — equity cannot drop more than the flat static threshold
-                # below today's opening equity
+                # Rule 2: Daily loss limit — equity cannot drop more than the account's daily loss limit
+                # (state.intraday_drawdown_threshold) below today's open
                 if reason := self._check_intraday_drawdown(state):
                     if state.current_bucket.is_subaccount or current_time_ms > self.DRAWDOWN_ACTIVATION_MS:
                         eliminations[hotkey] = reason
@@ -1984,13 +1988,13 @@ class ChallengePeriodManager(CacheController):
 
     def _add_regular_hotkey(self, hotkey: str, first_order_time_ms: int) -> bool:
         """A real hotkey seen with positions but no state: an opened standard account enters SUBACCOUNT_CHALLENGE with
-        the standard miner limits, a legacy hotkey enters CHALLENGE, an unopened or unknown post-cutoff hotkey nothing."""
+        its drawdown tier's limits, a legacy hotkey enters CHALLENGE, an unopened or unknown post-cutoff hotkey nothing."""
         record = self._miner_account_client.get_standard_account(hotkey)
         if isinstance(record, StandardMinerAccount):
             if record.is_closed:
                 return False
             self.set_miner_bucket(hotkey, MinerBucket.SUBACCOUNT_CHALLENGE, record.opened_at_ms,
-                                  **opening_drawdown_rules())
+                                  **opening_drawdown_rules(record.drawdown_tier))
             account = self._miner_account_client.get_account(hotkey)
             if account is None or account.leverage_tier is None:
                 self._miner_account_client.set_leverage_tier(hotkey, record.opening_leverage_tier)
@@ -2099,14 +2103,16 @@ class ChallengePeriodManager(CacheController):
                 return False, f"eod_hwm {new.eod_hwm} is below its floor {eod_hwm_floor} (1.0, last_eod_equity, daily_open_equity)", None
 
             if not force:
-                rules = (
-                    ('intraday', old.intraday_drawdown_pct, new.intraday_drawdown_pct, state.intraday_drawdown_threshold_pct),
-                    ('eod', old.eod_drawdown_pct, new.eod_drawdown_pct, state.eod_drawdown_threshold_pct),
-                    ('trailing', old.trailing_drawdown_pct, new.trailing_drawdown_pct, state.eod_drawdown_threshold_pct),
-                )
+                # The rules the refresh enforces now: the daily loss limit, with the static rule while the static rules
+                # apply, else with the EOD high-water mark rules
+                rules = [('intraday', old.intraday_drawdown_pct, new.intraday_drawdown_pct, state.intraday_drawdown_threshold_pct)]
                 if state.static_rules_apply:
-                    rules += (('static', old.static_drawdown_pct, new.static_drawdown_pct,
-                               state.static_drawdown_threshold * 100),)
+                    rules.append(('static', old.static_drawdown_pct, new.static_drawdown_pct,
+                                  state.static_drawdown_threshold * 100))
+                else:
+                    rules += [('eod', old.eod_drawdown_pct, new.eod_drawdown_pct, state.eod_drawdown_threshold_pct),
+                              ('trailing', old.trailing_drawdown_pct, new.trailing_drawdown_pct,
+                               state.eod_drawdown_threshold_pct)]
                 for rule, before, after, threshold in rules:
                     if after > threshold and after > before:
                         return False, (f"{rule} drawdown would go from {before:.2f}% to {after:.2f}%, past the "

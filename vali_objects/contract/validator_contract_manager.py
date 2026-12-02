@@ -851,7 +851,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if record.is_closed or self._challenge_period_client.has_miner(hotkey):
             return
         self._challenge_period_client.set_miner_bucket(hotkey, MinerBucket.SUBACCOUNT_CHALLENGE, record.opened_at_ms,
-                                                       **opening_drawdown_rules())
+                                                       **opening_drawdown_rules(record.drawdown_tier))
 
     def _broadcast_standard_miner_opening(self, hotkey: str, record: StandardMinerAccount) -> None:
         def create_synapse():

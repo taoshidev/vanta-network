@@ -35,6 +35,9 @@ class StandardMinerAccount:
     payout_scale: Optional[float] = None  # the Grow payout multiplier, fixed with the pro size
     closed_at_ms: Optional[int] = None
     reopened_at_ms: Optional[int] = None  # when an admin last undid a close; a later reopening outranks a close
+    # Chosen at opening and fixed: its limits until the pro buckets (ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS). A record
+    # from before the tiers has none and is standard, whatever tier new openings default to.
+    drawdown_tier: str = "standard"
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -59,6 +62,9 @@ class StandardMinerAccount:
         if None in (self.opened_at_ms, self.opening_leverage_tier, self.asset_class, self.account_size,
                     self.locked_theta, self.opening_price_usd):
             raise ValueError("a required field of the record is None")
+        if self.drawdown_tier not in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS:
+            raise ValueError(f"drawdown_tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}, "
+                             f"not {self.drawdown_tier!r}")
 
     @property
     def is_closed(self) -> bool:
@@ -175,11 +181,17 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
     )
 
 
-def opening_drawdown_rules() -> dict:
-    """The drawdown rules of a standard miner, as set_miner_bucket takes them: the static rules until the pro buckets,
-    then the EOD high-water mark limit, with the daily loss limit, both overriding every bucket but PRO_FUNDED."""
+def opening_drawdown_rules(drawdown_tier: str = "standard") -> dict:
+    """A standard miner's drawdown rules, as set_miner_bucket takes them.
+    Until the pro buckets: the static rules, on its drawdown tier's daily loss limit and drawdown limit from the
+    starting balance.
+    In Grow: Grow's daily loss limit and EOD high-water mark limit, the same for every tier.
+    PRO_FUNDED runs its own."""
+    daily, static = ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS[drawdown_tier]
     return dict(drawdown_criteria=DrawdownCriteria.STATIC,
-                intraday_drawdown_threshold=ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD,
+                intraday_drawdown_threshold=daily,
+                static_drawdown_threshold=static,
+                grow_intraday_drawdown_threshold=ValiConfig.STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD,
                 eod_hwm_threshold=ValiConfig.STANDARD_MINER_EOD_HWM_THRESHOLD)
 
 

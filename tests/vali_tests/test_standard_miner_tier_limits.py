@@ -176,14 +176,29 @@ def test_the_closing_slash_reads_the_static_limit(manager):
     assert closing_slash_proportion(manager.get_drawdown_stats(HOTKEY)) == pytest.approx(0.5)
 
 
-@pytest.mark.parametrize("static_limit, allowed", [(0.03, False), (None, True)])
-def test_the_admin_guard_holds_the_static_drawdown_to_the_accounts_limit(manager, static_limit, allowed):
+@pytest.mark.parametrize("static_limit, equity, allowed", [
+    (0.03, 0.975, True), (0.03, 0.965, False),  # the account's own 3%
+    (None, 0.955, True), (None, 0.945, False),  # the default 5%
+])
+def test_the_admin_guard_holds_the_static_drawdown_to_the_accounts_limit(manager, static_limit, equity, allowed):
     manager.set_miner_bucket(HOTKEY, FUNDED, NOW_MS - DAILY_MS, drawdown_criteria=DrawdownCriteria.STATIC,
                              static_drawdown_threshold=static_limit)
-    # 4% below the starting balance: inside every other limit, past a 3% static limit
-    success, message, _ = manager.set_miner_drawdown_stats(HOTKEY, {"current_equity": 0.96}, now_ms=NOW_MS)
-    assert success is allowed
+    manager.miner_states[HOTKEY].drawdown = _stats(1.0)
+    # Held since the day's open, so only the drawdown from the starting balance moves
+    updates = {"current_equity": equity, "daily_open_equity": equity}
+    success, message, _ = manager.set_miner_drawdown_stats(HOTKEY, updates, now_ms=NOW_MS)
+    assert success is allowed, message
     if not allowed:
         assert message.startswith("static drawdown")
-        success, _, _ = manager.set_miner_drawdown_stats(HOTKEY, {"current_equity": 0.96}, force=True, now_ms=NOW_MS)
+        success, _, _ = manager.set_miner_drawdown_stats(HOTKEY, updates, force=True, now_ms=NOW_MS)
         assert success is True
+
+
+def test_the_admin_guard_skips_the_static_rule_outside_the_static_rules(manager):
+    # A trailing account 6% below its starting balance and high-water mark: inside the funded 8% EOD limit
+    manager.set_miner_bucket(HOTKEY, FUNDED, NOW_MS - DAILY_MS, drawdown_criteria=DrawdownCriteria.TRAILING,
+                             static_drawdown_threshold=0.03)
+    manager.miner_states[HOTKEY].drawdown = _stats(1.0)
+    success, message, _ = manager.set_miner_drawdown_stats(
+        HOTKEY, {"current_equity": 0.94, "daily_open_equity": 0.94}, now_ms=NOW_MS)
+    assert success, message
