@@ -681,11 +681,16 @@ class ValiConfig:
     STANDARD_MINER_COLLATERAL_PCT_BY_TIER = {1: 0.007, 2: 0.011, 3: 0.015}  # Base, Boost I, Boost II
     STANDARD_MINER_MIN_ACCOUNT_SIZE = 5_000
     STANDARD_MINER_MAX_ACCOUNT_SIZE = 100_000
-    # Daily loss limit in every bucket before PRO_FUNDED, which keeps its own. The static rules
-    # (SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD from the starting balance) apply until the pro buckets, then this EOD
-    # high-water mark limit until PRO_FUNDED
+    # Grow's (PRO_CHALLENGE_FROM_STANDARD) limits, the same for every drawdown tier: the drawdown from the EOD
+    # high-water mark and the daily loss limit. PRO_FUNDED keeps its own. These and the tier limits below are copied
+    # into an account's challenge period state when it is created, so a change reaches only states created after it.
     STANDARD_MINER_EOD_HWM_THRESHOLD = 0.05
     STANDARD_MINER_INTRADAY_DRAWDOWN_THRESHOLD = 0.03
+    # Drawdown tiers, chosen at opening and fixed: (daily loss limit, drawdown limit from the starting balance), both in
+    # force until the pro buckets. Standard keeps the limits from before the tiers, and every record from before them is
+    # standard. A tier added later must reach every validator before an account opens on it (StandardMinerAccount
+    # rejects an unknown tier).
+    STANDARD_MINER_DRAWDOWN_TIERS = {"standard": (0.03, 0.05), "medium": (0.04, 0.07), "high": (0.05, 0.08)}
     # The leverage tier a standard miner trades from SUBACCOUNT_FUNDED on, whatever tier it opened on
     STANDARD_MINER_FUNDED_LEVERAGE_TIER = 3
 

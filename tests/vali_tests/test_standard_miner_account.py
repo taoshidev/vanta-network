@@ -86,6 +86,17 @@ class TestStandardMinerAccount(TestBase):
         with self.assertRaises(TypeError):
             StandardMinerAccount.from_dict({"opened_at_ms": 1})
 
+    def test_the_drawdown_tier_defaults_to_standard_and_must_be_known(self):
+        self.assertEqual(record().drawdown_tier, "standard")
+        # A record written before the tiers loads as standard
+        older = {key: value for key, value in record(drawdown_tier="medium").to_dict().items() if key != "drawdown_tier"}
+        self.assertEqual(StandardMinerAccount.from_dict(older).drawdown_tier, "standard")
+        high = record(drawdown_tier="high")
+        self.assertEqual(StandardMinerAccount.from_dict(high.to_dict()), high)
+        for bad in ("extreme", "Medium", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                record(drawdown_tier=bad)
+
     def test_record_lives_on_the_account_and_survives_a_reload_and_an_account_reset(self):
         m = manager()
         m.set_miner_account_size(LEGACY, collateral_balance_theta=300.0, timestamp_ms=TimeUtil.now_in_millis())
