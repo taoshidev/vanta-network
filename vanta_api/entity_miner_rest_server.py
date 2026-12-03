@@ -41,6 +41,7 @@ from miner_config import MinerConfig
 from entity_management.entity_utils import pro_account_size_error, subaccount_creation_error
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig
+from vali_objects.enums.order_error_code_enum import OrderErrorCode
 from vanta_api.miner_rest_server import MinerRestServer
 from shared_objects.pem_envelope import EnvelopeError, verify_envelope
 from time_util.time_util import TimeUtil
@@ -448,38 +449,43 @@ class EntityMinerRestServer(MinerRestServer):
         if not self.is_valid_api_key(api_key):
             return jsonify({'error': 'Unauthorized access'}), 401
         if self.order_placer is None:
-            return jsonify({'success': False, 'error': 'Order relaying is not available on this miner'}), 503
+            return jsonify({'success': False, 'error': 'Order relaying is not available on this miner',
+                            'error_code': OrderErrorCode.UNAVAILABLE.value}), 503
 
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
-            return jsonify({'success': False, 'error': 'Invalid request: expected a JSON object'}), 400
+            return jsonify({'success': False, 'error': 'Invalid request: expected a JSON object',
+                            'error_code': OrderErrorCode.INVALID_REQUEST.value}), 400
         origin_payload = data.get('origin_payload')
         origin_signature = data.get('origin_signature')
         try:
             envelope = verify_envelope(origin_payload, origin_signature)
         except EnvelopeError as e:
-            return jsonify({'success': False, 'error': f'Invalid order envelope: {e}'}), 400
+            return jsonify({'success': False, 'error': f'Invalid order envelope: {e}', 'error_code': OrderErrorCode.INVALID_ENVELOPE.value}), 400
 
         relay_hotkey = self.order_placer.wallet.hotkey.ss58_address
         netuid = self.order_placer.config.netuid
         now_ms = TimeUtil.now_in_millis()
         if envelope.relay_hotkey != relay_hotkey:
             error = f"The envelope names relay_hotkey {envelope.relay_hotkey}, not this miner's {relay_hotkey}"
+            error_code = OrderErrorCode.RELAY_MISMATCH.value
         elif envelope.netuid != netuid:
             error = f"The envelope is for netuid {envelope.netuid}, not {netuid}"
+            error_code = OrderErrorCode.WRONG_NETUID.value
         elif not (now_ms - ValiConfig.PEM_ENVELOPE_MAX_AGE_MS <= envelope.timestamp_ms
                   <= now_ms + ValiConfig.PEM_ENVELOPE_MAX_FUTURE_MS):
             error = (f"The envelope's timestamp_ms {envelope.timestamp_ms} is outside the "
                      f"{ValiConfig.PEM_ENVELOPE_MAX_AGE_MS // 1000}s window. The trader must sign the order again")
+            error_code = OrderErrorCode.ENVELOPE_EXPIRED.value
         else:
-            error = None
+            error, error_code = None, None
         if error:
-            return jsonify({'success': False, 'error': error}), 400
+            return jsonify({'success': False, 'error': error, 'error_code': error_code}), 400
 
         try:
             signal = Signal.model_validate(envelope.signal)
         except Exception as e:
-            return jsonify({'success': False, 'error': f'Invalid signal data: {e}'}), 400
+            return jsonify({'success': False, 'error': f'Invalid signal data: {e}', 'error_code': OrderErrorCode.INVALID_SIGNAL.value}), 400
 
         try:
             result = self.order_placer.process_a_signal_for_rest(

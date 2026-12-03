@@ -524,6 +524,8 @@ Before relaying, the server checks the trader's signature, that the payload name
 | 500 | Unexpected error in this server |
 | 503 | The miner has no order placer, or the order could not be confirmed (`retryable: true`): the mothership was unreachable or kept asking for a retry, or sending failed. The order may or may not be live: `/api/order-status/<order_uuid>` reports it as `unconfirmed`. Check the network's record of the order before sending a new one |
 
+Every refusal carries `error_code` ([codes](pem_envelope.md#refusal-codes)), passed through from the validators or set by this server.
+
 **Notes:**
 - The order is the trader's: it is processed under the trader's hotkey and account rules, and records this miner as `relay_hotkey`.
 - Each signed payload is accepted once. A new order needs a new signature, and so does one the validators refuse as signed before they restarted.

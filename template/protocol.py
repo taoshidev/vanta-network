@@ -55,6 +55,8 @@ class SendSignal(bt.Synapse):
     # required_hash_fields: the trader's signature covers the payload, and the dendrite signature the relay
     origin_payload: typing.Optional[str] = Field(default=None, title="Trader-signed order payload (exact signed string)", frozen=False, max_length=8192)
     origin_signature: typing.Optional[str] = Field(default=None, title="Trader hotkey's sr25519 signature over origin_payload, hex", frozen=False, max_length=256)
+    # Set by the validator on a refusal: a stable machine-readable reason alongside error_message (vali_objects/enums/order_error_code_enum.py OrderErrorCode)
+    error_code: str = Field("", title="Refusal code set by validator", frozen=False, max_length=64)
     computed_body_hash: str = Field("", title="Computed Body Hash", frozen=False)
 
     @staticmethod
