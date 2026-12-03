@@ -39,6 +39,7 @@ def _client(api_keys_file):
     server.api_keys_file = api_keys_file
     server.api_key_to_alias = {}
     server.nonce_manager = NonceManager()
+    server.network = "finney"
     app = Flask(__name__)
     app.config['TESTING'] = True
     app.route("/entity/register", methods=["POST"])(server.register_entity)
@@ -73,7 +74,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
     def _keys(self):
         """The fields /request-api-key signs: the keys, plus a fresh nonce and timestamp."""
         return {"entity_coldkey": self.coldkey.ss58_address, "entity_hotkey": self.hotkey.ss58_address,
-                "nonce": uuid.uuid4().hex, "timestamp": TimeUtil.now_in_millis()}
+                "network": "finney", "nonce": uuid.uuid4().hex, "timestamp": TimeUtil.now_in_millis()}
 
     def _base(self, role=EM):
         """The fields a registration signs."""
@@ -84,7 +85,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         return response.status_code, response.get_json()
 
     def test_the_entity_miner_request_the_cli_signs_is_accepted(self):
-        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, "finney"), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         self.assertEqual(payload["role"], EM)
         self.assertNotIn("pem_take", payload)
         status, reply = self._post(payload)
@@ -93,7 +94,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=EM, pem_take=None)
 
     def test_the_permissionless_request_the_cli_signs_is_accepted(self):
-        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, PEM, 0.1),
+        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, "finney", PEM, 0.1),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
@@ -106,7 +107,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=EM, pem_take=None)
 
     def test_missing_fields_are_400(self):
-        for field in ("entity_coldkey", "entity_hotkey", "role", "nonce", "timestamp", "signature"):
+        for field in ("entity_coldkey", "entity_hotkey", "role", "network", "nonce", "timestamp", "signature"):
             with self.subTest(field=field):
                 body = self._signed(self._base())
                 del body[field]
@@ -134,6 +135,33 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
                 changed = "another-nonce" if field == "nonce" else fields["timestamp"] + 1
                 status, reply = self._post(self._signed(fields, **{field: changed}))
                 self.assertEqual(status, 401, reply)
+        self.register.assert_not_called()
+
+    def test_a_request_signed_for_another_network_is_refused(self):
+        # A testnet body, signed by a coldkey that owns the hotkey on both networks, sent to mainnet
+        testnet_registration = self._signed({**self._base(PEM), "pem_take": 0.1, "network": "test"})
+        status, reply = self._post(testnet_registration)
+        self.assertEqual(status, 400, reply)
+        self.assertIn("network test", reply["error"])
+        testnet_api_key = self._signed({**self._keys(), "network": "test"})
+        del testnet_api_key["version"]
+        response = self.client.post("/request-api-key", json=testnet_api_key)
+        self.assertEqual(response.status_code, 400, response.get_json())
+        self.register.assert_not_called()
+
+    def test_network_is_signed(self):
+        # Signed for testnet, relabelled as mainnet: the network check passes, the signature does not
+        status, reply = self._post(self._signed({**self._base(), "network": "test"}, network="finney"))
+        self.assertEqual(status, 401, reply)
+        self.register.assert_not_called()
+
+    def test_a_request_signed_before_the_server_started_is_refused(self):
+        body = self._signed(self._base())
+        self.server.nonce_manager = NonceManager()
+        self.server.nonce_manager.started_ms = body["timestamp"] + 1
+        status, reply = self._post(body)
+        self.assertEqual(status, 401, reply)
+        self.assertIn("before the server restarted", reply["error"])
         self.register.assert_not_called()
 
     def test_an_api_key_request_does_not_verify_as_a_registration(self):

@@ -118,6 +118,9 @@ class ValiConfig:
     # First vanta-cli that signs entity register / request-api-key / create-subaccount / asset-selection
     # with an action, nonce and timestamp (named in the error a request without them gets)
     VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION = "3.3.0"
+    # First vanta-cli that signs entity register and request-api-key with a network (and register with a role),
+    # which those two require (named in the error a request without them gets)
+    VANTA_CLI_ENTITY_NETWORK_VERSION = "3.5.0"
     # How a miner updates vanta-cli, which now comes with Vanta; the standalone package is retired and breaks `vanta`
     VANTA_CLI_UPDATE_STEPS = ("pull the Vanta repo, run `pip uninstall -y vanta-cli` if the old standalone package is "
                               "installed, then `pip install -r requirements.txt && python3 -m pip install -e .` "

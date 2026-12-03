@@ -409,7 +409,8 @@ class Validator(ValidatorBase):
                 api_host=getattr(self.config, 'api_host', '0.0.0.0'),
                 api_rest_port=getattr(self.config, 'api_rest_port', 48888),
                 api_ws_port=getattr(self.config, 'api_ws_port', 8765),
-                is_mainnet=self.is_mainnet
+                is_mainnet=self.is_mainnet,
+                netuid=self.config.netuid
             )
 
             # Start the API Manager in a separate thread. Handle seperately from other RPCServers as Flask was giving issues.

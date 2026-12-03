@@ -1017,53 +1017,7 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 
 From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
-A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid `leverage_tier`, `drawdown_tier`, `account_size` or `confirmed_collateral_pct`, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce or a timestamp outside the accepted window; 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the collateral does not cover the chosen size (before 2026-12-12 00:00 UTC, an account of $5,000); there is no theta price; its miner has closed the account; from 2026-12-12 00:00 UTC, `drawdown_tier`, `account_size` or `confirmed_collateral_pct` is missing (an older vanta-cli), the leverage tier is not 3, the size is not one of the three, or all 2,300 standard account slots are taken; before it, a drawdown tier other than standard or an account size was requested; or the collateral percentage is above `confirmed_collateral_pct` (the price rose since the quote: request a new one). Sending the request again for an open account returns that account, whatever terms it carries; if the opening did not finish (the quote's `needs_completion`), it also finishes it. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
-
-### Quote Account Opening
-
-`GET /account/quote/<hotkey>?leverage_tier=3`
-
-This shows what opening the hotkey's account would give now, for each drawdown tier that is open, from its current collateral. Nothing is written. Only the mothership answers (503 elsewhere), and no authentication is required. The locked theta follows the theta price until the opening is processed; `collateral_pct` is what the miner confirms as `confirmed_collateral_pct`.
-
-**Response:**
-```json
-{
-  "can_open": true,
-  "rules_active": true,
-  "theta_price_usd": 5.0,
-  "collateral_theta": 300.0,
-  "open_accounts": 1840,
-  "slot_cap": 2300,
-  "over_cap": false,
-  "miner_share": 0.8,
-  "promo_discount": 0.0,
-  "promo_openings_left": 0,
-  "promo_coldkey_used": false,
-  "tiers": {
-    "standard": {"daily_loss_limit": 0.03, "drawdown_limit": 0.05, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.01, "account_size": null, "locked_theta": null, "can_open": true, "reason": null,
-                 "sizes": [{"account_size": 25000, "deposit_usd": 250.0, "locked_theta": 50.0, "can_open": true, "reason": null},
-                           {"account_size": 50000, "deposit_usd": 500.0, "locked_theta": 100.0, "can_open": true, "reason": null},
-                           {"account_size": 100000, "deposit_usd": 1000.0, "locked_theta": 200.0, "can_open": true, "reason": null}]},
-    "medium": {"...": "the same fields, at 0.014"},
-    "high": {"daily_loss_limit": 0.05, "drawdown_limit": 0.08, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.019, "account_size": null, "locked_theta": null, "can_open": true, "reason": null,
-             "sizes": [{"account_size": 25000, "deposit_usd": 475.0, "locked_theta": 95.0, "can_open": true, "reason": null},
-                       {"account_size": 50000, "deposit_usd": 950.0, "locked_theta": 190.0, "can_open": true, "reason": null},
-                       {"account_size": 100000, "deposit_usd": 1900.0, "locked_theta": null, "can_open": false, "reason": "The collateral is worth $1,500.00; a $100,000 account needs $1,900.00 at 1.90% collateral"}]}
-  }
-}
-```
-
-`daily_loss_limit` and `drawdown_limit` (from the starting balance) hold until the pro challenge; `grow_daily_loss_limit` and `grow_eod_drawdown_limit` (from the EOD high-water mark) are the pro challenge's, the same for every tier. Each entry of `sizes` is an account size the miner can choose, its deposit in dollars, the theta it locks now, and whether the collateral covers it (else its `reason`). A tier opens if any size does; one that cannot has `can_open: false` and the smallest size's `reason`. The top-level `can_open` is whether any tier can open, and `miner_share` is the share of every payout the account's miner would be paid.
-
-`promo_discount` is the share the launch promotion takes off this opening's collateral percentage: 0.2 while any of the 200 discounted openings are left and the coldkey that owns the hotkey (in the last metagraph sync) has not had its discount, else 0. Every `collateral_pct` and `deposit_usd` already has it taken off. `promo_openings_left` is how many discounted openings are left, and `promo_coldkey_used` whether that coldkey has had its discount. The opening counts again when it is processed: a discount used up in between makes the quoted percentage too low, and the opening is refused until the miner confirms the new one.
-
-The other answers:
-- Before 2026-12-12 00:00 UTC, `rules_active` is false, `miner_share` is 1, `promo_discount` is 0, `promo_openings_left` is `null`, and only `standard` is quoted, at the leverage tier's percentage, with the `account_size` the collateral covers and its `locked_theta` in place of `sizes`.
-- While 2,300 standard accounts are open, `over_cap` is true and every tier has `can_open: false` and that reason.
-- From 2026-12-12 00:00 UTC, a `leverage_tier` other than 3 gets every tier refused with that reason.
-- A hotkey that cannot open at all gets `{"can_open": false, "reason": "..."}`.
-- A hotkey with an account gets `{"already_opened": true, "drawdown_tier": "...", "needs_completion": false}`. `needs_completion` is true when the opening did not finish (the account has no stage yet); sending `POST /account/open` again, with or without terms, finishes it.
-- An invalid `leverage_tier` gets a 400.
+A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
 ## Limit Orders
 
@@ -1339,6 +1293,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "entity_hotkey": "<hotkey_ss58>",
   "role": "permissionless_entity_miner",
   "pem_take": 0.1,
+  "network": "finney",
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
@@ -1351,10 +1306,11 @@ Register a new entity, or add a role to a registered entity. An entity registers
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
 - `role` (string, required): `entity_miner` or `permissionless_entity_miner`
 - `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.1) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
-- `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed
-- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
+- `network` (string, required): the network the request is for, `finney` (mainnet) or `test` (testnet). It must be the validator's own, so a body signed for one network can't be used on the other (400 otherwise). vanta-cli signs its `--network`
+- `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed. A request signed before the server last started is refused (401), since the nonces used before a restart are not kept
+- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
 
-`role` is always signed. That keeps this message apart from [Request Entity API Key](#request-entity-api-key)'s, which signs `entity_coldkey`, `entity_hotkey`, `nonce` and `timestamp` only, so neither request verifies on the other endpoint. Every coldkey-signed endpoint signs a field set no other endpoint signs. Clients from before nonces were required get `Missing required field: nonce` (400); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
+`role` is always signed. That keeps this message apart from [Request Entity API Key](#request-entity-api-key)'s, which signs `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp` only, so neither request verifies on the other endpoint. Every coldkey-signed endpoint signs a field set no other endpoint signs. Clients from before nonces were required get `Missing required field: nonce` (400); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 
 **Response:**
@@ -1424,13 +1380,14 @@ Returns (or creates) the validator API key for a registered entity. This key gra
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
+  "network": "finney",
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is the coldkey's, hex without `0x`, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, `nonce` and `timestamp`. `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce or a timestamp outside the window is a 401.
+The signature is the coldkey's, hex without `0x`, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp`. `network` (`finney` or `test`) must be the validator's own (400 otherwise). `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce, a timestamp outside the window, or a request signed before the server last started is a 401.
 
 **Response (200):**
 ```json

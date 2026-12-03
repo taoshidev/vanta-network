@@ -115,7 +115,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                  metrics_interval_minutes=5, running_unit_tests=False,
                  connection_mode:RPCConnectionMode = RPCConnectionMode.RPC,
                  start_server=True, flask_host=None, flask_port=None,
-                 is_mainnet=True, **kwargs):
+                 is_mainnet=True, netuid=None, **kwargs):
         """Initialize the REST server with API key handling and routing.
 
         Uses multiple inheritance pattern:
@@ -146,10 +146,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             start_server: Whether to start servers immediately
             flask_host: Host for Flask HTTP server
             flask_port: Port for Flask HTTP server
+            netuid: The subnet this validator serves. Defaults to 8 on mainnet and 116 otherwise. Coldkey-signed
+                entity requests must name its network: finney for netuid 8, test otherwise
         """
         # Store validator-specific config before initializing base classes
         self.running_unit_tests = running_unit_tests
         self.is_mainnet = is_mainnet
+        self.netuid = netuid if netuid is not None else (8 if is_mainnet else 116)
+        self.network = "finney" if self.netuid == 8 else "test"
         self.nonce_manager = NonceManager()
         self.market_order_client = MarketOrderClient()
         self.data_path = ValiConfig.BASE_DIR
@@ -2961,6 +2965,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "timestamp": 1700000000000,
             "role": "permissionless_entity_miner",
             "pem_take": 0.2,
+            "network": "finney",
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when sent}, sort_keys=True)>"
@@ -2969,8 +2974,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         role is an EntityRole value and is required. pem_take, the profit
         share of a permissionless entity miner (at least ValiConfig.PEM_MIN_TAKE, below 1), is required
         for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
-        the action (entity_register, signed but not sent), entity_coldkey, entity_hotkey, role, nonce, timestamp, and
-        pem_take when the request carries it. nonce and timestamp are single use within the NonceManager window.
+        the action (entity_register, signed but not sent), entity_coldkey, entity_hotkey, role, network, nonce,
+        timestamp, and pem_take when the request carries it. network (finney or test) must be this validator's.
+        nonce and timestamp are single use within the NonceManager window.
 
         A success carries the entity's tier 200 API key as api_key, the one POST /request-api-key returns (the
         same key on every call). If the key could not be issued, api_key is null, api_key_error says so, and the
@@ -3000,10 +3006,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION})'}), 400
+
+            # network binds the signed request to one network, so a body signed for testnet can't register on mainnet
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -3034,6 +3044,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
                 "role": role,
+                "network": data['network'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }
@@ -3118,9 +3129,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "entity_coldkey": "5FxY...",
             "entity_hotkey": "5GhDr...",
+            "network": "finney",
             "nonce": "<random>",
             "timestamp": 1700000000000,
-            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'request_api_key', entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'request_api_key', entity_coldkey, entity_hotkey, network, nonce, timestamp}, sort_keys=True)>"
           }'
         """
         if not self._entity_client:
@@ -3135,10 +3147,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Invalid JSON body'}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION})'}), 400
+
+            # network binds the signed request to one network
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -3156,6 +3172,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "action": "request_api_key",
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "network": data['network'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
