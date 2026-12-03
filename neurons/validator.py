@@ -563,6 +563,10 @@ class Validator(ValidatorBase):
             msg = f"Rate limited. Please wait {wait_time} seconds before sending another signal. {method.value}"
             synapse.successfully_processed = False
             synapse.error_message = msg
+            if method == SynapseMethod.SIGNAL:
+                # Not a transient failure: a retry within the window is refused again, and a placer's resend of the
+                # same uuid would then be refused as a duplicate. The message carries the wait
+                synapse.should_retry = False
             return True
 
         if method == SynapseMethod.POSITION_INSPECTOR:
@@ -679,6 +683,7 @@ class Validator(ValidatorBase):
             relay_allowed, relay_wait_s = self.relay_rate_limiter.is_allowed(miner_hotkey)
             if not relay_allowed:
                 synapse.successfully_processed = False
+                synapse.should_retry = False
                 synapse.error_message = f"Relay rate limited. Please wait {relay_wait_s} seconds before relaying another order."
                 logger.info(f"Relay rate limited: {miner_hotkey}")
                 return synapse
