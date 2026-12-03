@@ -101,7 +101,7 @@ class OrderUuidDedupClient:
         (nothing to dedup on).
 
         fail_open=False raises instead of claiming when the dedup server is unreachable, for a key whose
-        reuse must never be let through (a trader-signed order envelope). not_before_ms: refused (False)
+        reuse must never be let through (a trader-signed order envelope). not_before_ms: refused with None
         when earlier than the dedup server's start (see CommonDataServer.check_and_add_order_uuid_rpc).
         """
         if not uuid:

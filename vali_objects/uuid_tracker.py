@@ -47,12 +47,12 @@ class UUIDTracker:
         OrderUuidDedupClient.check_and_add so the order handler is identical across the monolith
         (this in-memory tracker) and the orders app (server-backed dedup client). fail_open is accepted
         for that mirror; an in-process claim cannot fail. not_before_ms earlier than this process's start
-        is refused, as claims from before it were lost.
+        is refused with None, as claims from before it were lost and whether the key was used is unknown.
         """
         if not uuid:
             return True
         if not_before_ms is not None and not_before_ms < self.claims_since_ms:
-            return False
+            return None
         with self.lock:
             if uuid in self.uuid_set:
                 return False

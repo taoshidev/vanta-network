@@ -209,6 +209,15 @@ class TestPemOrderRouting(unittest.TestCase):
                     self.assertIn("already been received", synapse.error_message)
                 self.assertEqual(self.process.call_count, calls)
 
+    def test_a_duplicate_is_not_reported_as_signed_before_a_restart(self):
+        payload, signature = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL")
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+        # Past the pre-check, so the claim itself refuses it
+        self.validator.uuid_tracker.exists = lambda uuid: False
+        synapse = self._send(payload, signature)
+        self.assertIn("already been received", synapse.error_message)
+        self.assertNotIn("restarted", synapse.error_message)
+
     def test_a_new_flat_all_of_all_is_a_new_payload(self):
         now = TimeUtil.now_in_millis()
         first = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL", timestamp_ms=now)

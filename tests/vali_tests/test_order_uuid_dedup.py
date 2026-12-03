@@ -156,10 +156,11 @@ class TestOrderUuidDedup(unittest.TestCase):
 
     def test_a_key_signed_before_the_server_started_is_refused(self):
         started_ms = self.server._order_uuid_claims_since_ms
-        self.assertFalse(self.dedup.check_and_add("envelope:old", not_before_ms=started_ms - 1))
-        self.assertFalse(self.dedup.check_and_add("envelope:old", not_before_ms=started_ms - 1))
-        self.assertTrue(self.dedup.check_and_add("envelope:new", not_before_ms=started_ms))
-        self.assertFalse(self.dedup.check_and_add("envelope:new", not_before_ms=started_ms), "claimed once")
+        # None, not False: whether a key signed before the restart was used is unknown, unlike a duplicate
+        self.assertIsNone(self.dedup.check_and_add("envelope:old", not_before_ms=started_ms - 1))
+        self.assertIsNone(self.dedup.check_and_add("envelope:old", not_before_ms=started_ms - 1))
+        self.assertIs(self.dedup.check_and_add("envelope:new", not_before_ms=started_ms), True)
+        self.assertIs(self.dedup.check_and_add("envelope:new", not_before_ms=started_ms), False, "claimed once")
         # Without not_before_ms nothing changes for order uuids
         self.assertTrue(self.dedup.check_and_add("uuid-plain"))
 
@@ -178,10 +179,10 @@ class TestUUIDTrackerEnvelopeClaims(unittest.TestCase):
     def test_a_key_signed_before_the_process_started_is_refused(self):
         from vali_objects.uuid_tracker import UUIDTracker
         tracker = UUIDTracker()
-        self.assertFalse(tracker.check_and_add("envelope:old", fail_open=False, not_before_ms=tracker.claims_since_ms - 1))
+        self.assertIsNone(tracker.check_and_add("envelope:old", fail_open=False, not_before_ms=tracker.claims_since_ms - 1))
         self.assertFalse(tracker.exists("envelope:old"))
         self.assertTrue(tracker.check_and_add("envelope:new", fail_open=False, not_before_ms=tracker.claims_since_ms))
-        self.assertFalse(tracker.check_and_add("envelope:new", fail_open=False, not_before_ms=tracker.claims_since_ms))
+        self.assertIs(tracker.check_and_add("envelope:new", fail_open=False, not_before_ms=tracker.claims_since_ms), False)
 
 
 if __name__ == '__main__':
