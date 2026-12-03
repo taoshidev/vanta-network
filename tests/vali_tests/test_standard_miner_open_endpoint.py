@@ -18,7 +18,8 @@ from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 from vanta_cli.src.commands.account import opening_request
 
-# What the server requires, and what vanta-cli 3.3.0 signs on top of it
+# What the server requires, and what vanta-cli 3.3.0 signs on top of it (plus account_size once the drawdown tiers
+# start)
 REQUIRED_FIELDS = ("leverage_tier", "miner_coldkey", "miner_hotkey", "nonce", "timestamp")
 SIGNED_FIELDS = REQUIRED_FIELDS + ("drawdown_tier", "confirmed_collateral_pct")
 RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_class": "crypto",
@@ -80,13 +81,21 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014),
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, drawdown_tier="medium",
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, drawdown_tier="medium", account_size=50_000,
                                              confirmed_collateral_pct=0.014)
+        # Before the drawdown tiers start the CLI sends no size
+        self.opening.reset_mock()
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 2, "standard", 0.011),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        self.assertEqual(self._post(payload)[0], 200)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="standard",
+                                             confirmed_collateral_pct=0.011)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):
