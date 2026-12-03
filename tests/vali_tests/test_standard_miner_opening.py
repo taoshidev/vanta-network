@@ -728,12 +728,14 @@ class TestOpeningTransport(TestBase):
 TIER_MINERS = {tier: f"{tier}_tier_miner" for tier in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS}
 SECOND = "second_miner_registered_after_cutoff"
 TIERED_PCT = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER
+BOOST_II = ValiConfig.STANDARD_MINER_TIERED_LEVERAGE_TIER
+OVER_CAP_STANDARD_PCT = TIERED_PCT["standard"] * ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER
 
 
 class TestTieredOpening(TestBase):
-    """Openings on the mothership once the drawdown tiers have started: each tier's price from $25K, the two fields a
-    request must carry, the price check and the slot cap. The contract manager runs in this process, so the switch
-    and the cap can be patched; its clients reach the test servers."""
+    """Openings on the mothership once the drawdown tiers have started: Boost II only, each tier's price from $25K, the
+    two fields a request must carry, the price check and the slot cap. The contract manager runs in this process, so
+    the switch and the cap can be patched; its clients reach the test servers."""
 
     @classmethod
     def setUpClass(cls):
@@ -769,8 +771,8 @@ class TestTieredOpening(TestBase):
         self.orchestrator.clear_all_test_data()
         super().tearDown()
 
-    def _open(self, hotkey=NEW, drawdown_tier="standard", confirmed_pct=TIERED_PCT["standard"]):
-        return self.mothership.open_standard_miner_account(hotkey, TIER, drawdown_tier, confirmed_pct)
+    def _open(self, hotkey=NEW, drawdown_tier="standard", confirmed_pct=TIERED_PCT["standard"], leverage_tier=BOOST_II):
+        return self.mothership.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_pct)
 
     def test_each_tier_opens_at_its_own_percentage_with_its_limits(self):
         for tier, hotkey in TIER_MINERS.items():
@@ -785,15 +787,26 @@ class TestTieredOpening(TestBase):
                 stats = self.challenge_period_client.get_drawdown_stats(hotkey)
                 self.assertEqual((stats["intraday_drawdown_threshold"], stats["static_drawdown_threshold"]),
                                  ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS[tier])
-        # The leverage tier does not change the price
-        for leverage_tier in ValiConfig.STANDARD_LEVERAGE_TIERS:
-            terms = self.mothership._opening_terms(leverage_tier, "medium", NOW_MS, 0)
-            self.assertEqual(terms["percentage"], TIERED_PCT["medium"])
+                self.assertEqual(opened_record.opening_leverage_tier, BOOST_II)
+
+    def test_a_new_account_opens_on_boost_ii_only(self):
+        refused = "New accounts open on leverage tier 3 (Boost II) only"
+        for leverage_tier in (1, 2):
+            with self.subTest(leverage_tier=leverage_tier):
+                self.assertEqual(self._open(NEW, "medium", TIERED_PCT["medium"], leverage_tier), (False, refused, None))
+                quote = self.mothership.quote_standard_miner_opening(NEW, leverage_tier)
+                self.assertFalse(quote["can_open"])
+                self.assertEqual({terms["reason"] for terms in quote["tiers"].values()}, {refused})
+        self.assertIsNone(self.account_client.get_standard_account(NEW))
+        self.mothership._broadcast_to_validators.assert_not_called()
+        opened, message, record_dict = self._open(NEW, "medium", TIERED_PCT["medium"])
+        self.assertTrue(opened, message)
+        self.assertEqual(StandardMinerAccount.from_dict(record_dict).opening_leverage_tier, BOOST_II)
 
     def test_an_account_below_25k_is_refused(self):
-        self.mothership.set_test_collateral_balance(NEW, int(3 * RAO))  # $300 opens $21,429 at 1.40%
-        self.assertEqual(self._open()[:2], (False, "The collateral is worth $300.00; a $25,000 account needs $350.00 "
-                                                   "at 1.40% collateral"))
+        self.mothership.set_test_collateral_balance(NEW, int(2 * RAO))  # $200 opens $20,000 at 1.00%
+        self.assertEqual(self._open()[:2], (False, "The collateral is worth $200.00; a $25,000 account needs $250.00 "
+                                                   "at 1.00% collateral"))
         self.assertIsNone(self.account_client.get_standard_account(NEW))
 
     def test_a_request_needs_both_fields(self):
@@ -808,20 +821,21 @@ class TestTieredOpening(TestBase):
         with patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None):
             self.assertEqual(self._open(NEW, "medium", TIERED_PCT["medium"])[:2],
                              (False, "Only the standard drawdown tier is open for now"))
-            # A newer vanta-cli confirms the leverage tier's percentage; an older one sends neither field
-            opened, message, newer = self._open(NEW, "standard", PCT)
+            # A newer vanta-cli confirms the leverage tier's percentage; an older one sends neither field. Any leverage
+            # tier opens, not only Boost II.
+            opened, message, newer = self._open(NEW, "standard", PCT, leverage_tier=TIER)
             self.assertTrue(opened, message)
             opened, message, older = self.mothership.open_standard_miner_account(SECOND, TIER)
             self.assertTrue(opened, message)
         for record_dict in (newer, older):
             opened_record = StandardMinerAccount.from_dict(record_dict)
-            self.assertEqual(opened_record.drawdown_tier, "standard")
+            self.assertEqual((opened_record.drawdown_tier, opened_record.opening_leverage_tier), ("standard", TIER))
             self.assertAlmostEqual(opened_record.account_size, 10 * PRICE / PCT)
 
     def test_a_price_above_the_confirmed_one_opens_nothing(self):
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
-        self.assertEqual(self._open(NEW, "high", 0.02)[:2],
-                         (False, "The collateral percentage is now 3.35%, above the 2.00% you confirmed; run the "
+        self.assertEqual(self._open(NEW, "high", 0.015)[:2],
+                         (False, "The collateral percentage is now 1.90%, above the 1.50% you confirmed; run the "
                                  "command again to see the new price"))
         self.assertIsNone(self.account_client.get_standard_account(NEW))
         self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.CRYPTO)
@@ -842,15 +856,14 @@ class TestTieredOpening(TestBase):
         self.account_client.set_standard_account("eliminated", record())
         self.assertEqual(self.mothership._open_standard_account_count(), 2)
         with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 3):
-            self.assertTrue(self._open(NEW)[0])  # the last slot, at 1.40%
-            over_cap = TIERED_PCT["standard"] * ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER
+            self.assertTrue(self._open(NEW)[0])  # the last slot, at 1.00%
             self.assertEqual(self._open(SECOND)[:2],
-                             (False, f"The collateral percentage is now {over_cap:.2%}, above the 1.40% you confirmed; "
-                                     "run the command again to see the new price"))
-            self.mothership.set_test_collateral_balance(SECOND, int(50 * RAO))  # $5,000 opens $35,714 at 14%
-            opened, message, record_dict = self._open(SECOND, "standard", over_cap)
+                             (False, "The collateral percentage is now 10.00%, above the 1.00% you confirmed; run the "
+                                     "command again to see the new price"))
+            self.mothership.set_test_collateral_balance(SECOND, int(50 * RAO))  # $5,000 opens $50,000 at 10%
+            opened, message, record_dict = self._open(SECOND, "standard", OVER_CAP_STANDARD_PCT)
             self.assertTrue(opened, message)
-        self.assertAlmostEqual(StandardMinerAccount.from_dict(record_dict).account_size, 5_000 / over_cap)
+        self.assertAlmostEqual(StandardMinerAccount.from_dict(record_dict).account_size, 5_000 / OVER_CAP_STANDARD_PCT)
 
     def test_two_openings_for_the_last_slot(self):
         self.account_client.set_standard_account("first_open_miner", record())
@@ -869,14 +882,14 @@ class TestTieredOpening(TestBase):
                 thread.join()
         outcomes = sorted((opened, message) for opened, message, _ in results.values())
         self.assertTrue(outcomes[1][0], outcomes[1][1])
-        self.assertEqual(outcomes[0], (False, "The collateral percentage is now 14.00%, above the 1.40% you confirmed; "
+        self.assertEqual(outcomes[0], (False, "The collateral percentage is now 10.00%, above the 1.00% you confirmed; "
                                               "run the command again to see the new price"))
 
     # ── The quote ─────────────────────────────────────────────────────────────
 
     def test_the_quote_gives_each_tiers_terms_and_writes_nothing(self):
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
-        quote = self.mothership.quote_standard_miner_opening(NEW, TIER)
+        quote = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)
         self.assertEqual({key: quote[key] for key in ("can_open", "rules_active", "theta_price_usd", "collateral_theta",
                                                       "open_accounts", "slot_cap", "over_cap")},
                          {"can_open": True, "rules_active": True, "theta_price_usd": PRICE, "collateral_theta": 10.0,
@@ -899,7 +912,7 @@ class TestTieredOpening(TestBase):
     def test_the_quote_past_the_slot_cap_and_below_the_minimum(self):
         self.account_client.set_standard_account("first_open_miner", record())
         with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 1):
-            quote = self.mothership.quote_standard_miner_opening(NEW, TIER)
+            quote = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)
         self.assertEqual((quote["open_accounts"], quote["over_cap"], quote["can_open"]), (1, True, False))
         # $1,000 of collateral at ten times the percentage opens less than $25K in every tier
         for tier, terms in quote["tiers"].items():
@@ -917,21 +930,21 @@ class TestTieredOpening(TestBase):
 
     def test_the_quote_for_an_opened_or_a_refused_hotkey(self):
         self.assertTrue(self._open(NEW, "high", TIERED_PCT["high"])[0])
-        self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER),
+        self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II),
                          {"already_opened": True, "drawdown_tier": "high"})
-        refused = self.mothership.quote_standard_miner_opening(LEGACY, TIER)
+        refused = self.mothership.quote_standard_miner_opening(LEGACY, BOOST_II)
         self.assertEqual(set(refused), {"can_open", "reason"})
         self.assertFalse(refused["can_open"])
         self.assertIn("existing rules", refused["reason"])
 
     def test_quotes_reuse_the_open_account_count_for_ten_seconds(self):
         with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
-            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER)["open_accounts"], 0)
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["open_accounts"], 0)
             self.account_client.set_standard_account("first_open_miner", record())
-            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER)["open_accounts"], 0)
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["open_accounts"], 0)
         with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS + 10_000):
-            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, TIER)["open_accounts"], 1)
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["open_accounts"], 1)
 
     def test_only_the_mothership_quotes(self):
         self.mothership.running_unit_tests, self.mothership.is_mothership = False, False
-        self.assertIn("error", self.mothership.quote_standard_miner_opening(NEW, TIER))
+        self.assertIn("error", self.mothership.quote_standard_miner_opening(NEW, BOOST_II))

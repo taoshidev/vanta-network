@@ -165,7 +165,7 @@ UPGRADE_MESSAGE = ("Opening an account now needs a drawdown tier and the collate
 
 
 def is_valid_confirmed_collateral_pct(value) -> bool:
-    """A collateral percentage as a fraction (0.0225 = 2.25%): a number above 0 and at most 1. The range comparison
+    """A collateral percentage as a fraction (0.014 = 1.4%): a number above 0 and at most 1. The range comparison
     also turns away NaN, infinities and integers too large for a float."""
     return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 1
 
