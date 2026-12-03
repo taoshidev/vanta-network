@@ -868,8 +868,13 @@ class Validator(ValidatorBase):
                 if not envelope_claimed:
                     synapse.successfully_processed = False
                     synapse.should_retry = False
-                    synapse.error_message = ("This signed order has already been received, or was signed before the "
-                                             "validator restarted. The trader must sign a new order.")
+                    # None: signed before the claim store started, so a claim from before the restart may be lost.
+                    # Its outcome there is unknown, unlike a duplicate, which this validator has already received
+                    if envelope_claimed is None:
+                        synapse.error_message = ("This signed order was signed before the validator restarted, so it "
+                                                 "cannot be checked for reuse. The trader must sign a new order.")
+                    else:
+                        synapse.error_message = "This signed order has already been received. The trader must sign a new order."
                     logger.error(f"{synapse.error_message} {miner_hotkey} relayed by {relay_hotkey}")
                     return synapse
             # Claim the uuid BEFORE applying so a duplicate can't double-apply; released below if the
