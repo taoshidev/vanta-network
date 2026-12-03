@@ -288,9 +288,11 @@ class DebtBasedScoring:
         end_time_ms: int | None = None,
         payout_scale: float = 1.0,
         week_context: dict | None = None,
+        miner_share: float = 1.0,
     ) -> list[PayoutSettlement]:
         """Weekly payouts from positions, priced stretch by stretch where the rules change: payout_scale multiplies the
-        buckets it applies to, and week_context (a standard miner's) gives each week its sealed or live scale and penalty."""
+        buckets it applies to, and week_context (a standard miner's) gives each week its sealed or live scale and
+        penalty. miner_share (a standard miner's, fixed at opening) is the share of every week's payout it is paid."""
         CP_DURATION_MS = ValiConfig.TARGET_CHECKPOINT_DURATION_MS
         is_realtime = False
         if end_time_ms is None:
@@ -410,8 +412,8 @@ class DebtBasedScoring:
                     end_ms=week_end_ms,
                     balance=eow_balance_raw,
                     unrealized_pnl=unrealized_pnl,
-                    payout_raw=payout_raw,
-                    payout_penalized=payout_penalized,
+                    payout_raw=payout_raw * miner_share,
+                    payout_penalized=payout_penalized * miner_share,
                     orders=realized_orders_in_week
                 ))
 
@@ -432,9 +434,11 @@ class DebtBasedScoring:
         first_window_payable: bool = False,
         sealed_weeks: dict | None = None,
         standard_miner: bool = False,
+        miner_share: float = 1.0,
     ) -> list[PayoutSettlement]:
         """Settlements from the ledger's first earning checkpoint; first_window_payable also pays the window before it
-        when it is the ledger's first; end_time_ms None is now. A standard miner's weeks take sealed_weeks' terms."""
+        when it is the ledger's first; end_time_ms None is now. A standard miner's weeks take sealed_weeks' terms, and
+        it is paid miner_share of each."""
         if not positions or not perf_ledger or not debt_ledger or not debt_ledger.checkpoints:
             return []
 
@@ -455,6 +459,7 @@ class DebtBasedScoring:
             end_time_ms=end_time_ms,
             payout_scale=payout_scale,
             week_context=debt_ledger.weekly_payout_context(payout_scale, sealed=sealed_weeks) if standard_miner else None,
+            miner_share=miner_share,
         )
 
     @staticmethod
@@ -491,10 +496,12 @@ class DebtBasedScoring:
         payout_scales: dict[str, float] | None = None,
         settled_segments: dict[str, list] | None = None,
         sealed_weeks: dict[str, dict] | None = None,
+        miner_shares: dict[str, float] | None = None,
         # interval,  # TODO support different intervals base
     ) -> dict[str, list[PayoutSettlement]]:
         """Weekly payouts for hotkeys over the weeks closed by end_time_ms. A standard miner (in payout_scales, with its
-        Grow multiplier) is also paid what its earlier accounts settled at a switch, and on its sealed weeks' terms."""
+        Grow multiplier) is also paid what its earlier accounts settled at a switch, and on its sealed weeks' terms, and
+        is paid its miner share (miner_shares, else all) of what it earns; a settled segment already holds its share."""
         if not start_time_ms:
             start_time_ms = 0
 
@@ -512,7 +519,7 @@ class DebtBasedScoring:
                 miner_positions.get(hotkey), perf_ledgers.get(hotkey), debt_ledgers.get(hotkey),
                 max(start_time_ms, settled_through_ms), payout_end_ms, payout_scales.get(hotkey, 1.0),
                 first_window_payable=hotkey in payout_scales, sealed_weeks=(sealed_weeks or {}).get(hotkey),
-                standard_miner=hotkey in payout_scales)
+                standard_miner=hotkey in payout_scales, miner_share=(miner_shares or {}).get(hotkey, 1.0))
             if segments:
                 settlements = DebtBasedScoring._with_settled_segments(settlements, segments, payout_end_ms - MS_IN_WEEK)
             result[hotkey] = settlements
@@ -1733,6 +1740,21 @@ class DebtBasedScoring:
             return weights
         factor = room / others_total
         return {hotkey: weight if hotkey in capped else weight * factor for hotkey, weight in weights.items()}
+
+    @staticmethod
+    def _burn_withheld_shares(results: List[Tuple[str, float]], miner_shares: dict[str, float],
+                              burn_hotkey: str) -> List[Tuple[str, float]]:
+        """Pay each miner in miner_shares its share of its normalized weight and move the rest to the burn address,
+        leaving every other weight as it was: a miner paid a share of its payouts was weighted on its full payout."""
+        weights = dict(results)
+        burned = 0.0
+        for hotkey, share in miner_shares.items():
+            if hotkey in weights and share < 1.0:
+                burned += weights[hotkey] * (1.0 - share)
+                weights[hotkey] *= share
+        if burned > 0:
+            weights[burn_hotkey] = weights.get(burn_hotkey, 0.0) + burned
+        return sorted(weights.items(), key=lambda item: item[1], reverse=True)
 
     @staticmethod
     def _get_burn_address_hotkey(

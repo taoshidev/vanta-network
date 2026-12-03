@@ -38,6 +38,9 @@ class StandardMinerAccount:
     # Chosen at opening and fixed: its limits until the pro buckets (ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS). A record
     # from before the tiers has none and is standard, whatever tier new openings default to.
     drawdown_tier: str = "standard"
+    # The share of every payout the miner is paid, fixed at opening (ValiConfig.STANDARD_MINER_MINER_SHARE from
+    # the tiers' start). A record from before the tiers has none and is paid in full.
+    miner_share: float = 1.0
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -65,6 +68,10 @@ class StandardMinerAccount:
         if self.drawdown_tier not in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS:
             raise ValueError(f"drawdown_tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}, "
                              f"not {self.drawdown_tier!r}")
+        if (isinstance(self.miner_share, bool) or not isinstance(self.miner_share, (int, float))
+                or not 0 < self.miner_share <= 1):
+            raise ValueError(f"miner_share must be a number above 0 and at most 1, not {self.miner_share!r}")
+        object.__setattr__(self, "miner_share", float(self.miner_share))
 
     @property
     def is_closed(self) -> bool:
@@ -166,32 +173,42 @@ UPGRADE_MESSAGE = ("Opening an account now needs a drawdown tier, an account siz
                    f"{ValiConfig.VANTA_CLI_UPDATE_STEPS}.")
 
 
+def highest_quoted_collateral_pct() -> float:
+    """The highest collateral percentage an opening can be quoted, before or after the tiers' start."""
+    return max(*ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER.values(),
+               *ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER.values())
+
+
 def is_valid_confirmed_collateral_pct(value) -> bool:
-    """A collateral percentage as a fraction (0.014 = 1.4%): a number above 0 and at most 1. The range comparison
-    also turns away NaN, infinities and integers too large for a float."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= 1
+    """A collateral percentage as a fraction (0.014 = 1.4%): a number above 0 and at most the highest percentage an
+    opening can be quoted, so a percentage sent as a whole number (1.0 for 1%) is refused rather than accepting any
+    price. The range comparison also turns away NaN, infinities and integers too large for a float."""
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0 < value <= highest_quoted_collateral_pct())
 
 
 def check_confirmed_collateral_pct(confirmed: float, percentage: float) -> None:
     """Refuse an opening whose collateral percentage is now higher than the one the miner confirmed from the quote."""
     if not is_valid_confirmed_collateral_pct(confirmed):
-        raise OpeningRejected("The confirmed collateral percentage must be a number above 0 and at most 1")
+        raise OpeningRejected(f"The confirmed collateral percentage must be a fraction above 0 and at most "
+                              f"{highest_quoted_collateral_pct():g}")
     if percentage > confirmed * (1 + 1e-9):
         raise OpeningRejected(f"The collateral percentage is now {percentage:.2%}, above the {confirmed:.2%} you "
                               f"confirmed; run the command again to see the new price")
 
 
-def _collateral_short(collateral_usd: float, account_size: float, percentage: float) -> OpeningRejected:
+def _collateral_short_error(collateral_usd: float, account_size: float, percentage: float) -> OpeningRejected:
     return OpeningRejected(f"The collateral is worth ${collateral_usd:,.2f}; a ${account_size:,.0f} account needs "
                            f"${account_size * percentage:,.2f} at {percentage:.2%} collateral")
 
 
 def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, opened_at_ms: int, *,
                  drawdown_tier: str = "standard", percentage: Optional[float] = None,
-                 account_size: Optional[float] = None) -> StandardMinerAccount:
+                 account_size: Optional[float] = None, miner_share: float = 1.0) -> StandardMinerAccount:
     """Lock the theta the account size requires at the collateral percentage and this price; collateral beyond it
     stays free. The size is the one given (chosen by the miner from the tiers' start), else the collateral's USD value
-    over the percentage, from the minimum up to the maximum size. Without a percentage, the leverage tier's applies."""
+    over the percentage, from the minimum up to the maximum size. Without a percentage, the leverage tier's applies.
+    miner_share is the share of every payout the miner will be paid."""
     if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
         raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
     if percentage is None:
@@ -204,15 +221,15 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
     if account_size is None:
         account_size = min(ValiConfig.STANDARD_MINER_MAX_ACCOUNT_SIZE, collateral_usd / percentage)
         if account_size < ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE:
-            raise _collateral_short(collateral_usd, ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE, percentage)
+            raise _collateral_short_error(collateral_usd, ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE, percentage)
     else:
         account_size = float(account_size)
         if collateral_usd < account_size * percentage * (1 - 1e-9):  # collateral worth exactly the deposit opens
-            raise _collateral_short(collateral_usd, account_size, percentage)
+            raise _collateral_short_error(collateral_usd, account_size, percentage)
     return StandardMinerAccount(
         opened_at_ms=opened_at_ms, opening_leverage_tier=leverage_tier, asset_class=asset_class,
         account_size=account_size, locked_theta=min(collateral_theta, account_size * percentage / price_usd),
-        opening_price_usd=price_usd, drawdown_tier=drawdown_tier,
+        opening_price_usd=price_usd, drawdown_tier=drawdown_tier, miner_share=miner_share,
     )
 
 

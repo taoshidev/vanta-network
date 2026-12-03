@@ -32,7 +32,8 @@ from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.miner_account.miner_account_manager import MinerAccount
 from vali_objects.miner_account.miner_account_server import MinerAccountServer
 from vali_objects.miner_account.standard_miner import (StandardMinerAccount, OpeningRejected, UPGRADE_MESSAGE,
-                                                       check_confirmed_collateral_pct, open_account)
+                                                       check_confirmed_collateral_pct, highest_quoted_collateral_pct,
+                                                       open_account)
 from vali_objects.utils.order_processor import OrderProcessor
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import RPCConnectionMode, TradePair, ValiConfig
@@ -103,8 +104,8 @@ class TestOpenAccount(TestBase):
 
     def test_a_given_size_locks_its_percentage_and_the_rest_stays_free(self):
         opened = open_account(10.0, PRICE, TIER, "all_markets", NOW_MS, drawdown_tier="medium", percentage=0.014,
-                              account_size=50_000)
-        self.assertEqual((opened.account_size, opened.drawdown_tier), (50_000.0, "medium"))
+                              account_size=50_000, miner_share=0.8)
+        self.assertEqual((opened.account_size, opened.drawdown_tier, opened.miner_share), (50_000.0, "medium", 0.8))
         self.assertAlmostEqual(opened.locked_theta, 7.0)  # $700 of the $1,000
         # Collateral worth exactly the deposit opens and locks all of it
         exact = open_account(2.5, PRICE, TIER, "all_markets", NOW_MS, percentage=0.01, account_size=25_000)
@@ -113,25 +114,27 @@ class TestOpenAccount(TestBase):
             open_account(3.0, PRICE, TIER, "all_markets", NOW_MS, percentage=0.014, account_size=25_000)
         self.assertEqual(str(rejected.exception),
                          "The collateral is worth $300.00; a $25,000 account needs $350.00 at 1.40% collateral")
-        # Without them: the leverage tier's percentage, a size from the collateral and the standard tier
-        self.assertEqual(open_account(5.5, PRICE, TIER, "crypto", NOW_MS).drawdown_tier, "standard")
+        # Without them: the leverage tier's percentage, a size from the collateral, the standard tier, paid in full
+        older = open_account(5.5, PRICE, TIER, "crypto", NOW_MS)
+        self.assertEqual((older.drawdown_tier, older.miner_share), ("standard", 1.0))
 
     def test_the_confirmed_percentage_check(self):
-        check_confirmed_collateral_pct(0.0225, 0.0225)
-        check_confirmed_collateral_pct(0.14, 0.014 * 10)  # the over-cap price as quoted, whatever the float product
-        check_confirmed_collateral_pct(0.14, 0.014)  # a price that fell since the quote
+        check_confirmed_collateral_pct(0.014, 0.014)
+        check_confirmed_collateral_pct(0.019, 0.014)  # a price that fell since the quote
         with self.assertRaises(OpeningRejected) as rose:
-            check_confirmed_collateral_pct(0.014, 0.14)
-        self.assertEqual(str(rose.exception), "The collateral percentage is now 14.00%, above the 1.40% you confirmed; "
+            check_confirmed_collateral_pct(0.010, 0.014)
+        self.assertEqual(str(rose.exception), "The collateral percentage is now 1.40%, above the 1.00% you confirmed; "
                                               "run the command again to see the new price")
-        for bad in (0, -0.01, 1.5, float("nan"), float("inf"), True, "0.014", None):
+        # Above the highest quotable price, as a percentage sent as a whole number (1.0 for 1%) is, it is refused
+        self.assertEqual(highest_quoted_collateral_pct(), 0.019)
+        for bad in (0, -0.01, 0.02, 0.5, 1.0, 1, 1.5, float("nan"), float("inf"), True, "0.014", None):
             with self.subTest(bad=bad), self.assertRaises(OpeningRejected):
                 check_confirmed_collateral_pct(bad, 0.014)
 
-    def test_the_over_cap_price_never_needs_more_than_the_account_size(self):
+    def test_every_drawdown_tier_has_a_collateral_percentage_below_the_account_size(self):
         pct = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER
         self.assertEqual(set(pct), set(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS))
-        self.assertLessEqual(max(pct.values()) * ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER, 1)
+        self.assertTrue(all(0 < value < 1 for value in pct.values()))
 
     def test_the_account_size_comes_from_the_record_whatever_the_bucket(self):
         for bucket in (None, MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.PRO_FUNDED, MinerBucket.ELIMINATED):
@@ -742,8 +745,7 @@ class TestOpeningTransport(TestBase):
 TIER_MINERS = {tier: f"{tier}_tier_miner" for tier in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS}
 SECOND = "second_miner_registered_after_cutoff"
 TIERED_PCT = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER
-BOOST_II = ValiConfig.STANDARD_MINER_TIERED_LEVERAGE_TIER
-OVER_CAP_STANDARD_PCT = TIERED_PCT["standard"] * ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER
+BOOST_II = ValiConfig.STANDARD_MINER_LEVERAGE_TIER
 
 
 class TestTieredOpening(TestBase):
@@ -798,6 +800,7 @@ class TestTieredOpening(TestBase):
                 self.assertIn(f"drawdown tier {tier}", message)
                 opened_record = StandardMinerAccount.from_dict(record_dict)
                 self.assertEqual(opened_record.drawdown_tier, tier)
+                self.assertEqual(opened_record.miner_share, ValiConfig.STANDARD_MINER_MINER_SHARE)
                 self.assertEqual(opened_record.account_size, 50_000)
                 # The size's deposit is locked; the rest of the $1,000 is free
                 self.assertAlmostEqual(opened_record.locked_theta, 50_000 * TIERED_PCT[tier] / PRICE)
@@ -849,7 +852,9 @@ class TestTieredOpening(TestBase):
         self.assertIsNone(self.account_client.get_standard_account(NEW))
 
     def test_before_the_start_only_the_standard_tier_opens_at_the_leverage_tiers_price(self):
-        with patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None):
+        # The slot cap is set to nothing: it applies only from the start
+        with patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None), \
+                patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 0):
             self.assertEqual(self._open(NEW, "medium", TIERED_PCT["medium"])[:2],
                              (False, "Only the standard drawdown tier is open for now"))
             self.assertEqual(self._open(NEW, "standard", PCT, leverage_tier=TIER)[:2],
@@ -862,7 +867,9 @@ class TestTieredOpening(TestBase):
             self.assertTrue(opened, message)
         for record_dict in (newer, older):
             opened_record = StandardMinerAccount.from_dict(record_dict)
-            self.assertEqual((opened_record.drawdown_tier, opened_record.opening_leverage_tier), ("standard", TIER))
+            self.assertEqual(
+                (opened_record.drawdown_tier, opened_record.opening_leverage_tier, opened_record.miner_share),
+                ("standard", TIER, 1.0))
             self.assertAlmostEqual(opened_record.account_size, 10 * PRICE / PCT)
 
     def test_a_price_above_the_confirmed_one_opens_nothing(self):
@@ -880,7 +887,7 @@ class TestTieredOpening(TestBase):
         self.assertIn("already opened", message)
         self.assertEqual(record_dict["drawdown_tier"], "high")
 
-    def test_past_the_slot_cap_an_opening_costs_the_multiple(self):
+    def test_past_the_slot_cap_an_opening_is_refused_until_one_closes(self):
         for hotkey in ("first_open_miner", "second_open_miner"):
             self.account_client.set_standard_account(hotkey, record())
         # Neither a closed account nor an eliminated hotkey holds a slot
@@ -888,17 +895,23 @@ class TestTieredOpening(TestBase):
         self.elimination_client.append_elimination_row("eliminated", EliminationReason.INACTIVE)
         self.account_client.set_standard_account("eliminated", record())
         self.assertEqual(self.mothership._open_standard_account_count(), 2)
+        refused = (False, "All 3 standard account slots are taken; try again once an account closes", None)
         with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 3):
-            self.assertTrue(self._open(NEW)[0])  # the last slot, at 1.00%
-            self.assertEqual(self._open(SECOND)[:2],
-                             (False, "The collateral percentage is now 10.00%, above the 1.00% you confirmed; run the "
-                                     "command again to see the new price"))
-            self.mothership.set_test_collateral_balance(SECOND, int(50 * RAO))  # $5,000 covers $25,000 at 10%
-            opened, message, record_dict = self._open(SECOND, "standard", OVER_CAP_STANDARD_PCT, account_size=25_000)
+            self.assertTrue(self._open(NEW)[0])  # the last slot
+            self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, SECOND)
+            self.mothership._broadcast_to_validators.reset_mock()
+            # Refused whatever tier or size it asks for, and nothing is written or broadcast
+            self.assertEqual(self._open(SECOND), refused)
+            self.assertEqual(self._open(SECOND, "high", TIERED_PCT["high"], account_size=25_000), refused)
+            self.assertIsNone(self.account_client.get_standard_account(SECOND))
+            self.assertEqual(self.asset_selection_client.get_asset_selection(SECOND), MinerAssetClass.CRYPTO)
+            self.mothership._broadcast_to_validators.assert_not_called()
+            # Once an account closes its slot is free again, at the usual price
+            self.account_client.set_standard_account("first_open_miner", record(closed_at_ms=NOW_MS))
+            opened, message, record_dict = self._open(SECOND)
             self.assertTrue(opened, message)
-        opened_record = StandardMinerAccount.from_dict(record_dict)
-        self.assertEqual(opened_record.account_size, 25_000)
-        self.assertAlmostEqual(opened_record.locked_theta, 25.0)
+        self.assertAlmostEqual(StandardMinerAccount.from_dict(record_dict).locked_theta,
+                               50_000 * TIERED_PCT["standard"] / PRICE)
 
     def test_two_openings_for_the_last_slot(self):
         self.account_client.set_standard_account("first_open_miner", record())
@@ -917,8 +930,8 @@ class TestTieredOpening(TestBase):
                 thread.join()
         outcomes = sorted((opened, message) for opened, message, _ in results.values())
         self.assertTrue(outcomes[1][0], outcomes[1][1])
-        self.assertEqual(outcomes[0], (False, "The collateral percentage is now 10.00%, above the 1.00% you confirmed; "
-                                              "run the command again to see the new price"))
+        self.assertEqual(outcomes[0], (False, "All 2 standard account slots are taken; try again once an account "
+                                              "closes"))
 
     # ── The quote ─────────────────────────────────────────────────────────────
 
@@ -929,6 +942,7 @@ class TestTieredOpening(TestBase):
                                                       "open_accounts", "slot_cap", "over_cap")},
                          {"can_open": True, "rules_active": True, "theta_price_usd": PRICE, "collateral_theta": 10.0,
                           "open_accounts": 0, "slot_cap": ValiConfig.STANDARD_MINER_SLOT_CAP, "over_cap": False})
+        self.assertEqual(quote["miner_share"], ValiConfig.STANDARD_MINER_MINER_SHARE)
         for tier, (daily, static) in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS.items():
             with self.subTest(tier=tier):
                 terms = quote["tiers"][tier]
@@ -955,27 +969,38 @@ class TestTieredOpening(TestBase):
         # The quoted percentage is what the opening accepts
         self.assertTrue(self._open(NEW, "medium", quote["tiers"]["medium"]["collateral_pct"])[0])
 
-    def test_the_quote_past_the_slot_cap_and_below_every_size(self):
-        self.account_client.set_standard_account("first_open_miner", record())
-        with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 1):
+    def test_the_quote_past_the_slot_cap(self):
+        for hotkey in ("first_open_miner", "second_open_miner"):
+            self.account_client.set_standard_account(hotkey, record())
+        with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 2):
             quote = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)
-        self.assertEqual((quote["open_accounts"], quote["over_cap"], quote["can_open"]), (1, True, False))
-        # $1,000 of collateral at ten times the percentage covers no size in any tier; the tier gives the smallest's
-        # reason
+        self.assertEqual((quote["open_accounts"], quote["over_cap"], quote["can_open"]), (2, True, False))
+        # Every tier is refused for the cap, however much collateral there is
         for tier, terms in quote["tiers"].items():
             with self.subTest(tier=tier):
-                self.assertAlmostEqual(terms["collateral_pct"], TIERED_PCT[tier] * 10)
-                self.assertFalse(terms["can_open"])
+                self.assertEqual((terms["can_open"], terms["sizes"], terms["reason"]),
+                                 (False, None, "All 2 standard account slots are taken; try again once an account "
+                                               "closes"))
+
+    def test_the_quote_when_the_collateral_covers_no_size(self):
+        self.mothership.set_test_collateral_balance(NEW, int(2 * RAO))  # $200
+        quote = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)
+        self.assertEqual((quote["over_cap"], quote["can_open"]), (False, False))
+        # Each tier gives what even its smallest size needs
+        for tier, terms in quote["tiers"].items():
+            with self.subTest(tier=tier):
                 self.assertEqual([size["can_open"] for size in terms["sizes"]], [False, False, False])
-                self.assertEqual(terms["reason"], terms["sizes"][0]["reason"])
-                self.assertIn("a $25,000 account needs", terms["reason"])
+                deposit = 25_000 * TIERED_PCT[tier]
+                self.assertEqual(terms["reason"], f"The collateral is worth $200.00; a $25,000 account needs "
+                                                  f"${deposit:,.2f} at {TIERED_PCT[tier]:.2%} collateral")
 
     def test_before_the_start_the_quote_offers_the_standard_tier_at_the_leverage_tiers_price(self):
-        with patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None):
+        with patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None), \
+                patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 0):  # the cap applies only from the start
             quote = self.mothership.quote_standard_miner_opening(NEW, TIER)
         self.assertEqual((quote["rules_active"], quote["over_cap"], list(quote["tiers"])), (False, False, ["standard"]))
         standard = quote["tiers"]["standard"]
-        self.assertEqual((standard["collateral_pct"], standard["sizes"]), (PCT, None))
+        self.assertEqual((standard["collateral_pct"], standard["sizes"], quote["miner_share"]), (PCT, None, 1.0))
         self.assertAlmostEqual(standard["account_size"], 10 * PRICE / PCT)  # sized from the collateral
 
     def test_the_quote_for_an_opened_or_a_refused_hotkey(self):
