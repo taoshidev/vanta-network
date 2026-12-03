@@ -72,7 +72,8 @@ class TestEntityRegistrationFees(TestBase):
                 success, message = self.m.register_entity(ENTITY, role=role, pem_take=take)
                 self.assertTrue(success, message)
                 self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, fee)
-                self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -fee)
+                # Reserved from the balance just read, which creates the cache entry for an entity not cached yet
+                self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -fee, balance_if_missing=5_000.0)
                 # A new entity has no subaccounts, so only the on-chain balance is read
                 self.collateral.get_entity_collateral_headroom.assert_not_called()
                 self.assertIn(f"{fee} theta registration fee slashed", message)
@@ -121,7 +122,7 @@ class TestEntityRegistrationFees(TestBase):
         self.assertTrue(success, message)
         self.collateral.get_entity_collateral_headroom.assert_called_once_with(ENTITY)
         self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE)
-        self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -PEM_FEE)
+        self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -PEM_FEE, balance_if_missing=5_000.0)
         self.assertEqual(self.m.entities[ENTITY].roles, [EM, PEM])
 
     def test_collateral_the_subaccounts_require_cannot_pay_the_fee(self):
@@ -135,13 +136,42 @@ class TestEntityRegistrationFees(TestBase):
         self.collateral.offset_collateral_cache.assert_not_called()
         self.assertEqual(self.m.entities[ENTITY].roles, [EM])
 
-    def test_an_unknown_headroom_is_refused(self):
+    def test_an_uncached_entity_is_measured_from_its_on_chain_balance(self):
+        # Registered since the last cache refresh: no cache entry, so the balance just read less the subaccounts'
+        # requirement decides, instead of refusing until the refresh
         self._registered_entity()
         self.collateral.get_entity_collateral_headroom.return_value = None
+        self.collateral.compute_entity_required_collateral.return_value = 5_000.0 - PEM_FEE + 1
         success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
         self.assertFalse(success)
-        self.assertIn("Unable to verify", message)
+        self.assertIn("beyond what your subaccounts require", message)
         self.contract.slash_miner_collateral.assert_not_called()
+
+        self.collateral.compute_entity_required_collateral.return_value = 5_000.0 - PEM_FEE
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertTrue(success, message)
+
+    def test_the_fee_is_reserved_before_the_slash(self):
+        calls = []
+        self.collateral.offset_collateral_cache.side_effect = lambda *a, **k: calls.append(("reserve", a, k))
+        self.contract.slash_miner_collateral.side_effect = lambda *a: calls.append(("slash", a)) or True
+        self.assertTrue(self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)[0])
+        self.assertEqual([c[0] for c in calls], ["reserve", "slash"])
+
+    def test_a_failed_slash_refunds_the_reservation(self):
+        for failure in (False, ConnectionError("chain down")):
+            with self.subTest(failure=failure):
+                self.m.entities.clear()
+                self.collateral.reset_mock()
+                if isinstance(failure, Exception):
+                    self.contract.slash_miner_collateral.side_effect = failure
+                else:
+                    self.contract.slash_miner_collateral.side_effect = None
+                    self.contract.slash_miner_collateral.return_value = failure
+                success, _ = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+                self.assertFalse(success)
+                self.assertEqual(self.collateral.offset_collateral_cache.call_args_list[-1].args, (ENTITY, PEM_FEE))
+                self.assertNotIn(ENTITY, self.m.entities)
 
     def test_a_whitelisted_role_added_to_a_registered_entity_reads_no_headroom(self):
         self._registered_entity()
@@ -151,7 +181,7 @@ class TestEntityRegistrationFees(TestBase):
         self.collateral.get_entity_collateral_headroom.assert_not_called()
         self.contract.slash_miner_collateral.assert_not_called()
 
-    def test_a_cache_offset_failure_does_not_fail_a_paid_registration(self):
+    def test_a_failed_reservation_does_not_fail_a_paid_registration(self):
         self.collateral.offset_collateral_cache.side_effect = ConnectionError("collateral server down")
         success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
         self.assertTrue(success, message)
