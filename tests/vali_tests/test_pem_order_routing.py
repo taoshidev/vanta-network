@@ -185,7 +185,9 @@ class TestPemOrderRouting(unittest.TestCase):
             payload, signature = self._envelope(order_uuid=f"a-{i}")
             self.assertTrue(self._send(payload, signature).successfully_processed)
         payload, signature = self._envelope(order_uuid="a-over")
-        self.assertIn("Rate limited", self._send(payload, signature).error_message)
+        limited = self._send(payload, signature)
+        self.assertIn("Rate limited", limited.error_message)
+        self.assertFalse(limited.should_retry)
         # The same relay still sends for another trader
         payload, signature = self._envelope(trader=OTHER_TRADER, order_uuid="b-0")
         self.assertTrue(self._send(payload, signature).successfully_processed)
@@ -342,6 +344,7 @@ class TestPemOrderRouting(unittest.TestCase):
         synapse = self._send(payload, signature)
         self.assertFalse(synapse.successfully_processed)
         self.assertIn("Relay rate limited", synapse.error_message)
+        self.assertFalse(synapse.should_retry, "a retry inside the window is refused again")
         self.process.assert_not_called()
         # Another relay has its own budget
         self.pems.add(OTHER_PEM.ss58_address)
