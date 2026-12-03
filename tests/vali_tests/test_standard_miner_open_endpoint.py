@@ -25,7 +25,7 @@ RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_
           "account_size": 50_000.0, "locked_theta": 5.5, "opening_price_usd": 100.0, "trading_account_size": None,
           "pro_account_size": None, "payout_scale": None, "closed_at_ms": None}
 OPENED = (True, "Opened a $50,000.00 account at tier 2, locking 5.5000 theta at $100.0000 per theta", RECORD)
-TIER_FIELDS = {"drawdown_tier": "medium", "confirmed_collateral_pct": 0.0225}
+CHOSEN_TERMS = {"drawdown_tier": "medium", "account_size": 50_000, "confirmed_collateral_pct": 0.0225}
 
 
 def _client():
@@ -184,12 +184,12 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertIn("outdated", reply["error"])
         self.opening.assert_not_called()
 
-    # ── drawdown_tier and confirmed_collateral_pct, from vanta-cli 3.3.0 on ──
+    # ── The terms the miner chose: drawdown_tier, account_size and confirmed_collateral_pct ──
 
-    def test_the_tier_fields_are_passed_on_as_sent(self):
-        status, reply = self._post(self._body(signed=TIER_FIELDS))
+    def test_the_chosen_terms_are_passed_on_as_sent(self):
+        status, reply = self._post(self._body(signed=CHOSEN_TERMS))
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="medium",
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="medium", account_size=50_000,
                                              confirmed_collateral_pct=0.0225)
         # One field alone goes on too; the mothership decides whether that is enough
         self.opening.reset_mock()
@@ -203,23 +203,25 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertEqual(self._post(self._body(signed=fields))[0], 200)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, **fields)
 
-    def test_the_tier_fields_are_bound_by_the_signature(self):
-        for tampered in ({"drawdown_tier": "high"}, {"confirmed_collateral_pct": 0.05}):
+    def test_the_chosen_terms_are_bound_by_the_signature(self):
+        for tampered in ({"drawdown_tier": "high"}, {"account_size": 100_000}, {"confirmed_collateral_pct": 0.05}):
             with self.subTest(tampered=tampered):
-                self.assertEqual(self._post(self._body(signed=TIER_FIELDS, **tampered))[0], 401)
+                self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, **tampered))[0], 401)
         # Added after signing a request without them
-        self.assertEqual(self._post(self._body(**TIER_FIELDS))[0], 401)
-        # Dropped after signing, which would skip the price check
-        for field in TIER_FIELDS:
+        self.assertEqual(self._post(self._body(**CHOSEN_TERMS))[0], 401)
+        # Dropped after signing, which would skip the price check or the size
+        for field in CHOSEN_TERMS:
             with self.subTest(dropped=field):
-                body = self._body(signed=TIER_FIELDS)
+                body = self._body(signed=CHOSEN_TERMS)
                 del body[field]
                 self.assertEqual(self._post(body)[0], 401)
         self.opening.assert_not_called()
 
-    def test_invalid_tier_fields_are_400_before_the_signature_and_ownership(self):
+    def test_invalid_chosen_terms_are_400_before_the_signature_and_ownership(self):
         for invalid in ({"drawdown_tier": "extreme"}, {"drawdown_tier": 2}, {"drawdown_tier": None},
-                        {"drawdown_tier": ["medium"]}, {"confirmed_collateral_pct": 0},
+                        {"drawdown_tier": ["medium"]}, {"account_size": 30_000}, {"account_size": -25_000},
+                        {"account_size": "50000"}, {"account_size": 50_000.0}, {"account_size": True},
+                        {"account_size": None}, {"confirmed_collateral_pct": 0},
                         {"confirmed_collateral_pct": 1.5}, {"confirmed_collateral_pct": 10 ** 400},
                         {"confirmed_collateral_pct": "0.0225"}, {"confirmed_collateral_pct": True},
                         {"confirmed_collateral_pct": None}):

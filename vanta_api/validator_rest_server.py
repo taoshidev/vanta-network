@@ -1552,11 +1552,13 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     def quote_account_opening(self, hotkey):
         """
         What opening this hotkey's trading account would give now, for each drawdown tier that is open, from its current
-        collateral: the tier's limits, collateral percentage, account size and locked theta. Read only and public;
-        vanta-cli shows it before the miner confirms a tier, and sends that tier's percentage with the opening.
+        collateral: the tier's limits and collateral percentage, and before the drawdown tiers' start the account size
+        and locked theta, from it each fixed size ("sizes") with its deposit, its locked theta and whether the
+        collateral covers it. Read only and public; vanta-cli shows it before the miner confirms a tier, and sends that
+        tier's percentage with the opening.
 
         Example:
-        curl "http://localhost:48888/account/quote/5GhDr...?leverage_tier=2"
+        curl "http://localhost:48888/account/quote/5GhDr...?leverage_tier=3"
 
         A missing or invalid leverage_tier is a 400. A validator other than the mothership, or a service that did not
         answer, is a 503.
@@ -1682,8 +1684,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def open_account(self):
         """
-        Open the trading account of a miner registered after the standard miner cutoff block: sized once from
-        its collateral at today's theta price, by the mothership, on all markets. The miner deposits collateral first.
+        Open the trading account of a miner registered after the standard miner cutoff block, by the mothership, on all
+        markets, locking collateral at today's theta price. The miner deposits collateral first.
 
         Example:
         curl -X POST http://localhost:48888/account/open \\
@@ -1693,6 +1695,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "miner_hotkey": "5GhDr...",
             "leverage_tier": 3,
             "drawdown_tier": "medium",
+            "account_size": 50000,
             "confirmed_collateral_pct": 0.014,
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
@@ -1701,15 +1704,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           }'
 
         leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. drawdown_tier
-        (one of ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS) and confirmed_collateral_pct (the collateral percentage the
-        miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.3.0 on. From the
-        drawdown tiers' start an opening needs both, and leverage_tier must be
-        ValiConfig.STANDARD_MINER_TIERED_LEVERAGE_TIER (3, Boost II); whenever confirmed_collateral_pct is sent, the
-        opening is refused if the percentage is now higher. The signature is the
-        coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and whichever of
-        the two the request carries; nonce and timestamp are single use within the NonceManager window, so every request
-        is freshly signed. A rejection is a 400 with the reason; a validator service that did not answer the opening
-        itself is a 503.
+        (one of ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS), account_size (one of
+        ValiConfig.STANDARD_MINER_TIERED_ACCOUNT_SIZES) and confirmed_collateral_pct (the collateral percentage the
+        miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.3.0 on. Before the
+        drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
+        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_TIERED_LEVERAGE_TIER (3, Boost II);
+        whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
+        is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
+        whichever of the three the request carries; nonce and timestamp are single use within the NonceManager window,
+        so every request is freshly signed. A rejection is a 400 with the reason; a validator service that did not
+        answer the opening itself is a 503.
         """
         if not self.contract_manager:
             return jsonify({'error': 'Collateral operations not available'}), 503
@@ -1740,14 +1744,20 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
                 return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
 
-            # Sent, and signed, by vanta-cli 3.3.0 on; an older request carries neither
-            tier_fields = {field: data[field] for field in ("drawdown_tier", "confirmed_collateral_pct") if field in data}
-            if "drawdown_tier" in tier_fields and (
-                    not isinstance(tier_fields["drawdown_tier"], str)
-                    or tier_fields["drawdown_tier"] not in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS):
+            # The terms the miner chose, sent and signed by vanta-cli 3.3.0 on; an older request carries none
+            chosen_terms = {field: data[field] for field in ("drawdown_tier", "account_size",
+                                                             "confirmed_collateral_pct") if field in data}
+            if "drawdown_tier" in chosen_terms and (
+                    not isinstance(chosen_terms["drawdown_tier"], str)
+                    or chosen_terms["drawdown_tier"] not in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS):
                 return jsonify({'error': f'drawdown_tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}'}), 400
-            if ("confirmed_collateral_pct" in tier_fields
-                    and not is_valid_confirmed_collateral_pct(tier_fields["confirmed_collateral_pct"])):
+            sizes = ValiConfig.STANDARD_MINER_TIERED_ACCOUNT_SIZES
+            if "account_size" in chosen_terms and (
+                    not isinstance(chosen_terms["account_size"], int) or isinstance(chosen_terms["account_size"], bool)
+                    or chosen_terms["account_size"] not in sizes):
+                return jsonify({'error': f'account_size must be one of {list(sizes)}'}), 400
+            if ("confirmed_collateral_pct" in chosen_terms
+                    and not is_valid_confirmed_collateral_pct(chosen_terms["confirmed_collateral_pct"])):
                 return jsonify({'error': 'confirmed_collateral_pct must be a number above 0 and at most 1'}), 400
 
             try:
@@ -1765,7 +1775,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "miner_hotkey": data['miner_hotkey'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp'],
-                **tier_fields,
+                **chosen_terms,
             }, sort_keys=True).encode('utf-8')
             try:
                 is_valid = keypair.verify(signed, signature)
@@ -1792,7 +1802,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         try:
             opened, message, account = self.contract_manager.open_standard_miner_account(data['miner_hotkey'], leverage_tier,
-                                                                                         **tier_fields)
+                                                                                         **chosen_terms)
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,
