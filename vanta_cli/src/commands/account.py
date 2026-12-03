@@ -22,6 +22,7 @@ app = typer.Typer(no_args_is_help=True, help="Vanta Network - Trading account co
 
 # Higher tiers allow more leverage during the challenge
 LEVERAGE_TIERS = {1: "Base", 2: "Boost I", 3: "Boost II"}
+BOOST_II = 3  # the only leverage tier a new account opens on once the drawdown tiers start
 # The daily loss and drawdown limits until the pro challenge; the opening quote shows each tier's limits and price
 DRAWDOWN_TIERS = ("standard", "medium", "high")
 
@@ -33,12 +34,17 @@ DrawdownTier = Annotated[Optional[str], typer.Option(
     "--drawdown-tier",
     help="Drawdown tier: standard, medium or high",
 )]
+AccountSize = Annotated[Optional[int], typer.Option(
+    "--account-size",
+    help="Account size in dollars once the drawdown tiers start: 25000, 50000 or 100000",
+)]
 
 
 def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier: str,
-                    confirmed_collateral_pct: float) -> dict:
+                    confirmed_collateral_pct: float, account_size: Optional[int] = None) -> dict:
     """The signed request the validator verifies; its nonce and timestamp make it single use. The collateral percentage
-    is the one the miner confirmed from the quote, and the opening is refused if it has risen since."""
+    is the one the miner confirmed from the quote, and the opening is refused if it has risen since. The account size
+    is sent once the drawdown tiers start; before then the size follows the collateral."""
     opening_data = {
         "leverage_tier": leverage_tier,
         "drawdown_tier": drawdown_tier,
@@ -48,6 +54,8 @@ def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
+    if account_size is not None:
+        opening_data["account_size"] = account_size
     message = json.dumps(opening_data, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
     return {**opening_data, "signature": signature}
@@ -58,24 +66,36 @@ def _pct(value: Optional[float]) -> str:
 
 
 def _quote_table(quote: dict) -> Table:
-    """One row per drawdown tier: its limits, its collateral percentage and what it would open now."""
+    """One row per drawdown tier: its limits, its collateral percentage and what it would open now: before the drawdown
+    tiers start the account size the collateral covers and the theta it locks, from then on the deposit of each account
+    size, marked ✗ where the collateral does not cover it."""
+    sizes = sorted({size["account_size"] for terms in quote["tiers"].values() for size in terms.get("sizes") or []})
     table = Table(title="Opening quote", show_header=True, header_style="bold cyan")
     table.add_column("Drawdown tier", style="cyan")
     table.add_column("Until the pro challenge\ndaily loss / drawdown", justify="center")
     table.add_column("Pro challenge (Grow)\ndaily loss / drawdown", justify="center")
     table.add_column("Collateral", justify="right")
-    table.add_column("Account size", justify="right")
-    table.add_column("Locked theta", justify="right")
+    for account_size in sizes:
+        table.add_column(f"${account_size:,}\naccount", justify="right")
+    if not sizes:
+        table.add_column("Account size", justify="right")
+        table.add_column("Locked theta", justify="right")
     for tier, terms in quote["tiers"].items():
         opens = terms.get("can_open")
-        table.add_row(
+        row = [
             tier,
             f"{_pct(terms.get('daily_loss_limit'))} / {_pct(terms.get('drawdown_limit'))}",
             f"{_pct(terms.get('grow_daily_loss_limit'))} / {_pct(terms.get('grow_eod_drawdown_limit'))}",
             _pct(terms.get("collateral_pct")),
-            f"${terms['account_size']:,.2f}" if opens else "-",
-            f"{terms['locked_theta']:.4f}" if opens else "-",
-        )
+        ]
+        if sizes:
+            deposits = {size["account_size"]: size for size in terms.get("sizes") or []}
+            row += [f"${deposits[size]['deposit_usd']:,.0f}{'' if deposits[size].get('can_open') else ' ✗'}"
+                    if size in deposits else "-" for size in sizes]
+        else:
+            row += [f"${terms['account_size']:,.2f}" if opens else "-",
+                    f"{terms['locked_theta']:.4f}" if opens else "-"]
+        table.add_row(*row)
     return table
 
 
@@ -107,10 +127,12 @@ def open_account(
     network: Network = "finney",
     leverage_tier: LeverageTier = None,
     drawdown_tier: DrawdownTier = None,
+    account_size: AccountSize = None,
     prompt: PromptFlag = True,
 ):
     """
-    Open your miner's trading account on the standard account rules: see the opening quote, choose a drawdown tier, confirm
+    Open your miner's trading account on the standard account rules: see the opening quote, choose a drawdown tier and
+    an account size, confirm
     """
     if leverage_tier is not None and leverage_tier not in LEVERAGE_TIERS:
         console.print(f"[red]--tier must be one of {list(LEVERAGE_TIERS)}[/red]")
@@ -118,20 +140,12 @@ def open_account(
     if drawdown_tier is not None and drawdown_tier not in DRAWDOWN_TIERS:
         console.print(f"[red]--drawdown-tier must be one of {list(DRAWDOWN_TIERS)}[/red]")
         raise typer.Exit(1)
+    if account_size is not None and account_size <= 0:
+        console.print("[red]--account-size must be a number of dollars, for example 50000[/red]")
+        raise typer.Exit(1)
 
     wallet = wallet_ask(wallet_name, wallet_path, wallet_hotkey)
     base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
-
-    if leverage_tier is None:
-        console.print("\nLeverage tiers (a higher tier allows more leverage during the challenge):")
-        for tier, name in LEVERAGE_TIERS.items():
-            console.print(f"{tier}. {name}")
-
-        leverage_tier = IntPrompt.ask(
-            "\nEnter the [bold]number[/bold] of the leverage tier",
-            choices=[str(tier) for tier in LEVERAGE_TIERS],
-            show_choices=False,
-        )
 
     try:
         hotkey_ss58 = wallet.hotkey.ss58_address
@@ -139,24 +153,55 @@ def open_account(
         console.print(f"[red]Failed to read the hotkey: {e}[/red]")
         return False
 
-    quote = _get_quote(hotkey_ss58, leverage_tier, base_url)
+    # Once the drawdown tiers start a new account opens on Boost II, so the first quote asks for it; before then the
+    # leverage tier sets the price, so the quote is asked again for the tier chosen
+    quote = _get_quote(hotkey_ss58, leverage_tier or BOOST_II, base_url)
     if quote is None:
+        return False
+    if quote.get("rules_active"):
+        if leverage_tier not in (None, BOOST_II):
+            console.print(f"[red]New accounts open on leverage tier {BOOST_II} (Boost II) only: run the command again "
+                          f"without --tier[/red]")
+            return False
+        leverage_tier = BOOST_II
+    else:
+        if account_size is not None:
+            console.print("[red]The account size cannot be chosen yet: until the drawdown tiers start it follows your "
+                          "collateral. Run the command again without --account-size[/red]")
+            return False
+        if leverage_tier is None:
+            console.print("\nLeverage tiers (a higher tier allows more leverage during the challenge):")
+            for tier, name in LEVERAGE_TIERS.items():
+                console.print(f"{tier}. {name}")
+
+            leverage_tier = IntPrompt.ask(
+                "\nEnter the [bold]number[/bold] of the leverage tier",
+                choices=[str(tier) for tier in LEVERAGE_TIERS],
+                show_choices=False,
+            )
+            if leverage_tier != BOOST_II:
+                quote = _get_quote(hotkey_ss58, leverage_tier, base_url)
+                if quote is None:
+                    return False
+    if quote.get("over_cap"):  # every tier is refused for it
+        console.print(f"[red]All {quote.get('slot_cap') or 0:,} standard account slots are taken; try again once an "
+                      f"account closes.[/red]")
         return False
     console.print(_quote_table(quote))
     if not quote.get("rules_active"):
         console.print("[dim]Until the drawdown tiers start, the leverage tier sets the collateral percentage.[/dim]")
+    elif (quote.get("miner_share") or 1) < 1:
+        console.print(f"You are paid {quote['miner_share']:.0%} of every payout; the other "
+                      f"{1 - quote['miner_share']:.0%} is burned.")
     for tier, terms in quote["tiers"].items():
         if not terms.get("can_open"):
             console.print(f"[red]{tier}: {escape(terms.get('reason') or 'cannot open')}[/red]")
-    if quote.get("over_cap"):
-        console.print(f"[red]{quote.get('open_accounts') or 0:,} standard accounts are open, the limit is "
-                      f"{quote.get('slot_cap') or 0:,}: openings cost more than usual until fewer are open.[/red]")
-        if not prompt:  # a price above the usual one is only taken once the miner has confirmed it
-            console.print("[red]Nothing was opened: run the command again without --no-prompt to see this price "
-                          "and confirm it.[/red]")
-            return False
-    console.print("[dim]The account size and the locked theta follow the theta price until the opening is processed; "
-                  "the collateral percentage is what you confirm.[/dim]")
+    if quote.get("rules_active"):
+        console.print("[dim]✗: the collateral does not cover that size. The theta locked follows the theta price until "
+                      "the opening is processed.[/dim]")
+    else:
+        console.print("[dim]The account size and the locked theta follow the theta price until the opening is "
+                      "processed; the collateral percentage is what you confirm.[/dim]")
 
     openable = [tier for tier, terms in quote["tiers"].items() if terms.get("can_open")]
     if not openable:
@@ -172,6 +217,18 @@ def open_account(
         console.print(f"[red]The {drawdown_tier} drawdown tier cannot open: {escape(reason)}[/red]")
         return False
     collateral_pct = quote["tiers"][drawdown_tier]["collateral_pct"]
+    chosen_size = None
+    if quote.get("rules_active"):  # the account size is chosen among those the collateral covers
+        sizes = {size["account_size"]: size for size in quote["tiers"][drawdown_tier].get("sizes") or []}
+        covered = [str(size) for size, terms in sizes.items() if terms.get("can_open")]
+        if account_size is None:
+            account_size = int(covered[0] if len(covered) == 1 else
+                               Prompt.ask("\nEnter the [bold]account size[/bold] in dollars", choices=covered))
+        elif not sizes.get(account_size, {}).get("can_open"):
+            reason = (sizes.get(account_size) or {}).get("reason") or f"it must be one of {list(sizes)}"
+            console.print(f"[red]A ${account_size:,} {drawdown_tier} account cannot open: {escape(reason)}[/red]")
+            return False
+        chosen_size = sizes[account_size]
 
     title = Text("🔗 VANTA NETWORK 🔗", style="bold blue")
     subtitle = Text("Trading Account Opening", style="italic cyan")
@@ -196,17 +253,25 @@ def open_account(
     console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey_ss58}")
     console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
     console.print(f"[cyan]Drawdown tier:[/cyan] {drawdown_tier}, {collateral_pct:.2%} collateral")
-    console.print("[yellow]The account size and the drawdown tier never change once the account opens. The leverage tier "
-                  "is fixed until the challenge is passed, which moves the account to tier 3.[/yellow]")
+    if chosen_size:
+        console.print(f"[cyan]Account size:[/cyan] ${account_size:,}, locking ${chosen_size['deposit_usd']:,.2f} of "
+                      f"collateral (about {chosen_size['locked_theta']:.4f} theta at the quoted price)")
+        console.print("[yellow]The account size and the drawdown tier never change once the account opens.[/yellow]")
+    else:
+        console.print("[yellow]The account size and the drawdown tier never change once the account opens. The "
+                      "leverage tier is fixed until the challenge is passed, which moves the account to tier "
+                      "3.[/yellow]")
 
     if prompt:
-        confirm = typer.confirm(f"Open the trading account of miner {hotkey_ss58} at leverage tier {leverage_tier}, "
-                                f"drawdown tier {drawdown_tier}, {collateral_pct:.2%} collateral?")
+        size = f"${account_size:,} " if chosen_size else ""
+        confirm = typer.confirm(f"Open the {size}trading account of miner {hotkey_ss58} at leverage tier "
+                                f"{leverage_tier}, drawdown tier {drawdown_tier}, {collateral_pct:.2%} collateral?")
         if not confirm:
             console.print("[yellow]Account opening cancelled[/yellow]")
             return False
 
-    payload = opening_request(coldkey, hotkey_ss58, leverage_tier, drawdown_tier, collateral_pct)
+    payload = opening_request(coldkey, hotkey_ss58, leverage_tier, drawdown_tier, collateral_pct,
+                              account_size if chosen_size else None)
 
     console.print("\n[cyan]Sending account opening request...[/cyan]")
     console.print(f"[dim]Using network: {network}[/dim]")
@@ -229,6 +294,8 @@ def open_account(
             table.add_row("Account size", f"${account.get('account_size') or 0:,.2f}")
             table.add_row("Leverage tier", f"{tier} ({LEVERAGE_TIERS.get(tier, '')})")
             table.add_row("Drawdown tier", str(account.get('drawdown_tier')))
+            if (account.get('miner_share') or 1) < 1:
+                table.add_row("Paid to you", f"{account['miner_share']:.0%} of every payout")
             table.add_row("Asset class", str(account.get('asset_class')))
             table.add_row("Locked collateral", f"{account.get('locked_theta') or 0:.4f} Theta")
             table.add_row("Theta price at opening", f"${account.get('opening_price_usd') or 0:,.4f}")

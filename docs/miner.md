@@ -59,22 +59,22 @@ A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standar
 ### Opening the account
 
 1. Register the hotkey on the subnet and deposit collateral (`vanta collateral deposit`). No asset class is selected: a standard account trades all markets (the `all_markets` asset class), and the opening sets it whatever was selected before.
-2. Open the account with `vanta account open --tier N --drawdown-tier standard|medium|high` (leverage tier 1 Base, 2 Boost I, 3 Boost II). The command first shows a quote for your collateral: each drawdown tier's collateral percentage, the account size it opens and the theta it locks. The size and the locked theta follow the theta price until the mothership processes the request; the percentage is what you confirm. Nothing is opened until you confirm. Your coldkey signs the request together with that percentage, and the mothership validator processes it and broadcasts the account to the other validators. If the percentage has risen since the quote (see the account limit below), the opening is refused and nothing is locked: run the command again to see the new quote. Until the account is open the hotkey has no account and its orders are rejected.
-3. The account size is the USD value of your collateral at that moment divided by the drawdown tier's collateral percentage, capped at $100,000; an opening below $25,000 is rejected. The size never changes afterwards: later deposits do not raise it, and no promotion costs more collateral. The drawdown tier and the opening leverage tier are fixed too; passing the challenge moves the account to leverage tier 3.
+2. Open the account with `vanta account open --drawdown-tier standard|medium|high --account-size 25000|50000|100000`. Accounts open on leverage tier 3 (Boost II). The command first shows a quote for your collateral: each drawdown tier's collateral percentage and the deposit for each account size. The locked theta follows the theta price until the mothership processes the request; the size and the percentage are what you confirm. Nothing is opened until you confirm. Your coldkey signs the request together with the drawdown tier, the size and that percentage, and the mothership validator processes it and broadcasts the account to the other validators. If the percentage has risen since the quote, the opening is refused and nothing is locked: run the command again to see the new quote. Until the account is open the hotkey has no account and its orders are rejected.
+3. The account size is the one you choose: $25,000, $50,000 or $100,000. The opening locks the drawdown tier's collateral percentage of it, valued at the theta price at that moment, and is rejected if your collateral does not cover that. The size never changes afterwards: later deposits do not raise it, and no promotion costs more collateral. The drawdown tier is fixed too.
 
 | Drawdown tier | Daily loss limit | Drawdown limit | Collateral percentage | Collateral for a $100,000 account |
 |---------------|------------------|----------------|-----------------------|-----------------------------------|
-| Standard | 3% | 5% | 1.4% | $1,400 |
-| Medium | 4% | 7% | 2.25% | $2,250 |
-| High | 5% | 8% | 3.35% | $3,350 |
+| Standard | 3% | 5% | 1.0% | $1,000 |
+| Medium | 4% | 7% | 1.4% | $1,400 |
+| High | 5% | 8% | 1.9% | $1,900 |
 
-The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages). The percentage is the same at every leverage tier: the leverage tier only sets the challenge's leverage limits.
+The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages).
 
-**Account limit.** These percentages apply while fewer than 2,300 standard accounts are open (neither closed nor eliminated). From then on a new opening costs 10 times its tier's percentage, until fewer than 2,300 are open again. An account keeps the percentage it opened at.
+**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before {START_DATE} included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
-An account opened before {START_DATE} keeps the terms it opened with: the collateral percentage of its leverage tier (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000), and the Standard drawdown tier.
+An account opened before {START_DATE} keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.
 
 ### Stages
 
@@ -95,7 +95,7 @@ The tier's limits are a 3% daily loss limit and a 5% drawdown limit for Standard
 
 ### Payouts
 
-A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
+A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from {START_DATE} on is paid 80% of that amount, and the other 20% is burned; what the other miners are paid does not change. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
 
 ### Withdrawals, closing and elimination
 
@@ -835,18 +835,21 @@ To manage collateral on the testnet add the `--subtensor.network test` flag
 
 ### Opening the trading account
 
-A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets. Omit `--tier` or `--drawdown-tier` to pick from a prompt.
+A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets, on leverage tier 3 (Boost II). Omit `--drawdown-tier` or `--account-size` to pick from a prompt.
 
 Before asking for confirmation the command shows the quote:
 - each drawdown tier's limits and collateral percentage
-- the account size your collateral opens and the theta it locks
-- whether the 2,300-account limit has been reached
+- the deposit for each account size, and which sizes your collateral covers
+- the share of every payout you are paid
+- whether all 2,300 account slots are taken, in which case nothing can open
 
 The request carries the percentage you confirmed, so a price that rose in between is refused rather than charged. Once the account is open, the command prints its size, its drawdown tier, the locked theta and the theta price at opening.
 
 ```bash
-vanta account open --tier 2 --drawdown-tier medium
+vanta account open --drawdown-tier medium --account-size 50000
 ```
+
+Before {START_DATE} the command asks for the leverage tier instead (`--tier`), and the account size follows your collateral.
 
 # Miner Dashboard
 
