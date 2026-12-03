@@ -23,12 +23,21 @@ app = typer.Typer(no_args_is_help=True, help="Vanta Network - Entity management 
                   pretty_exceptions_show_locals=False)
 
 
-def registration_request(coldkey, hotkey_ss58: str, role: str = ENTITY_MINER_ROLE, take: Optional[float] = None) -> dict:
-    """The signed request the validator verifies; its nonce and timestamp make it single use."""
+def signed_network(network: str) -> str:
+    """The network a coldkey-signed entity request names, so it can't be used on the other one: test, or finney
+    for anything else, as the base URL is chosen."""
+    return "test" if network == "test" else "finney"
+
+
+def registration_request(coldkey, hotkey_ss58: str, network: str, role: str = ENTITY_MINER_ROLE,
+                         take: Optional[float] = None) -> dict:
+    """The signed request the validator verifies; its nonce and timestamp make it single use, and network binds it
+    to one network."""
     registration_data = {
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey_ss58,
         "role": role,
+        "network": signed_network(network),
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
@@ -138,7 +147,7 @@ def register(
     # Step 5: Prepare and sign registration request
     console.print("\n[cyan]Signing entity registration request...[/cyan]")
 
-    payload = registration_request(coldkey, hotkey.ss58_address, role, take)
+    payload = registration_request(coldkey, hotkey.ss58_address, network, role, take)
 
     # Step 6: Send registration request
     console.print("\n[cyan]Sending entity registration request...[/cyan]")
@@ -420,6 +429,7 @@ def apikey(
     request_data = {
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
+        "network": signed_network(network),
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }

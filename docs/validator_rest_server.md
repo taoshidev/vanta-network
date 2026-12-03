@@ -946,7 +946,7 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 
 The account size is the collateral's USD value at the opening theta price divided by the tier's collateral percentage (0.7% / 1.1% / 1.5%), capped at $100,000, and the theta that backs it at that price is locked.
 
-A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce or a timestamp outside the accepted window; 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
 ## Limit Orders
 
@@ -1219,6 +1219,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "entity_hotkey": "<hotkey_ss58>",
   "role": "permissionless_entity_miner",
   "pem_take": 0.1,
+  "network": "finney",
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
@@ -1231,10 +1232,11 @@ Register a new entity, or add a role to a registered entity. An entity registers
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
 - `role` (string, required): `entity_miner` or `permissionless_entity_miner`
 - `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.1) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
-- `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed
-- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
+- `network` (string, required): the network the request is for, `finney` (mainnet) or `test` (testnet). It must be the validator's own, so a body signed for one network can't be used on the other (400 otherwise). vanta-cli signs its `--network`
+- `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed. A request signed before the server last started is refused (401), since the nonces used before a restart are not kept
+- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
 
-`role` is always signed. That keeps this message apart from [Request Entity API Key](#request-entity-api-key)'s, which signs `entity_coldkey`, `entity_hotkey`, `nonce` and `timestamp` only, so neither request verifies on the other endpoint. Every coldkey-signed endpoint signs a field set no other endpoint signs. Clients from before nonces were required get `Missing required field: nonce` (400); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
+`role` is always signed. That keeps this message apart from [Request Entity API Key](#request-entity-api-key)'s, which signs `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp` only, so neither request verifies on the other endpoint. Every coldkey-signed endpoint signs a field set no other endpoint signs. Clients from before nonces were required get `Missing required field: nonce` (400); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 
 **Response:**
@@ -1302,13 +1304,14 @@ Returns (or creates) the validator API key for a registered entity. This key gra
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
+  "network": "finney",
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is the coldkey's, hex without `0x`, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, `nonce` and `timestamp`. `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce or a timestamp outside the window is a 401.
+The signature is the coldkey's, hex without `0x`, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp`. `network` (`finney` or `test`) must be the validator's own (400 otherwise). `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce, a timestamp outside the window, or a request signed before the server last started is a 401.
 
 **Response (200):**
 ```json

@@ -9,6 +9,9 @@ class NonceManager:
         self.used_nonces: Dict[str, Set[str]] = defaultdict(set)  # address -> nonce_set
         self.nonce_timestamps: Dict[str, Dict[str, int]] = defaultdict(dict)  # address -> {nonce: timestamp}
         self.lock = threading.Lock()
+        # Used nonces are kept in memory only, so none from before this start survive a restart. A request signed
+        # before it is refused rather than accepted again (see is_valid_request)
+        self.started_ms = TimeUtil.now_in_millis()
 
     def is_valid_request(self, address: str, nonce: str, timestamp: int) -> tuple[bool, str]:
         """
@@ -26,6 +29,11 @@ class NonceManager:
         # 2. Check timestamp not too far in future (prevent future-dated attacks)
         if timestamp > current_time + 60 * 1000:  # 1 minute tolerance
             return False, "Request timestamp too far in future"
+
+        # 2b. A fresh request signed before this manager started may have been used before a restart, which lost the
+        # used nonces: refuse it, so the client signs a new one
+        if timestamp < self.started_ms:
+            return False, "Request signed before the server restarted. Sign it again with a new nonce and timestamp"
 
         with self.lock:
             # 3. Clean up expired nonces first

@@ -114,7 +114,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                  metrics_interval_minutes=5, running_unit_tests=False,
                  connection_mode:RPCConnectionMode = RPCConnectionMode.RPC,
                  start_server=True, flask_host=None, flask_port=None,
-                 is_mainnet=True, **kwargs):
+                 is_mainnet=True, netuid=None, **kwargs):
         """Initialize the REST server with API key handling and routing.
 
         Uses multiple inheritance pattern:
@@ -145,10 +145,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             start_server: Whether to start servers immediately
             flask_host: Host for Flask HTTP server
             flask_port: Port for Flask HTTP server
+            netuid: The subnet this validator serves. Defaults to 8 on mainnet and 116 otherwise. Coldkey-signed
+                entity requests must name its network: finney for netuid 8, test otherwise
         """
         # Store validator-specific config before initializing base classes
         self.running_unit_tests = running_unit_tests
         self.is_mainnet = is_mainnet
+        self.netuid = netuid if netuid is not None else (8 if is_mainnet else 116)
+        self.network = "finney" if self.netuid == 8 else "test"
         self.nonce_manager = NonceManager()
         self.market_order_client = MarketOrderClient()
         self.data_path = ValiConfig.BASE_DIR
@@ -2738,6 +2742,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "entity_coldkey": "5FxY...",
             "role": "permissionless_entity_miner",
             "pem_take": 0.1,
+            "network": "finney",
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<the coldkey signature, hex without 0x>"
@@ -2746,7 +2751,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         role is an EntityRole value and is required. pem_take, the profit
         share of a permissionless entity miner (at least ValiConfig.PEM_MIN_TAKE, below 1), is required
         for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
-        entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when the request carries it.
+        entity_coldkey, entity_hotkey, role, network, nonce, timestamp, and pem_take when the request carries it.
+        network (finney or test) must be this validator's.
         nonce and timestamp are single use within the NonceManager window.
 
         A success carries the entity's tier 200 API key as api_key, the one POST /request-api-key returns (the
@@ -2779,10 +2785,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # Validate required fields
             # role is required and always signed: that keeps this message apart from /request-api-key's, which signs
             # entity_coldkey, entity_hotkey, nonce and timestamp only, so neither request verifies on the other
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
                     return jsonify({'error': f'Missing required field: {field}'}), 400
+
+            # network binds the signed request to one network, so a body signed for testnet can't register on mainnet
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -2808,6 +2818,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
                 "role": role,
+                "network": data['network'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }
@@ -2891,9 +2902,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "entity_coldkey": "5FxY...",
             "entity_hotkey": "5GhDr...",
+            "network": "finney",
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
-            "signature": "<the coldkey signature over the sorted JSON of entity_coldkey, entity_hotkey, nonce and timestamp, hex without 0x>"
+            "signature": "<the coldkey signature over the sorted JSON of entity_coldkey, entity_hotkey, network, nonce and timestamp, hex without 0x>"
           }'
         """
         if not self._entity_client:
@@ -2907,10 +2919,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not data:
                 return jsonify({'error': 'Invalid JSON body'}), 400
 
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
                     return jsonify({'error': f'Missing required field: {field}'}), 400
+
+            # network binds the signed request to one network
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -2924,6 +2940,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             message = json.dumps({
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "network": data['network'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
