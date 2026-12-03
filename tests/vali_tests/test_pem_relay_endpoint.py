@@ -301,5 +301,102 @@ class TestUnconfirmedStatus(unittest.TestCase):
         self.assertEqual(refused["status"], "failed")
 
 
+class TestRefusalCodes(unittest.TestCase):
+    """The gateway's own refusal codes, and the validators' codes passed through the placer."""
+
+    def setUp(self):
+        self.placer = MagicMock()
+        self.placer.wallet.hotkey.ss58_address = PEM.ss58_address
+        self.placer.config.netuid = 8
+        self.placer.process_a_signal_for_rest.return_value = dict(RELAYED)
+        self.client = _client(self.placer)
+
+    def _post(self, body):
+        response = self.client.post("/api/pem/submit-order", json=body, headers={"Authorization": API_KEY})
+        return response.status_code, response.get_json()
+
+    def _envelope(self, **kwargs):
+        args = dict(signal=MARKET, relay=PEM, netuid=8, order_uuid="order-1", timestamp_ms=None)
+        args.update(kwargs)
+        payload = build_payload(TRADER.ss58_address, args["relay"].ss58_address, args["signal"], args["netuid"],
+                                args["order_uuid"], args["timestamp_ms"])
+        return {"origin_payload": payload, "origin_signature": sign_payload(payload, TRADER)}
+
+    def test_the_gateways_own_refusals(self):
+        now = TimeUtil.now_in_millis()
+        body = self._envelope()
+        cases = [
+            ([1, 2], "invalid_request"),
+            ({**body, "origin_signature": sign_payload(body["origin_payload"], PEM)}, "invalid_envelope"),
+            (self._envelope(relay=OTHER_PEM), "relay_mismatch"),
+            (self._envelope(netuid=116), "wrong_netuid"),
+            (self._envelope(timestamp_ms=now - ValiConfig.PEM_ENVELOPE_MAX_AGE_MS - 5_000), "envelope_expired"),
+            (self._envelope(signal={**MARKET, "value": 100.0}), "invalid_signal"),
+        ]
+        for request_body, code in cases:
+            with self.subTest(code=code):
+                status, reply = self._post(request_body)
+                self.assertEqual(status, 400, reply)
+                self.assertEqual(reply["error_code"], code)
+
+    def test_a_validator_code_is_passed_through(self):
+        self.placer.process_a_signal_for_rest.return_value = {
+            **RELAYED, "success": False, "retryable": False, "error_code": "relay_rate_limited",
+            "error_message": "Relay rate limited. Please wait 12 seconds before relaying another order."}
+        status, reply = self._post(self._envelope())
+        self.assertEqual(status, 400)
+        self.assertEqual(reply["error_code"], "relay_rate_limited")
+        self.assertIn("12 seconds", reply["error_message"])
+
+    def test_no_order_placer_is_unavailable(self):
+        response = _client(None).post("/api/pem/submit-order", json=self._envelope(), headers={"Authorization": API_KEY})
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.get_json()["error_code"], "unavailable")
+
+
+class TestPlacerCodes(unittest.TestCase):
+    """The placer keeps the validator's code, and codes its own outcomes."""
+
+    def setUp(self):
+        wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address=PEM.ss58_address))
+        config = SimpleNamespace(netuid=8, write_failed_signal_logs=False)
+        self.placer = PropNetOrderPlacer(wallet, MagicMock(), config, is_testnet=False, running_unit_tests=True)
+        self.patches = [patch.object(self.placer, "_get_mothership_and_other_axons", return_value=(None, [])),
+                        patch.object(self.placer, "write_signal_to_processed_directory"),
+                        patch.object(self.placer, "write_signal_to_failure_directory")]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.placer.executor.shutdown(wait=False)
+
+    def _send(self, result):
+        async def send(synapse, mothership_axon, other_axons):
+            return result
+        with patch.object(self.placer, "_send_order", side_effect=send):
+            return self.placer.process_a_signal_for_rest("order-x", Signal(**MARKET))
+
+    def test_a_validator_refusal_keeps_its_code(self):
+        result = self._send({"success": False, "order_json": "", "error_message": "Rate limited.", "retryable": False,
+                             "error_code": "rate_limited"})
+        self.assertEqual(result["error_code"], "rate_limited")
+
+    def test_an_unconfirmed_send_is_coded(self):
+        result = self._send({"success": False, "order_json": "", "error_message": "Failed to connect", "retryable": True,
+                             "error_code": "unconfirmed"})
+        self.assertEqual(result["error_code"], "unconfirmed")
+
+    def test_a_failure_while_sending_is_coded_unconfirmed(self):
+        with patch.object(self.placer, "_send_order", side_effect=RuntimeError("dendrite crashed")):
+            result = self.placer.process_a_signal_for_rest("order-z", Signal(**MARKET))
+        self.assertEqual(result["error_code"], "unconfirmed")
+
+    def test_a_duplicate_uuid_is_coded(self):
+        self._send({"success": True, "order_json": "{}", "error_message": ""})
+        self.assertEqual(self._send({"success": True, "order_json": "{}", "error_message": ""})["error_code"], "duplicate")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -19,6 +19,7 @@ from template.protocol import SendSignal
 from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_dataclasses.order_signal import Signal
+from vali_objects.enums.order_error_code_enum import OrderErrorCode
 from shared_objects.log import logger
 
 REPO_VERSION = 'unknown'
@@ -322,7 +323,7 @@ class PropNetOrderPlacer:
                     # Mothership rejected -- check should_retry
                     if not response.should_retry:
                         return {"success": False, "order_json": "", "error_message": response.error_message,
-                                "retryable": False}
+                                "retryable": False, "error_code": getattr(response, "error_code", "") or ""}
 
                     # should_retry=True but failed -- transient issue, retry with delay
                     logger.warning(f"Mothership retryable error (attempt {attempt + 1}): {response.error_message}")
@@ -334,7 +335,8 @@ class PropNetOrderPlacer:
                     if attempt < self.MAX_NETWORK_RETRIES - 1:
                         await asyncio.sleep(self.NETWORK_RETRY_DELAY_SECONDS)
 
-            return {"success": False, "order_json": "", "error_message": CONNECTION_ERROR_MSG, "retryable": True}
+            return {"success": False, "order_json": "", "error_message": CONNECTION_ERROR_MSG, "retryable": True,
+                    "error_code": OrderErrorCode.UNCONFIRMED.value}
         finally:
             await dendrite.aclose_session()
 
@@ -431,7 +433,8 @@ class PropNetOrderPlacer:
                     "order_json": None,
                     "error_message": error_msg,
                     "processing_time": time.time() - start_time,
-                    "message": f"Order failed on Vanta Network: {error_msg}"
+                    "message": f"Order failed on Vanta Network: {error_msg}",
+                    "error_code": OrderErrorCode.REJECTED.value
                 }
 
             mothership_axon, other_axons = self._get_mothership_and_other_axons()
@@ -444,7 +447,9 @@ class PropNetOrderPlacer:
                     "error_message": CONNECTION_ERROR_MSG,
                     "processing_time": time.time() - start_time,
                     "message": CONNECTION_ERROR_MSG,
-                    "retryable": True
+                    "retryable": True,
+                    # Not sent: no mothership to send to
+                    "error_code": OrderErrorCode.UNAVAILABLE.value
                 }
 
             # Thread-safe UUID check
@@ -459,7 +464,8 @@ class PropNetOrderPlacer:
                         "order_json": None,
                         "error_message": "Duplicate order UUID",
                         "processing_time": time.time() - start_time,
-                        "message": "Order failed: duplicate order uuid"
+                        "message": "Order failed: duplicate order uuid",
+                        "error_code": OrderErrorCode.DUPLICATE.value
                     }
                 self.used_miner_uuids.add(order_uuid)
 
@@ -503,7 +509,8 @@ class PropNetOrderPlacer:
                 "error_message": result["error_message"],
                 "processing_time": processing_time,
                 "message": message,
-                "retryable": bool(result.get("retryable"))
+                "retryable": bool(result.get("retryable")),
+                "error_code": result.get("error_code") or ""
             }
 
         except Exception as e:
@@ -525,7 +532,8 @@ class PropNetOrderPlacer:
                 "error_message": str(e),
                 "processing_time": time.time() - start_time,
                 "message": f"Internal error: {str(e)}",
-                "retryable": True
+                "retryable": True,
+                "error_code": OrderErrorCode.UNCONFIRMED.value
             }
 
     def _query_validators_sync(self, axons, send_signal_request):

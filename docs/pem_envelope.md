@@ -100,6 +100,34 @@ A payload or order uuid already known to be used is refused before the trader's 
 
 ---
 
+## Refusal codes
+
+A refused `SendSignal` carries `error_code` alongside `error_message`, one of the values of `OrderErrorCode` (`vali_objects/enums/order_error_code_enum.py`). The PEM's entity miner passes it through in its response, as `error_code`. Codes, with `should_retry` where it is set:
+
+| `error_code` | Meaning | Retry the same payload? |
+|---|---|---|
+| `invalid_request` | Malformed request, e.g. an envelope together with `subaccount_id` | No |
+| `relay_rate_limited` | The relay is over its 600 per minute | No: wait, as the message says |
+| `rate_limited` | The trader is over their order rate limit | No: wait, as the message says |
+| `invalid_envelope` | Malformed payload or a bad signature | No |
+| `relay_mismatch` | `relay_hotkey` is not the sender | No |
+| `wrong_netuid` | The payload is for another netuid | No |
+| `envelope_expired` | `timestamp_ms` outside the window | No: sign again |
+| `signal_mismatch` | The synapse's `signal` differs from the payload's | No |
+| `trader_not_registered` | `origin_hotkey` is not registered on the subnet | No |
+| `not_permissionless_entity_miner` | The sender does not hold the role on this validator | No |
+| `relay_check_unavailable` | The role could not be checked | Yes, when `should_retry` |
+| `duplicate` | This payload, or the order uuid, has already been received | No: check the order's outcome |
+| `signed_before_restart` | Signed before the validator's claim store started; whether it was used before the restart is unknown | No: check the order's outcome, then sign again |
+| `claim_unavailable` | The claim store could not be reached | Yes |
+| `syncing` | The validator is syncing positions | Yes |
+| `restarting` | The validator is restarting | Yes |
+| `invalid_signal` | The signal fails validation | No |
+| `rejected` | The order was refused under the trader's account rules, or failed while being applied | No |
+| `unavailable` | A service the order needed was unavailable while applying it | Yes |
+
+The entity miner adds its own: `invalid_request`, `invalid_envelope`, `relay_mismatch`, `wrong_netuid`, `envelope_expired` and `invalid_signal` for envelopes it refuses before relaying; `duplicate` for an order uuid it has already sent; `unavailable` when there is no mothership to send to or no order placer; and `unconfirmed` when the order was sent but its outcome is unknown (503).
+
 ## Test vectors
 
 Keys are the well-known development keys: the trader is `//Alice` (`5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY`), the PEM is `//Bob` (`5FHneW46xGXgs5mUiveU4sbTyGBzmstUspZC92UhjJM694ty`). Never use them for real funds.
