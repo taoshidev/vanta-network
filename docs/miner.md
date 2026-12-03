@@ -47,7 +47,7 @@ A long position is a bet that the trade pair will increase, while a short positi
    of size .25x leverage to reduce the size of the position. LONG and SHORT signals can be thought of working in opposite
    directions in this way.
 9. Miners that have passed the challenge period will be eliminated for exceeding a 5% intraday drawdown (measured from the day-open equity) or an 8% EOD drawdown (measured from the highest-ever end-of-day equity). Miners in the main competition are no longer demoted on rank: there is no probation.
-10. Miners are eliminated for inactivity: if a miner in the challenge period or the main competition, or a standard account in any stage, goes **60 days** without submitting a single order, it is eliminated with reason `INACTIVE`. This is checked continuously alongside the other elimination checks.
+10. Miners are eliminated for inactivity: if a miner in the challenge period or the main competition, or a standard account in any stage, goes **60 days** without submitting a single order, it is eliminated with reason `INACTIVE`; a standard account that has not placed an order yet counts from its opening. This is checked continuously alongside the other elimination checks.
 11. A miner can have a maximum of 1 open position per trade pair. No limit on the number of closed positions.
 12. Each asset class has its own trading hours, and which order types are accepted and filled depends on the session. See [Market Hours and Order Types](#market-hours-and-order-types). Market orders sent while their market is closed are rejected.
 13. A miner's order is ignored while the miner is rate limited

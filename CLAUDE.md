@@ -190,6 +190,7 @@ The system uses a distributed RPC architecture for inter-process communication:
 - **Inactivity**: Automatic elimination (`INACTIVE`) after 60 days without a submitted order
   - Applies to every regular-miner bucket (MAINCOMP, CHALLENGE) and every subaccount or standard account bucket, standard (SUBACCOUNT_CHALLENGE/SUBACCOUNT_FUNDED/SUBACCOUNT_ALPHA) and pro (PRO_CHALLENGE_TRANSITION/PRO_CHALLENGE_FROM_STANDARD/PRO_CHALLENGE_DIRECT/PRO_FUNDED)
   - Does not apply to the entity hotkey itself (`ENTITY` bucket), which never submits orders directly
+  - An open standard account with no live order counts from its last archived order (a move to a new stage archives its positions) or, if it never traded, from its opening (an admin reopening restarts the count), so it cannot hold an account slot without trading; one in a stage with no order at all (an admin reset deletes them) is left alone, as any miner without orders
 
 ## Development Patterns
 
