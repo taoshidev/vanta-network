@@ -1207,7 +1207,7 @@ class ChallengePeriodManager(CacheController):
                 weeks = ledger.weekly_payout_context(scale, sealed=sealed)
                 settlements = DebtBasedScoring.payout_settlements_for_hotkey(
                     positions, perf_ledgers.get(hotkey), ledger, settled_through_ms, None, scale,
-                    first_window_payable=True, sealed_weeks=sealed, standard_miner=True)
+                    first_window_payable=True, sealed_weeks=sealed, standard_miner=True, miner_share=record.miner_share)
             elif self._traded_for_more_than_a_day(positions, switch_ms):
                 logger.error(f"[CHALLENGE] No debt ledger for {hotkey}, which has traded for over a day; not settling "
                              f"on a ledger that could not be read")
@@ -1215,7 +1215,8 @@ class ChallengePeriodManager(CacheController):
             else:
                 # Too young for a checkpoint: everything on it was traded in the bucket being left
                 settlements = DebtBasedScoring.generate_weekly_settlements(
-                    positions, perf_ledgers.get(hotkey), None, settled_through_ms, None, applied_scale) if positions else []
+                    positions, perf_ledgers.get(hotkey), None, settled_through_ms, None, applied_scale,
+                    miner_share=record.miner_share) if positions else []
             pinned_weeks = {segment.week_start_ms for segment in pinned if segment.bucket == from_bucket.value}
             for settlement in settlements:
                 if settlement.payout_penalized <= 0 or settlement.start_ms in pinned_weeks:

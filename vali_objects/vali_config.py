@@ -681,8 +681,8 @@ class ValiConfig:
     # pipeline under its own hotkey. None = off; set a block after every validator runs the release that sets it.
     STANDARD_MINER_CUTOFF_BLOCK = 9500888  # ≈ 2026-11-14 00:00 UTC (12s blocks from 9499381 at 18:58:36 UTC on 11/13)
     STANDARD_MINER_CUTOFF_BLOCK_TESTNET = 8439345  # ≈ 2026-11-14 00:00 UTC (12s blocks from 8437839 at 18:58:48 UTC on 11/13)
-    # Account size at opening = collateral USD value / the collateral percentage, within the bounds. Before the drawdown
-    # tiers start, the percentage is the leverage tier's and the minimum is STANDARD_MINER_MIN_ACCOUNT_SIZE.
+    # Before the drawdown tiers start: account size at opening = collateral USD value / the leverage tier's collateral
+    # percentage, within these bounds. From the start the miner chooses one of STANDARD_MINER_ACCOUNT_SIZES.
     STANDARD_MINER_COLLATERAL_PCT_BY_TIER = {1: 0.007, 2: 0.011, 3: 0.015}  # Base, Boost I, Boost II
     STANDARD_MINER_MIN_ACCOUNT_SIZE = 5_000
     STANDARD_MINER_MAX_ACCOUNT_SIZE = 100_000
@@ -696,16 +696,17 @@ class ValiConfig:
     # standard. A tier added later must reach every validator before an account opens on it (StandardMinerAccount
     # rejects an unknown tier).
     STANDARD_MINER_DRAWDOWN_TIERS = {"standard": (0.03, 0.05), "medium": (0.04, 0.07), "high": (0.05, 0.08)}
-    # From the drawdown tiers' start: a new account opens on STANDARD_MINER_TIERED_LEVERAGE_TIER only, at the size the
-    # miner chooses from STANDARD_MINER_TIERED_ACCOUNT_SIZES, and locks its drawdown tier's collateral percentage of
-    # that size. Once STANDARD_MINER_SLOT_CAP standard accounts are open, a new opening costs
-    # STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER times its tier's percentage. Keep the highest percentage times the
-    # multiplier at or below 1, so the collateral never exceeds the account size.
+    # For accounts opened from the drawdown tiers' start only (STANDARD_MINER_TIERS_START_MS): the collateral percentage
+    # of the account size by drawdown tier, the one leverage tier a new account opens on (Boost II), the account sizes
+    # the miner chooses from, and the share of every payout the miner is paid, the rest burned. The share is written
+    # into the record at opening, so it never changes for an account. Accounts opened before the start keep their terms.
     STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER = {"standard": 0.010, "medium": 0.014, "high": 0.019}
-    STANDARD_MINER_TIERED_LEVERAGE_TIER = 3  # Boost II; accounts opened before the start keep their leverage tier
-    STANDARD_MINER_TIERED_ACCOUNT_SIZES = (25_000, 50_000, 100_000)
+    STANDARD_MINER_LEVERAGE_TIER = 3
+    STANDARD_MINER_ACCOUNT_SIZES = (25_000, 50_000, 100_000)
+    STANDARD_MINER_MINER_SHARE = 0.8
+    # From the start, once this many standard accounts are open (record not closed, hotkey not eliminated, those opened
+    # before the start included), a new opening is refused until one closes
     STANDARD_MINER_SLOT_CAP = 2_300
-    STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER = 10.0
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.

@@ -25,7 +25,7 @@ RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_
           "account_size": 50_000.0, "locked_theta": 5.5, "opening_price_usd": 100.0, "trading_account_size": None,
           "pro_account_size": None, "payout_scale": None, "closed_at_ms": None}
 OPENED = (True, "Opened a $50,000.00 account at tier 2, locking 5.5000 theta at $100.0000 per theta", RECORD)
-CHOSEN_TERMS = {"drawdown_tier": "medium", "account_size": 50_000, "confirmed_collateral_pct": 0.0225}
+CHOSEN_TERMS = {"drawdown_tier": "medium", "account_size": 50_000, "confirmed_collateral_pct": 0.014}
 
 
 def _client():
@@ -80,13 +80,13 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.0225),
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, drawdown_tier="medium",
-                                             confirmed_collateral_pct=0.0225)
+                                             confirmed_collateral_pct=0.014)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):
@@ -190,21 +190,22 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         status, reply = self._post(self._body(signed=CHOSEN_TERMS))
         self.assertEqual(status, 200, reply)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="medium", account_size=50_000,
-                                             confirmed_collateral_pct=0.0225)
+                                             confirmed_collateral_pct=0.014)
         # One field alone goes on too; the mothership decides whether that is enough
         self.opening.reset_mock()
         self.assertEqual(self._post(self._body(signed={"drawdown_tier": "high"}))[0], 200)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, drawdown_tier="high")
-        # The over-cap Medium percentage as the quote serves it, a float that does not print short
-        over_cap = (ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER["medium"]
-                    * ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER)
-        self.opening.reset_mock()
-        fields = {"drawdown_tier": "medium", "confirmed_collateral_pct": over_cap}
-        self.assertEqual(self._post(self._body(signed=fields))[0], 200)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, **fields)
+        # Every percentage the quote can serve goes through the signature as it is
+        for pct in (*ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER.values(),
+                    *ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER.values()):
+            with self.subTest(pct=pct):
+                self.opening.reset_mock()
+                fields = {"drawdown_tier": "medium", "confirmed_collateral_pct": pct}
+                self.assertEqual(self._post(self._body(signed=fields))[0], 200)
+                self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, **fields)
 
     def test_the_chosen_terms_are_bound_by_the_signature(self):
-        for tampered in ({"drawdown_tier": "high"}, {"account_size": 100_000}, {"confirmed_collateral_pct": 0.05}):
+        for tampered in ({"drawdown_tier": "high"}, {"account_size": 100_000}, {"confirmed_collateral_pct": 0.019}):
             with self.subTest(tampered=tampered):
                 self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, **tampered))[0], 401)
         # Added after signing a request without them
@@ -222,8 +223,9 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                         {"drawdown_tier": ["medium"]}, {"account_size": 30_000}, {"account_size": -25_000},
                         {"account_size": "50000"}, {"account_size": 50_000.0}, {"account_size": True},
                         {"account_size": None}, {"confirmed_collateral_pct": 0},
-                        {"confirmed_collateral_pct": 1.5}, {"confirmed_collateral_pct": 10 ** 400},
-                        {"confirmed_collateral_pct": "0.0225"}, {"confirmed_collateral_pct": True},
+                        {"confirmed_collateral_pct": 1.5}, {"confirmed_collateral_pct": 1.0},
+                        {"confirmed_collateral_pct": 0.5}, {"confirmed_collateral_pct": 10 ** 400},
+                        {"confirmed_collateral_pct": "0.014"}, {"confirmed_collateral_pct": True},
                         {"confirmed_collateral_pct": None}):
             for signed in (True, False):
                 with self.subTest(invalid=invalid, signed=signed):

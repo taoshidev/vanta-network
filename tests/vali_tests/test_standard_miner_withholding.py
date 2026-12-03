@@ -23,10 +23,10 @@ def breached(ledger, week_index):
     return ledger
 
 
-def settle(ledger, pos, scale=GROW_SCALE, weeks=3, sealed=None):
+def settle(ledger, pos, scale=GROW_SCALE, weeks=3, sealed=None, share=1.0):
     return payouts(DebtBasedScoring.generate_weekly_settlements(
         pos, perf_ledger(), ledger, start_time_ms=WEEK, end_time_ms=WEEK + weeks * MS_IN_WEEK, payout_scale=scale,
-        week_context=ledger.weekly_payout_context(scale, sealed=sealed)))
+        week_context=ledger.weekly_payout_context(scale, sealed=sealed), miner_share=share))
 
 
 class TestWithholding(TestBase):
@@ -87,6 +87,21 @@ class TestWithholding(TestBase):
             cp.weekly_penalty = 0.5
         self.assertEqual(settle(ledger, self.THREE_WEEKS),
                          [(WEEK, 100.0, 50.0), (WEEK + MS_IN_WEEK, 50.0, 100.0), (WEEK + 2 * MS_IN_WEEK, 30.0, 30.0)])
+
+    def test_the_miner_share_cuts_each_week_once_a_released_week_included(self):
+        ledger = breached(debt_ledger([PRO] * (3 * PER_WEEK)), 0)
+        # The held 100 comes back with the clean week's own 50, and the share cuts the 150 once
+        self.assertEqual(settle(ledger, self.THREE_WEEKS, share=0.8),
+                         [(WEEK, 80.0, 0.0), (WEEK + MS_IN_WEEK, 40.0, 120.0), (WEEK + 2 * MS_IN_WEEK, 24.0, 24.0)])
+        hotkey_path = DebtBasedScoring.payout_settlements_for_hotkey(
+            self.THREE_WEEKS, perf_ledger(), ledger, WEEK, WEEK + 3 * MS_IN_WEEK, GROW_SCALE,
+            first_window_payable=True, standard_miner=True, miner_share=0.8)
+        self.assertEqual(payouts(hotkey_path), settle(ledger, self.THREE_WEEKS, share=0.8))
+        partial = debt_ledger([PRO] * (3 * PER_WEEK))
+        for cp in partial.checkpoints[:PER_WEEK]:
+            cp.weekly_penalty = 0.5
+        self.assertEqual(settle(partial, self.THREE_WEEKS, share=0.8),
+                         [(WEEK, 80.0, 40.0), (WEEK + MS_IN_WEEK, 40.0, 80.0), (WEEK + 2 * MS_IN_WEEK, 24.0, 24.0)])
 
     def test_a_week_without_checkpoints_holds_the_escrow(self):
         # The ledger stops after the breached week: the later weeks neither release nor lose what it held
