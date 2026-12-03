@@ -187,6 +187,7 @@ class TestPemOrderRouting(unittest.TestCase):
         payload, signature = self._envelope(order_uuid="a-over")
         limited = self._send(payload, signature)
         self.assertIn("Rate limited", limited.error_message)
+        self.assertEqual(limited.error_code, "rate_limited")
         self.assertFalse(limited.should_retry)
         # The same relay still sends for another trader
         payload, signature = self._envelope(trader=OTHER_TRADER, order_uuid="b-0")
@@ -217,6 +218,7 @@ class TestPemOrderRouting(unittest.TestCase):
         synapse = self._send(payload, signature)
         self.assertIn("already been received", synapse.error_message)
         self.assertNotIn("restarted", synapse.error_message)
+        self.assertEqual(synapse.error_code, "duplicate")
 
     def test_a_new_flat_all_of_all_is_a_new_payload(self):
         now = TimeUtil.now_in_millis()
@@ -291,6 +293,7 @@ class TestPemOrderRouting(unittest.TestCase):
         self.assertFalse(synapse.successfully_processed)
         self.assertFalse(synapse.should_retry)
         self.assertIn("signed before the validator restarted", synapse.error_message)
+        self.assertEqual(synapse.error_code, "signed_before_restart")
         self.process.assert_not_called()
 
 
@@ -340,6 +343,7 @@ class TestPemOrderRouting(unittest.TestCase):
         payload, signature = self._envelope(relay=OTHER_PEM)
         synapse = self._send(payload, signature, sender=OTHER_PEM)
         self.assertIn("not registered as a permissionless_entity_miner", synapse.error_message)
+        self.assertEqual(synapse.error_code, "not_permissionless_entity_miner")
         self.pems.add(OTHER_PEM.ss58_address)
         payload, signature = self._envelope(relay=OTHER_PEM)
         self.assertTrue(self._send(payload, signature, sender=OTHER_PEM).successfully_processed)
@@ -353,6 +357,7 @@ class TestPemOrderRouting(unittest.TestCase):
         synapse = self._send(payload, signature)
         self.assertFalse(synapse.successfully_processed)
         self.assertIn("Relay rate limited", synapse.error_message)
+        self.assertEqual(synapse.error_code, "relay_rate_limited")
         self.assertFalse(synapse.should_retry, "a retry inside the window is refused again")
         self.process.assert_not_called()
         # Another relay has its own budget
@@ -363,6 +368,40 @@ class TestPemOrderRouting(unittest.TestCase):
     def test_the_default_relay_budget_is_600_a_minute(self):
         self.assertEqual(ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE, 600)
         self.assertEqual(self.validator.relay_rate_limiter.max_requests_per_window, 600)
+
+    # ==================== Refusal codes ====================
+
+    def test_refusals_carry_a_code(self):
+        now = TimeUtil.now_in_millis()
+        cases = [
+            (self._envelope(netuid=116), {}, "wrong_netuid"),
+            (self._envelope(timestamp_ms=now - ValiConfig.PEM_ENVELOPE_MAX_AGE_MS - 5_000), {}, "envelope_expired"),
+            (self._envelope(), {"signal": {**MARKET, "leverage": 0.5}}, "signal_mismatch"),
+            (self._envelope(), {"subaccount_id": 0}, "invalid_request"),
+        ]
+        payload, _ = self._envelope()
+        cases.append(((payload, sign_payload(payload, PEM)), {}, "invalid_envelope"))
+        for (payload, signature), extra, code in cases:
+            with self.subTest(code=code):
+                synapse = self._send(payload, signature, **extra)
+                self.assertFalse(synapse.successfully_processed)
+                self.assertEqual(synapse.error_code, code)
+        self.registered.discard(TRADER.ss58_address)
+        self.assertEqual(self._send(*self._envelope()).error_code, "trader_not_registered")
+
+    def test_a_duplicate_carries_its_code(self):
+        payload, signature = self._envelope(signal={"execution_type": "FLAT_ALL"}, order_uuid="ALL")
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+        self.assertEqual(self._send(payload, signature).error_code, "duplicate")
+
+    def test_an_account_rule_refusal_is_rejected(self):
+        self.validator.order_processor.validate.return_value = (False, "Miner has been eliminated", None)
+        self.assertEqual(self._send(*self._envelope()).error_code, "rejected")
+
+    def test_an_accepted_order_has_no_code(self):
+        synapse = self._send(*self._envelope())
+        self.assertTrue(synapse.successfully_processed)
+        self.assertEqual(synapse.error_code, "")
 
 
 if __name__ == "__main__":
