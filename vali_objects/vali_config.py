@@ -696,13 +696,14 @@ class ValiConfig:
     # standard. A tier added later must reach every validator before an account opens on it (StandardMinerAccount
     # rejects an unknown tier).
     STANDARD_MINER_DRAWDOWN_TIERS = {"standard": (0.03, 0.05), "medium": (0.04, 0.07), "high": (0.05, 0.08)}
-    # From the drawdown tiers' start: a new account opens on STANDARD_MINER_TIERED_LEVERAGE_TIER only, at its drawdown
-    # tier's collateral percentage, from $25K. Once STANDARD_MINER_SLOT_CAP standard accounts are open, a new opening
-    # costs STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER times its tier's percentage. Keep the highest percentage times the
+    # From the drawdown tiers' start: a new account opens on STANDARD_MINER_TIERED_LEVERAGE_TIER only, at the size the
+    # miner chooses from STANDARD_MINER_TIERED_ACCOUNT_SIZES, and locks its drawdown tier's collateral percentage of
+    # that size. Once STANDARD_MINER_SLOT_CAP standard accounts are open, a new opening costs
+    # STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER times its tier's percentage. Keep the highest percentage times the
     # multiplier at or below 1, so the collateral never exceeds the account size.
     STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER = {"standard": 0.010, "medium": 0.014, "high": 0.019}
     STANDARD_MINER_TIERED_LEVERAGE_TIER = 3  # Boost II; accounts opened before the start keep their leverage tier
-    STANDARD_MINER_TIERED_MIN_ACCOUNT_SIZE = 25_000
+    STANDARD_MINER_TIERED_ACCOUNT_SIZES = (25_000, 50_000, 100_000)
     STANDARD_MINER_SLOT_CAP = 2_300
     STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER = 10.0
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the

@@ -575,11 +575,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return self._set_miner_account_size(hotkey, TimeUtil.now_in_millis())
 
     def open_standard_miner_account(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
-                                    confirmed_collateral_pct: Optional[float] = None) -> tuple[bool, str, Optional[dict]]:
-        """Mothership only: open a hotkey's account, sized from its collateral at today's price, and broadcast it.
-        From the tiers' start a request opens on Boost II only, names its drawdown tier and the collateral percentage
-        the miner confirmed from the quote, and is refused if the percentage is now higher. Returns (opened, message for
-        the miner, record dict); an opened account comes back, a missing step redone."""
+                                    confirmed_collateral_pct: Optional[float] = None,
+                                    account_size: Optional[int] = None) -> tuple[bool, str, Optional[dict]]:
+        """Mothership only: open a hotkey's account, locking collateral at today's price, and broadcast it. Before the
+        tiers' start the size follows the collateral. From it a request opens on Boost II only, names its drawdown tier,
+        one of the fixed account sizes and the collateral percentage the miner confirmed from the quote, and is refused
+        if the percentage is now higher. Returns (opened, message for the miner, record dict); an opened account comes
+        back, a missing step redone."""
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Account openings are only processed by the mothership validator", None
         with self._account_lock(hotkey):
@@ -589,16 +591,17 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     with self._opening_lock:
                         now_ms = TimeUtil.now_in_millis()  # one clock for the switch and the opening time
                         active = self._tiers_active(now_ms)
-                        if active and (drawdown_tier is None or confirmed_collateral_pct is None):
+                        if active and None in (drawdown_tier, account_size, confirmed_collateral_pct):
                             raise OpeningRejected(UPGRADE_MESSAGE)
                         terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms,
                                                     self._open_standard_account_count() if active else 0)
+                        self._check_account_size(account_size, terms["account_sizes"])
                         if confirmed_collateral_pct is not None:
                             check_confirmed_collateral_pct(confirmed_collateral_pct, terms["percentage"])
                         record = open_account(collateral_theta, price_usd, leverage_tier,
                                               MinerAssetClass.ALL_MARKETS.value, now_ms,
                                               drawdown_tier=terms["drawdown_tier"], percentage=terms["percentage"],
-                                              min_account_size=terms["min_account_size"])
+                                              account_size=account_size)
                         self._trade_all_markets(hotkey)  # after every refusal, so a refused opening keeps the selection
                         record = self._miner_account_client.open_standard_account(hotkey, record)
                     repeat = False
@@ -623,10 +626,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return True, message, record.to_dict()
 
     def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> dict:
-        """Mothership only: what opening the hotkey's account would give now, by drawdown tier, from its collateral.
-        Writes nothing and takes no lock: the opening reprices under its lock, and the check of the percentage the
-        miner confirmed catches a quote that went stale. An opened hotkey gets only its drawdown tier, since the record
-        itself is not public."""
+        """Mothership only: what opening the hotkey's account would give now, by drawdown tier, from its collateral:
+        before the tiers' start the one size the collateral covers, from it each fixed size with its deposit and
+        whether the collateral covers it. Writes nothing and takes no lock: the opening reprices under its lock, and the
+        check of the percentage the miner confirmed catches a quote that went stale. An opened hotkey gets only its
+        drawdown tier, since the record itself is not public."""
         if not self.running_unit_tests and not self.is_mothership:
             return {"error": "Opening quotes are only given by the mothership validator"}
         try:
@@ -638,6 +642,20 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         now_ms = TimeUtil.now_in_millis()
         active = self._tiers_active(now_ms)
         open_accounts = self._cached_open_account_count(now_ms)
+
+        def quoted(drawdown_tier: str, percentage: float, account_size: Optional[int] = None) -> StandardMinerAccount:
+            return open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value, now_ms,
+                                drawdown_tier=drawdown_tier, percentage=percentage, account_size=account_size)
+
+        def quoted_size(drawdown_tier: str, percentage: float, account_size: int) -> dict:
+            size = {"account_size": account_size, "deposit_usd": round(account_size * percentage, 2),
+                    "locked_theta": None, "can_open": False, "reason": None}
+            try:
+                size.update(locked_theta=quoted(drawdown_tier, percentage, account_size).locked_theta, can_open=True)
+            except OpeningRejected as e:
+                size["reason"] = str(e)
+            return size
+
         tiers = {}
         for drawdown_tier in (ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS if active else ("standard",)):
             rules = opening_drawdown_rules(drawdown_tier)
@@ -645,14 +663,20 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     "drawdown_limit": rules["static_drawdown_threshold"],
                     "grow_daily_loss_limit": rules["grow_intraday_drawdown_threshold"],
                     "grow_eod_drawdown_limit": rules["eod_hwm_threshold"],
-                    "collateral_pct": None, "account_size": None, "locked_theta": None, "can_open": False, "reason": None}
+                    "collateral_pct": None, "account_size": None, "locked_theta": None, "sizes": None,
+                    "can_open": False, "reason": None}
             try:
                 terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms, open_accounts if active else 0)
                 tier["collateral_pct"] = terms["percentage"]
-                quoted = open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value,
-                                      now_ms, drawdown_tier=drawdown_tier, percentage=terms["percentage"],
-                                      min_account_size=terms["min_account_size"])
-                tier.update(account_size=quoted.account_size, locked_theta=quoted.locked_theta, can_open=True)
+                if terms["account_sizes"] is None:  # before the start: the one size the collateral covers
+                    opening = quoted(drawdown_tier, terms["percentage"])
+                    tier.update(account_size=opening.account_size, locked_theta=opening.locked_theta, can_open=True)
+                else:
+                    tier["sizes"] = [quoted_size(drawdown_tier, terms["percentage"], account_size)
+                                     for account_size in sorted(terms["account_sizes"])]
+                    tier["can_open"] = any(size["can_open"] for size in tier["sizes"])
+                    if not tier["can_open"]:  # what even the smallest size needs
+                        tier["reason"] = tier["sizes"][0]["reason"]
             except OpeningRejected as e:
                 tier["reason"] = str(e)
             tiers[drawdown_tier] = tier
@@ -675,17 +699,17 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return start is not None and now_ms >= start
 
     def _opening_terms(self, leverage_tier: int, drawdown_tier: Optional[str], now_ms: int, open_accounts: int) -> dict:
-        """The drawdown tier, collateral percentage and minimum size of an opening now. Before the tiers' start only the
-        standard tier opens, at the leverage tier's percentage; from it, only on Boost II, at the drawdown tier's
-        percentage, times the over-cap multiplier once the slot cap is reached."""
+        """The drawdown tier, collateral percentage and account sizes of an opening now. Before the tiers' start only
+        the standard tier opens, at the leverage tier's percentage, sized from the collateral (account_sizes None); from
+        it, only on Boost II, at one of the fixed sizes and the drawdown tier's percentage, times the over-cap
+        multiplier once the slot cap is reached."""
         if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
             raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
         if not self._tiers_active(now_ms):
             if drawdown_tier is not None and drawdown_tier != "standard":
                 raise OpeningRejected("Only the standard drawdown tier is open for now")
             return dict(drawdown_tier="standard", over_cap=False,
-                        percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier],
-                        min_account_size=ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE)
+                        percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier], account_sizes=None)
         # Refused rather than changed: the leverage tier is one of the terms the miner signed
         boost_ii = ValiConfig.STANDARD_MINER_TIERED_LEVERAGE_TIER
         if leverage_tier != boost_ii:
@@ -697,7 +721,17 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if over_cap:
             percentage *= ValiConfig.STANDARD_MINER_OVER_CAP_PCT_MULTIPLIER
         return dict(drawdown_tier=drawdown_tier, over_cap=over_cap, percentage=percentage,
-                    min_account_size=ValiConfig.STANDARD_MINER_TIERED_MIN_ACCOUNT_SIZE)
+                    account_sizes=ValiConfig.STANDARD_MINER_TIERED_ACCOUNT_SIZES)
+
+    @staticmethod
+    def _check_account_size(account_size, account_sizes) -> None:
+        """Before the tiers' start (account_sizes None) no size is chosen: it follows the collateral. From it the size
+        must be one of the fixed sizes."""
+        if account_sizes is None:
+            if account_size is not None:
+                raise OpeningRejected("The account size cannot be chosen yet; it follows the collateral")
+        elif not isinstance(account_size, int) or isinstance(account_size, bool) or account_size not in account_sizes:
+            raise OpeningRejected(f"The account size must be one of {list(account_sizes)}")
 
     def _open_standard_account_count(self) -> int:
         """Standard accounts holding a slot: opened, not closed and not eliminated, those from before the tiers too."""

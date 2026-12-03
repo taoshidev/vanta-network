@@ -159,9 +159,11 @@ class OpeningRejected(ValueError):
     """An opening request the network cannot honor; the message is for the miner."""
 
 
-# The answer, from the tiers' start, to a request without the drawdown tier or the confirmed collateral percentage
-UPGRADE_MESSAGE = ("Opening an account now needs a drawdown tier and the collateral percentage you confirmed, which this "
-                   f"vanta-cli does not send. Update to vanta-cli 3.3.0 or later: {ValiConfig.VANTA_CLI_UPDATE_STEPS}.")
+# The answer, from the tiers' start, to a request without the drawdown tier, the account size or the confirmed
+# collateral percentage
+UPGRADE_MESSAGE = ("Opening an account now needs a drawdown tier, an account size and the collateral percentage you "
+                   "confirmed, which this vanta-cli does not send. Update to vanta-cli 3.3.0 or later: "
+                   f"{ValiConfig.VANTA_CLI_UPDATE_STEPS}.")
 
 
 def is_valid_confirmed_collateral_pct(value) -> bool:
@@ -179,25 +181,34 @@ def check_confirmed_collateral_pct(confirmed: float, percentage: float) -> None:
                               f"confirmed; run the command again to see the new price")
 
 
+def _collateral_short(collateral_usd: float, account_size: float, percentage: float) -> OpeningRejected:
+    return OpeningRejected(f"The collateral is worth ${collateral_usd:,.2f}; a ${account_size:,.0f} account needs "
+                           f"${account_size * percentage:,.2f} at {percentage:.2%} collateral")
+
+
 def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, opened_at_ms: int, *,
                  drawdown_tier: str = "standard", percentage: Optional[float] = None,
-                 min_account_size: Optional[float] = None) -> StandardMinerAccount:
-    """Size the account from the collateral's USD value and the collateral percentage, within the size bounds, and
-    lock the theta that size requires at this price. Collateral beyond the locked theta stays free. Without a
-    percentage or minimum, the leverage tier's percentage and the minimum from before the tiers apply."""
+                 account_size: Optional[float] = None) -> StandardMinerAccount:
+    """Lock the theta the account size requires at the collateral percentage and this price; collateral beyond it
+    stays free. The size is the one given (chosen by the miner from the tiers' start), else the collateral's USD value
+    over the percentage, from the minimum up to the maximum size. Without a percentage, the leverage tier's applies."""
     if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
         raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
     if percentage is None:
         percentage = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier]
-    minimum = ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE if min_account_size is None else min_account_size
     if price_usd is None or not math.isfinite(price_usd) or price_usd <= 0:
         raise OpeningRejected("The collateral price is not available; try again shortly")
     if collateral_theta is None or collateral_theta <= 0:
         raise OpeningRejected("No collateral is posted for this hotkey")
-    account_size = min(ValiConfig.STANDARD_MINER_MAX_ACCOUNT_SIZE, collateral_theta * price_usd / percentage)
-    if account_size < minimum:
-        raise OpeningRejected(f"The collateral is worth ${collateral_theta * price_usd:,.2f}; a ${minimum:,.0f} account "
-                              f"needs ${minimum * percentage:,.2f} at {percentage:.2%} collateral")
+    collateral_usd = collateral_theta * price_usd
+    if account_size is None:
+        account_size = min(ValiConfig.STANDARD_MINER_MAX_ACCOUNT_SIZE, collateral_usd / percentage)
+        if account_size < ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE:
+            raise _collateral_short(collateral_usd, ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE, percentage)
+    else:
+        account_size = float(account_size)
+        if collateral_usd < account_size * percentage * (1 - 1e-9):  # collateral worth exactly the deposit opens
+            raise _collateral_short(collateral_usd, account_size, percentage)
     return StandardMinerAccount(
         opened_at_ms=opened_at_ms, opening_leverage_tier=leverage_tier, asset_class=asset_class,
         account_size=account_size, locked_theta=min(collateral_theta, account_size * percentage / price_usd),
