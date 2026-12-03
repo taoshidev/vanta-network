@@ -160,7 +160,7 @@ class EntityCollateralManager(CacheController):
             return None
         return max(0.0, deposited - self.compute_entity_required_collateral(entity_hotkey))
 
-    def offset_collateral_cache(self, entity_hotkey: str, theta: float) -> None:
+    def offset_collateral_cache(self, entity_hotkey: str, theta: float, balance_if_missing: Optional[float] = None) -> None:
         """
         Adjust the cached collateral balance for an entity by a signed amount.
 
@@ -172,10 +172,14 @@ class EntityCollateralManager(CacheController):
         Args:
             entity_hotkey: The entity's hotkey.
             theta: Signed amount in theta. Positive increments; negative decrements.
+            balance_if_missing: For an entity not in the cache yet (one registered since the last refresh), the
+                balance to offset from, e.g. the on-chain balance just read. Without it a missing entity is left out.
         """
         with self._cache_lock:
             if entity_hotkey in self._collateral_cache:
                 self._collateral_cache[entity_hotkey] = max(0.0, self._collateral_cache[entity_hotkey] + theta)
+            elif balance_if_missing is not None:
+                self._collateral_cache[entity_hotkey] = max(0.0, balance_if_missing + theta)
 
     def _load_cache_from_disk(self) -> Dict[str, float]:
         """

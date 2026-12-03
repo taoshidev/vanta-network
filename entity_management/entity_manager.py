@@ -486,12 +486,12 @@ class EntityManager(ValidatorBroadcastBase):
                         return False, f"Insufficient collateral: has {current_balance} theta, needs {registration_fee} theta"
 
                     # A registered entity's collateral also backs its subaccounts: the fee must come out of what they
-                    # do not require, read from the cache, which carries fees reserved but not yet slashed on chain
+                    # do not require, read from the cache, which carries fees reserved but not yet slashed on chain.
+                    # An entity registered since the last cache refresh has no entry yet: use the balance just read
                     if existing_entity is not None:
                         headroom = self._entity_collateral_client.get_entity_collateral_headroom(entity_hotkey)
                         if headroom is None:
-                            logger.warning(f"[ENTITY_MANAGER] Unable to verify collateral headroom for {entity_hotkey}")
-                            return False, "Unable to verify collateral balance"
+                            headroom = max(0.0, current_balance - self._entity_collateral_client.compute_entity_required_collateral(entity_hotkey))
                         if headroom < registration_fee:
                             logger.warning(
                                 f"[ENTITY_MANAGER] Insufficient collateral headroom for entity {entity_hotkey}: "
@@ -500,19 +500,34 @@ class EntityManager(ValidatorBroadcastBase):
                             return False, (f"Insufficient collateral: {headroom:.4f} theta available beyond what your "
                                            f"subaccounts require, needs {registration_fee} theta")
 
+                    # Reserve the fee in the collateral cache before slashing, as subaccount creation does, and
+                    # refund it if the slash fails. Taking it off after the slash could take it twice: a cache refresh
+                    # landing in between would already hold the post-slash balance. An entity not in the cache yet
+                    # gets an entry, so adding another role right away can read it. A failed reservation is logged
+                    # only: the refresh corrects the cache
+                    reserved = False
+                    try:
+                        self._entity_collateral_client.offset_collateral_cache(
+                            entity_hotkey, -registration_fee, balance_if_missing=current_balance)
+                        reserved = True
+                    except Exception as e:
+                        logger.error(f"[ENTITY_MANAGER] Could not reserve the fee in the collateral cache for {entity_hotkey}: {e}")
+
                     # Slash registration fee
-                    slash_success = self._contract_client.slash_miner_collateral(entity_hotkey, registration_fee)
+                    try:
+                        slash_success = self._contract_client.slash_miner_collateral(entity_hotkey, registration_fee)
+                    except Exception:
+                        slash_success = None
+                        raise
+                    finally:
+                        if not slash_success and reserved:
+                            try:
+                                self._entity_collateral_client.offset_collateral_cache(entity_hotkey, registration_fee)
+                            except Exception as e:
+                                logger.error(f"[ENTITY_MANAGER] Could not refund the fee reservation for {entity_hotkey}: {e}")
                     if not slash_success:
                         logger.error(f"[ENTITY_MANAGER] Failed to slash registration fee for {entity_hotkey}")
                         return False, "Failed to slash registration fee"
-
-                    # The cache otherwise shows the burned theta until its next refresh (up to 30 minutes), so
-                    # subaccount creation could pass against it. The fee is slashed by now, so a failure here must not
-                    # fail the registration: the refresh corrects the cache
-                    try:
-                        self._entity_collateral_client.offset_collateral_cache(entity_hotkey, -registration_fee)
-                    except Exception as e:
-                        logger.error(f"[ENTITY_MANAGER] Could not offset the collateral cache for {entity_hotkey}: {e}")
 
                     logger.info(
                         f"[ENTITY_MANAGER] Slashed {registration_fee} theta {role} registration fee for entity {entity_hotkey}"
