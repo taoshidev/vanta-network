@@ -1580,9 +1580,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "miner_coldkey": "5FxY...",
             "miner_hotkey": "5GhDr...",
-            "leverage_tier": 2,
+            "leverage_tier": 3,
             "drawdown_tier": "medium",
-            "confirmed_collateral_pct": 0.0225,
+            "confirmed_collateral_pct": 0.014,
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<the coldkey signature, hex without 0x>",
@@ -1591,9 +1591,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. drawdown_tier
         (one of ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS) and confirmed_collateral_pct (the collateral percentage the
-        miner confirmed from GET /account/quote, as a fraction: 0.0225 = 2.25%) come from vanta-cli 3.3.0 on. From the
-        drawdown tiers' start an opening needs both; whenever confirmed_collateral_pct is sent, the opening is refused
-        if the percentage is now higher. The signature is the
+        miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.3.0 on. From the
+        drawdown tiers' start an opening needs both, and leverage_tier must be
+        ValiConfig.STANDARD_MINER_TIERED_LEVERAGE_TIER (3, Boost II); whenever confirmed_collateral_pct is sent, the
+        opening is refused if the percentage is now higher. The signature is the
         coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and whichever of
         the two the request carries; nonce and timestamp are single use within the NonceManager window, so every request
         is freshly signed. A rejection is a 400 with the reason; a validator service that did not answer the opening
