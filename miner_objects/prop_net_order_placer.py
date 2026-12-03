@@ -492,7 +492,8 @@ class PropNetOrderPlacer:
             else:
                 if subaccount_id is not None and "eliminated" in (result["error_message"] or "").lower():
                     self._mark_subaccount_eliminated(subaccount_id)
-                self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, result["error_message"])
+                self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, result["error_message"],
+                                                       unconfirmed=bool(result.get("retryable")))
                 message = f"Order failed on Vanta Network: {result['error_message']}"
 
             return {
@@ -513,7 +514,7 @@ class PropNetOrderPlacer:
             if self.config.write_failed_signal_logs:
                 try:
                     signal_data = signal.model_dump(mode='json')
-                    self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, str(e))
+                    self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, str(e), unconfirmed=True)
                 except Exception:
                     pass
 
@@ -558,13 +559,18 @@ class PropNetOrderPlacer:
         self.write_signal_to_directory(MinerConfig.get_miner_processed_signals_dir(), signal_file_path, data_to_write,
                                        True)
 
-    def write_signal_to_failure_directory(self, signal_data, signal_file_path: str, error_message: str):
-        """Writes failed signal with error information"""
+    def write_signal_to_failure_directory(self, signal_data, signal_file_path: str, error_message: str,
+                                          unconfirmed: bool = False):
+        """Writes failed signal with error information. unconfirmed marks a send whose outcome is unknown (the
+        mothership was unreachable or kept asking for a retry, or sending failed): the order may be live, so
+        /api/order-status reports it as unconfirmed rather than failed."""
         new_data = {
             'original_signal': signal_data,
             'error_message': error_message,
             'failure_timestamp': datetime.now().isoformat(),
         }
+        if unconfirmed:
+            new_data['unconfirmed'] = True
 
         # Move signal file to the failed directory
         self.write_signal_to_directory(MinerConfig.get_miner_failed_signals_dir(), signal_file_path, signal_data, False)

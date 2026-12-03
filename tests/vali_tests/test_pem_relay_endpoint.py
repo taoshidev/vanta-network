@@ -238,5 +238,68 @@ class TestSubmitOrderStatus(unittest.TestCase):
         self.assertEqual(self._status({**RELAYED, "success": False}), 400)
 
 
+class TestUnconfirmedStatus(unittest.TestCase):
+    """A send whose outcome is unknown is filed as unconfirmed, and /api/order-status reports it so."""
+
+    def setUp(self):
+        wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address=PEM.ss58_address))
+        config = SimpleNamespace(netuid=8, write_failed_signal_logs=True)
+        self.placer = PropNetOrderPlacer(wallet, MagicMock(), config, is_testnet=False, running_unit_tests=True)
+        self.failures = []
+        self.patches = [patch.object(self.placer, "_get_mothership_and_other_axons", return_value=(None, [])),
+                        patch.object(self.placer, "write_signal_to_processed_directory")]
+        for p in self.patches:
+            p.start()
+        self.placer.write_signal_to_failure_directory = lambda *a, **k: self.failures.append((a, k))
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.placer.executor.shutdown(wait=False)
+
+    def _send(self, result):
+        async def send(synapse, mothership_axon, other_axons):
+            return result
+        with patch.object(self.placer, "_send_order", side_effect=send):
+            return self.placer.process_a_signal_for_rest("order-x", Signal(**MARKET))
+
+    def test_a_refusal_is_filed_as_failed(self):
+        self._send({"success": False, "order_json": "", "error_message": "Rate limited.", "retryable": False})
+        self.assertFalse(self.failures[-1][1].get("unconfirmed"))
+
+    def test_an_unconfirmed_send_is_filed_as_unconfirmed(self):
+        self._send({"success": False, "order_json": "", "error_message": "Failed to connect", "retryable": True})
+        self.assertTrue(self.failures[-1][1].get("unconfirmed"))
+
+    def test_a_failure_while_sending_is_filed_as_unconfirmed(self):
+        with patch.object(self.placer, "_send_order", side_effect=RuntimeError("dendrite crashed")):
+            self.placer.process_a_signal_for_rest("order-y", Signal(**MARKET))
+        self.assertTrue(self.failures[-1][1].get("unconfirmed"))
+
+    def test_order_status_reports_unconfirmed(self):
+        import os
+        import tempfile
+        from miner_config import MinerConfig
+        tmp = tempfile.mkdtemp()
+        failed_dir, processed_dir = os.path.join(tmp, "failed"), os.path.join(tmp, "processed")
+        os.makedirs(failed_dir)
+        os.makedirs(processed_dir)
+        with open(os.path.join(failed_dir, "maybe-live"), "w") as f:
+            json.dump({"original_signal": MARKET, "error_message": "Failed to connect", "unconfirmed": True}, f)
+        with open(os.path.join(failed_dir, "refused"), "w") as f:
+            json.dump({"original_signal": MARKET, "error_message": "Rate limited."}, f)
+        server = object.__new__(MinerRestServer)
+        server.is_valid_api_key = lambda key: key == API_KEY
+        app = Flask(__name__)
+        app.route("/api/order-status/<order_uuid>", methods=["GET"])(server.order_status_endpoint)
+        client = app.test_client()
+        with patch.object(MinerConfig, "get_miner_failed_signals_dir", return_value=failed_dir), \
+                patch.object(MinerConfig, "get_miner_processed_signals_dir", return_value=processed_dir):
+            unconfirmed = client.get("/api/order-status/maybe-live", headers={"Authorization": API_KEY}).get_json()
+            refused = client.get("/api/order-status/refused", headers={"Authorization": API_KEY}).get_json()
+        self.assertEqual(unconfirmed["status"], "unconfirmed")
+        self.assertEqual(refused["status"], "failed")
+
+
 if __name__ == "__main__":
     unittest.main()
