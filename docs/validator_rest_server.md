@@ -1368,7 +1368,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 }
 ```
 
-`api_key` is the entity's tier 200 validator API key, the same one [Request Entity API Key](#request-entity-api-key) returns: issued on the first registration and returned again by every later one. If it could not be issued, `api_key` is `null` and `api_key_error` says to request it; the registration stands either way. If the response is lost, a retried registration answers "already registered" without a key: request it with `POST /request-api-key`.
+`api_key` is the entity's tier 200 validator API key, the same one [Request Entity API Key](#request-entity-api-key) returns: issued on the first registration and returned again by every later one. If it could not be issued, `api_key` is `null` and `api_key_error` says to request it; the registration stands either way. If the response is lost, do not resend the same request: its nonce is spent, so it is refused with 401 "Nonce already used" whether or not the registration went through. Read the entity with `GET /entity/<entity_hotkey>` to see whether the role was recorded, and get the key with `POST /request-api-key`. A freshly signed retry of a registration that went through answers "already registered as <role>".
 
 A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (10) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
 
