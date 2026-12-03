@@ -1,6 +1,7 @@
 # developer: jbonilla
 # Copyright (c) 2024 Taoshi Inc
 
+import threading
 import time
 
 class RateLimiter:
@@ -20,6 +21,8 @@ class RateLimiter:
         # A dictionary to track the request history for each miner. The key is the miner's hotkey, and the value is a tuple
         # containing the start timestamp of the current rate limit window and the number of requests made in this window.
         self.requests_history = {}
+        # Order handlers run concurrently, so the read, check and write in is_allowed must be one step
+        self._lock = threading.Lock()
 
     def is_allowed(self, miner_hotkey):
         """
@@ -33,20 +36,21 @@ class RateLimiter:
           - is_request_allowed indicates if the miner's request is within the rate limit.
           - wait_time_seconds is the time the miner should wait before making another request if the rate limit is exceeded.
         """
-        current_time_s = time.time()
-        window_start_timestamp, request_count = self.requests_history.get(miner_hotkey, (0, 0))
+        with self._lock:
+            current_time_s = time.time()
+            window_start_timestamp, request_count = self.requests_history.get(miner_hotkey, (0, 0))
 
-        # Determine if the current request is within the rate limit window.
-        if current_time_s - window_start_timestamp > self.rate_limit_window_duration_seconds:
-            # If outside the window, reset the count for this miner.
-            self.requests_history[miner_hotkey] = (current_time_s, 1)
-            return True, 0.0
+            # Determine if the current request is within the rate limit window.
+            if current_time_s - window_start_timestamp > self.rate_limit_window_duration_seconds:
+                # If outside the window, reset the count for this miner.
+                self.requests_history[miner_hotkey] = (current_time_s, 1)
+                return True, 0.0
 
-        if request_count < self.max_requests_per_window:
-            # If within limits, increment the request count and allow the request.
-            self.requests_history[miner_hotkey] = (window_start_timestamp, request_count + 1)
-            return True, 0.0
-        else:
-            # If limit is exceeded, calculate the remaining wait time.
-            wait_time_seconds = self.rate_limit_window_duration_seconds - (current_time_s - window_start_timestamp)
-            return False, wait_time_seconds
+            if request_count < self.max_requests_per_window:
+                # If within limits, increment the request count and allow the request.
+                self.requests_history[miner_hotkey] = (window_start_timestamp, request_count + 1)
+                return True, 0.0
+            else:
+                # If limit is exceeded, calculate the remaining wait time.
+                wait_time_seconds = self.rate_limit_window_duration_seconds - (current_time_s - window_start_timestamp)
+                return False, wait_time_seconds
