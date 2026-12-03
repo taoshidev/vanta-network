@@ -18,7 +18,9 @@ from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 from vanta_cli.src.commands.account import opening_request
 
-SIGNED_FIELDS = ("leverage_tier", "miner_coldkey", "miner_hotkey", "nonce", "timestamp")
+# What the server requires, and what vanta-cli 3.3.0 signs on top of it
+REQUIRED_FIELDS = ("leverage_tier", "miner_coldkey", "miner_hotkey", "nonce", "timestamp")
+SIGNED_FIELDS = REQUIRED_FIELDS + ("drawdown_tier", "confirmed_collateral_pct")
 RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_class": "crypto",
           "account_size": 50_000.0, "locked_theta": 5.5, "opening_price_usd": 100.0, "trading_account_size": None,
           "pro_account_size": None, "payout_scale": None, "closed_at_ms": None}
@@ -78,11 +80,13 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.0225),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, drawdown_tier="medium",
+                                             confirmed_collateral_pct=0.0225)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):
@@ -102,7 +106,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_not_called()
 
     def test_missing_fields_are_400(self):
-        for field in SIGNED_FIELDS + ("signature",):
+        for field in REQUIRED_FIELDS + ("signature",):
             with self.subTest(field=field):
                 body = self._body()
                 del body[field]
@@ -205,6 +209,12 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                 self.assertEqual(self._post(self._body(signed=TIER_FIELDS, **tampered))[0], 401)
         # Added after signing a request without them
         self.assertEqual(self._post(self._body(**TIER_FIELDS))[0], 401)
+        # Dropped after signing, which would skip the price check
+        for field in TIER_FIELDS:
+            with self.subTest(dropped=field):
+                body = self._body(signed=TIER_FIELDS)
+                del body[field]
+                self.assertEqual(self._post(body)[0], 401)
         self.opening.assert_not_called()
 
     def test_invalid_tier_fields_are_400_before_the_signature_and_ownership(self):

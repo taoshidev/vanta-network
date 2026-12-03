@@ -196,7 +196,7 @@ class MinerBucketState:
     drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING
     # The account's own drawdown limits (fractions), set once at creation and used instead of the bucket's defaults.
     # PRO_FUNDED ignores all four and runs its own.
-    # Daily loss limit. None = the bucket's default.
+    # Daily loss limit. None = the default (see _intraday_threshold_for).
     intraday_drawdown_threshold_override: float | None = None
     # Drawdown limit from the EOD high-water mark. None = the bucket's default.
     eod_hwm_threshold_override: float | None = None

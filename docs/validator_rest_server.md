@@ -334,7 +334,7 @@ Comprehensive dashboard for a regular (non-entity) miner hotkey. Aggregates the 
 
 A miner on the [standard account track](miner.md#standard-account-track) that is an auto-promotion candidate also gets the `auto_promotion` section: see [Auto-promotion Progress](#auto-promotion-progress).
 
-For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms` and `reopened_at_ms`. It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
+For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `drawdown_tier` (`"standard"`, `"medium"` or `"high"`, chosen at opening; `"standard"` for an account opened before {START_DATE}), `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms` and `reopened_at_ms`. It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
 
 **Authentication:** A tier 100 API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)).
 
@@ -850,7 +850,7 @@ A standard account, or an account whose size is fixed, withdrawing unlocked coll
 }
 ```
 
-Every position must be closed first (otherwise `successfully_processed` is false with the reason). The whole balance comes out as `withdrawal_amount`, less `slashed_amount` = `locked_theta` × `slash_proportion` (for an account whose size is fixed, `slash_proportion` applies to the larger of `locked_theta` and 300 theta), where the proportion is min(1, max(`intraday_drawdown_pct` ÷ the daily loss limit, the other drawdown ÷ its limit)) at the account's current stage, on the balance as it is now. The other drawdown is `static_drawdown_pct`, from the starting balance against the 5% static limit, while the static rules apply (a standard account before the pro challenge, or an account whose size is fixed that runs the static rules), and `trailing_drawdown_pct`, from the end-of-day high-water mark against the EOD limit, otherwise (a standard account in the pro challenge or pro funded, or an account whose size is fixed on the trailing rules); the response carries the one that applies. `drawdown` is the larger of the two as a fraction. An eliminated standard account whose slash could not be taken at the time answers with `owed_slash: true` and the slash its elimination still owes, which the withdrawal takes first.
+Every position must be closed first (otherwise `successfully_processed` is false with the reason). The whole balance comes out as `withdrawal_amount`, less `slashed_amount` = `locked_theta` × `slash_proportion` (for an account whose size is fixed, `slash_proportion` applies to the larger of `locked_theta` and 300 theta), where the proportion is min(1, max(`intraday_drawdown_pct` ÷ the daily loss limit, the other drawdown ÷ its limit)) at the account's current stage, on the balance as it is now. The other drawdown is `static_drawdown_pct`, from the starting balance against the static limit (5%, or 7% or 8% for a Medium or High standard account), while the static rules apply (a standard account before the pro challenge, or an account whose size is fixed that runs the static rules), and `trailing_drawdown_pct`, from the end-of-day high-water mark against the EOD limit, otherwise (a standard account in the pro challenge or pro funded, or an account whose size is fixed on the trailing rules); the response carries the one that applies. `drawdown` is the larger of the two as a fraction. An eliminated standard account whose slash could not be taken at the time answers with `owed_slash: true` and the slash its elimination still owes, which the withdrawal takes first.
 
 ### Withdraw Collateral
 
@@ -968,10 +968,12 @@ A miner whose hotkey registered after the standard account cutoff block opens it
   "miner_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
   "miner_hotkey": "5FrLxJsyJ5x9n2rmxFwosFraxFCKcXZDngEP9H7qjkKgHLcK",
   "leverage_tier": 2,
+  "drawdown_tier": "medium",
+  "confirmed_collateral_pct": 0.0225,
   "nonce": "a-single-use-string",
   "timestamp": 1751409821967,
   "signature": "1234567890abcdef...",
-  "version": "3.2.0"
+  "version": "3.3.0"
 }
 ```
 
@@ -979,19 +981,20 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 ```json
 {
   "successfully_processed": true,
-  "success_message": "Opened a $50,000.00 account at tier 2, locking 110.0000 theta at $5.0000 per theta",
+  "success_message": "Opened a $50,000.00 account at tier 2, drawdown tier medium, locking 225.0000 theta at $5.0000 per theta",
   "account": {
     "opened_at_ms": 1751409821967,
     "opening_leverage_tier": 2,
     "asset_class": "all_markets",
     "account_size": 50000.0,
-    "locked_theta": 110.0,
+    "locked_theta": 225.0,
     "opening_price_usd": 5.0,
     "trading_account_size": null,
     "pro_account_size": null,
     "payout_scale": null,
     "closed_at_ms": null,
-    "reopened_at_ms": null
+    "reopened_at_ms": null,
+    "drawdown_tier": "medium"
   }
 }
 ```
@@ -1000,13 +1003,47 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `miner_coldkey` (string): Miner's coldkey SS58 address; it must own `miner_hotkey` on chain
 - `miner_hotkey` (string): Miner's hotkey SS58 address
 - `leverage_tier` (int): 1 Base, 2 Boost I or 3 Boost II (`ValiConfig.STANDARD_LEVERAGE_TIERS`); the miner cannot change it afterwards, and passing the challenge moves the account to tier 3
+- `drawdown_tier` (string): `"standard"`, `"medium"` or `"high"`. It sets the daily loss and drawdown limits until the pro challenge (see the [standard account track](miner.md#standard-account-track)) and the collateral percentage, and cannot be changed later. Required from {START_DATE}; before then only `"standard"` is accepted, or it is omitted.
+- `confirmed_collateral_pct` (number): the collateral percentage the miner confirmed from the [quote](#quote-account-opening), as a fraction (`0.0225` = 2.25%), above 0 and at most 1. Whenever it is sent, the opening is refused if the percentage is higher when the mothership processes it. Required from {START_DATE}.
 - `nonce` (string) and `timestamp` (int, ms): single use, so every request is freshly signed
-- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` and, when sent, `drawdown_tier` and `confirmed_collateral_pct`
 - `version` (string): The vanta-cli version
 
-The account size is the collateral's USD value at the opening theta price divided by the tier's collateral percentage (0.7% / 1.1% / 1.5%), capped at $100,000, and the theta that backs it at that price is locked.
+The account size is the collateral's USD value at the opening theta price divided by the drawdown tier's collateral percentage. The percentage is 1.4% Standard, 2.25% Medium or 3.35% High, the same at every leverage tier, and 10 times that once 2,300 standard accounts are open. The size runs from $25,000 up to $100,000, and the theta that backs it at that price is locked. Before {START_DATE} the percentage is the leverage tier's (0.7% / 1.1% / 1.5%) and the minimum $5,000.
 
-A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce or a timestamp outside the accepted window; 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid `leverage_tier`, `drawdown_tier` or `confirmed_collateral_pct`, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce or a timestamp outside the accepted window; 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $25,000 ($5,000 before {START_DATE}); there is no theta price; its miner has closed the account; from {START_DATE}, `drawdown_tier` or `confirmed_collateral_pct` is missing (an older vanta-cli); before it, a drawdown tier other than standard was requested; or the collateral percentage is above `confirmed_collateral_pct` (the price rose since the quote: request a new one). Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+
+### Quote Account Opening
+
+`GET /account/quote/<hotkey>?leverage_tier=2`
+
+This shows what opening the hotkey's account would give now, for each drawdown tier that is open, from its current collateral. Nothing is written. Only the mothership answers (503 elsewhere), and no authentication is required. The account size and locked theta follow the theta price until the opening is processed; `collateral_pct` is what the miner confirms as `confirmed_collateral_pct`.
+
+**Response:**
+```json
+{
+  "can_open": true,
+  "rules_active": true,
+  "theta_price_usd": 5.0,
+  "collateral_theta": 300.0,
+  "open_accounts": 1840,
+  "slot_cap": 2300,
+  "over_cap": false,
+  "tiers": {
+    "standard": {"daily_loss_limit": 0.03, "drawdown_limit": 0.05, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.014, "account_size": 100000.0, "locked_theta": 280.0, "can_open": true, "reason": null},
+    "medium": {"daily_loss_limit": 0.04, "drawdown_limit": 0.07, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.0225, "account_size": 66666.67, "locked_theta": 300.0, "can_open": true, "reason": null},
+    "high": {"daily_loss_limit": 0.05, "drawdown_limit": 0.08, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.0335, "account_size": 44776.12, "locked_theta": 300.0, "can_open": true, "reason": null}
+  }
+}
+```
+
+`daily_loss_limit` and `drawdown_limit` (from the starting balance) hold until the pro challenge; `grow_daily_loss_limit` and `grow_eod_drawdown_limit` (from the EOD high-water mark) are the pro challenge's, the same for every tier. The top-level `can_open` is whether any tier can open; a tier that cannot (for example below $25,000) has `can_open: false`, `null` size and locked theta, and its `reason`.
+
+The other answers:
+- Before {START_DATE}, `rules_active` is false and only `standard` is quoted, at the leverage tier's percentage.
+- A hotkey that cannot open at all gets `{"can_open": false, "reason": "..."}`.
+- A hotkey with an account gets `{"already_opened": true, "drawdown_tier": "..."}`.
+- An invalid `leverage_tier` gets a 400.
 
 ## Limit Orders
 
@@ -2512,9 +2549,9 @@ Only present after the first challenge period evaluation cycle (~60s after start
 - `static_drawdown_pct`: Percentage drop from starting balance (`1.0`) to `current_equity` (includes unrealized PnL). Drives elimination when `criteria` is `"static"`.
 - `static_eod_drawdown_pct`: Percentage drop from starting balance (`1.0`) to `last_eod_equity`. Retired — no longer drives elimination for any subaccount, kept in the payload for dashboard/API compatibility only.
 - `current_return`: `min(current_equity, current_balance) - 1.0` — used for challenge-period promotion, independent of drawdown criteria.
-- `intraday_drawdown_threshold`: Elimination threshold for the intraday drawdown rule (e.g. `0.05` = 5%). For `"static"` subaccounts this is always a flat 5%, regardless of bucket or registration time; for `"trailing"` it's the bucket/registration-time-dependent value.
+- `intraday_drawdown_threshold`: Elimination threshold for the daily loss rule in force now (e.g. `0.03` = 3%). A daily loss limit chosen at a subaccount's creation applies in every bucket but `PRO_FUNDED`. A standard account has its drawdown tier's limit (3%, 4% or 5%) until the pro buckets and 3% in `PRO_CHALLENGE_FROM_STANDARD`. Otherwise a `"static"` account has a flat 5% before the pro buckets, and every other case takes the bucket's value.
 - `eod_drawdown_threshold`: Elimination threshold for the trailing EOD rule (e.g. `0.05` = 5%).
-- `static_drawdown_threshold`: Elimination threshold for the static starting-balance rule (`0.05` = 5%).
+- `static_drawdown_threshold`: Elimination threshold for the static starting-balance rule (`0.05` = 5%; `0.07` or `0.08` for a Medium or High standard account).
 - `static_eod_drawdown_threshold`: Retired rule's threshold — no longer enforced, kept for dashboard payload compatibility.
 - `criteria`: Which rule set is actually applied for this subaccount — `"trailing"` or `"static"`. Mirrors `subaccount_info.drawdown_criteria`, fixed at creation.
 - `static_rules_apply`: Whether the static rules are checked now: `true` for a `"static"` account in any bucket before the pro ones (once eliminated, judged on the bucket it was eliminated in). The pro buckets run the pro rules (daily loss and EOD high-water mark) whatever the criteria.
@@ -2523,7 +2560,7 @@ Only present after the first challenge period evaluation cycle (~60s after start
 
 Each subaccount is assigned a `drawdown_criteria` at creation (see [Create Subaccount](#create-subaccount)) that never changes for the life of the subaccount:
 - **`"trailing"`** (default): eliminated at intraday drawdown from the day's opening equity, or drawdown from the end-of-day equity high-water mark, reaching the applicable threshold (5% during challenge, 8% once funded — same as regular miners).
-- **`"static"`**: eliminated when equity (including unrealized PnL) drops more than 5% below the subaccount's starting balance, or when intraday drawdown from the day's opening equity reaches 5% — the same intraday-drawdown check used for trailing accounts, just with the threshold pinned to a flat 5% instead of the bucket/registration-time lookup. These thresholds do not change between challenge and funded periods. HL-linked subaccounts always use `"trailing"`. A miner on the [standard account track](miner.md#standard-account-track) always runs `"static"`, with its own 3% daily loss limit in place of the flat 5%.
+- **`"static"`**: eliminated when equity (including unrealized PnL) drops more than 5% below the subaccount's starting balance, or when intraday drawdown from the day's opening equity reaches 5% — the same intraday-drawdown check used for trailing accounts, just with the threshold pinned to a flat 5% instead of the bucket/registration-time lookup. These thresholds do not change between challenge and funded periods. HL-linked subaccounts always use `"trailing"`. A miner on the [standard account track](miner.md#standard-account-track) always runs `"static"`, with its drawdown tier's daily loss limit (3%, 4% or 5%) and drawdown limit from the starting balance (5%, 7% or 8%) in place of the flat 5% until the pro buckets.
 
 Under either rule set, a standard subaccount in `SUBACCOUNT_CHALLENGE`, `SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_TRANSITION` measures its intraday drawdown from the day's opening balance (`daily_open_balance`) instead of the opening equity. HL-linked, Instant Funded and pro accounts keep the opening equity.
 
