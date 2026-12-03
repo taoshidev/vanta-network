@@ -472,14 +472,14 @@ class CommonDataServer(RPCServerBase):
         transient failure (the R4.1 retry case) would permanently block the retry and LOSE the
         order. A falsy uuid is not dedup-able -> returns True without recording (nothing to claim).
 
-        not_before_ms: refuse (False) when it is earlier than this server's start, whose claims did not survive. For
-        a key that is only valid from that time on, such as a signed order envelope, a claim made before the restart
-        can no longer be seen, so it is treated as possibly used.
+        not_before_ms: refuse with None (not False) when it is earlier than this server's start, whose claims did not
+        survive. For a key that is only valid from that time on, such as a signed order envelope, a claim made before
+        the restart can no longer be seen, so whether it was used is unknown; None lets the caller say so.
         """
         if not uuid:
             return True
         if not_before_ms is not None and not_before_ms < self._order_uuid_claims_since_ms:
-            return False
+            return None
         now_ms = TimeUtil.now_in_millis()
         with self._state_lock:
             # Amortized sweep: expired provisionals for uuids that are NEVER retried (claimant
