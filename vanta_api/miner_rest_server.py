@@ -248,9 +248,12 @@ class MinerRestServer(BaseRestServer):
         Response (200 OK):
         {
             "order_uuid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-            "status": "completed" | "failed" | "not_found",
+            "status": "completed" | "failed" | "unconfirmed" | "not_found",
             "details": {...}  // Signal data if found
         }
+
+        unconfirmed: the send could not be confirmed (the mothership was unreachable or kept asking for a retry, or
+        sending failed), so the order may or may not be live on the network.
         """
         # 1. Validate API key
         api_key = self._get_api_key_safe()
@@ -279,11 +282,11 @@ class MinerRestServer(BaseRestServer):
 
             # Check failed_signals/
             if os.path.exists(failed_file):
-                signal_data = ValiBkpUtils.get_file(failed_file)
+                details = json.loads(ValiBkpUtils.get_file(failed_file))
                 return jsonify({
                     'order_uuid': order_uuid,
-                    'status': 'failed',
-                    'details': json.loads(signal_data)
+                    'status': 'unconfirmed' if isinstance(details, dict) and details.get('unconfirmed') else 'failed',
+                    'details': details
                 }), 200
 
             # Not found

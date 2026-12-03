@@ -522,7 +522,7 @@ Before relaying, the server checks the trader's signature, that the payload name
 | 400 | Not a JSON object; an invalid envelope or signature; a payload for another relay or netuid; a timestamp outside the window; an invalid signal; or the validators rejected the order (`error_message` carries their reason) |
 | 401 | Invalid or missing API key |
 | 500 | Unexpected error in this server |
-| 503 | The miner has no order placer, or the order could not be confirmed (`retryable: true`): the mothership was unreachable or kept asking for a retry, or sending failed. The order may or may not be live; check its status before sending a new one |
+| 503 | The miner has no order placer, or the order could not be confirmed (`retryable: true`): the mothership was unreachable or kept asking for a retry, or sending failed. The order may or may not be live: `/api/order-status/<order_uuid>` reports it as `unconfirmed`. Check the network's record of the order before sending a new one |
 
 **Notes:**
 - The order is the trader's: it is processed under the trader's hotkey and account rules, and records this miner as `relay_hotkey`.
