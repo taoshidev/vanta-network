@@ -391,7 +391,6 @@ class Validator(ValidatorBase):
         # Relayed orders, per sending permissionless entity miner (see _receive_signal_sync)
         self.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
                                               rate_limit_window_duration_seconds=60)
-        self._not_relay_until_ms = {}  # sender hotkey -> time until which it is refused as not holding the role
 
         # spawn_api gates only in-core spawning; config.serve stays on because it also gates the
         # position-update broadcasts (market_order_manager.py) that feed the extracted WS server.
@@ -648,13 +647,8 @@ class Validator(ValidatorBase):
             # spend a trader's limit with orders the trader never signed.
             envelope = None
             error_message = None
-            # The sender's own budget comes first, before the envelope is parsed and its signature checked: a sender
-            # found not to hold the role is refused outright for a while, and every sender has a per-minute limit
-            if self._not_relay_until_ms.get(miner_hotkey, 0) > now_ms:
-                synapse.successfully_processed = False
-                synapse.should_retry = False
-                synapse.error_message = f"{miner_hotkey} is not registered as a permissionless_entity_miner"
-                return synapse
+            # The sender's own budget comes first, before the envelope is parsed and its signature checked. It also
+            # bounds how often a sender without the role costs a role lookup
             relay_allowed, relay_wait_s = self.relay_rate_limiter.is_allowed(miner_hotkey)
             if not relay_allowed:
                 synapse.successfully_processed = False
@@ -697,7 +691,6 @@ class Validator(ValidatorBase):
                     logger.error(f"Relay check failed for {miner_hotkey}: {e}")
                     return synapse
                 if not is_relay:
-                    self._not_relay_until_ms[miner_hotkey] = now_ms + ValiConfig.PEM_RELAY_NEGATIVE_CACHE_MS
                     error_message = f"{miner_hotkey} is not registered as a permissionless_entity_miner"
             if error_message is not None:
                 synapse.successfully_processed = False

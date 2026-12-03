@@ -48,7 +48,6 @@ class TestPemOrderRouting(unittest.TestCase):
         v.position_inspector_rate_limiter = RateLimiter()
         v.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
                                            rate_limit_window_duration_seconds=60)
-        v._not_relay_until_ms = {}
         v.order_sync = Mock()
         v.order_sync.is_sync_waiting.return_value = False
         v.order_sync.begin_order.side_effect = lambda: contextlib.nullcontext(SimpleNamespace(rejected=False))
@@ -325,19 +324,14 @@ class TestPemOrderRouting(unittest.TestCase):
 
     # ==================== The sender's own budget ====================
 
-    def test_a_sender_without_the_role_is_refused_without_another_lookup(self):
+    def test_a_role_that_arrives_later_is_honoured_at_once(self):
+        # No cache of refusals: once the registration broadcast reaches this validator, the next relay is accepted
         payload, signature = self._envelope(relay=OTHER_PEM)
-        lookups = self.validator.entity_client.is_permissionless_entity_miner
-        for _ in range(5):
-            synapse = self._send(payload, signature, sender=OTHER_PEM)
-            self.assertIn("not registered as a permissionless_entity_miner", synapse.error_message)
-        self.assertEqual(lookups.call_count, 1)
-
-        # Once the cache entry lapses the role is looked up again, so a sender that registered since is accepted
+        synapse = self._send(payload, signature, sender=OTHER_PEM)
+        self.assertIn("not registered as a permissionless_entity_miner", synapse.error_message)
         self.pems.add(OTHER_PEM.ss58_address)
-        self.validator._not_relay_until_ms[OTHER_PEM.ss58_address] = TimeUtil.now_in_millis() - 1
+        payload, signature = self._envelope(relay=OTHER_PEM)
         self.assertTrue(self._send(payload, signature, sender=OTHER_PEM).successfully_processed)
-        self.assertEqual(lookups.call_count, 2)
 
     def test_relayed_orders_are_limited_per_sender_before_verification(self):
         self.validator.relay_rate_limiter = RateLimiter(max_requests_per_window=3, rate_limit_window_duration_seconds=60)
