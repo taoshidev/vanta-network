@@ -106,6 +106,7 @@ def main() -> int:
             flask_host=args.host,
             flask_port=port,
             is_mainnet=is_mainnet,
+            netuid=args.netuid,
             slack_notifier=slack_notifier,  # flows via **kwargs to RPCServerBase health/hang alerts
         )
         bt.logging.success(f"[vanta-rest] REST server up on {args.host}:{port}. Blocking until signal.")
