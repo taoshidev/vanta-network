@@ -116,8 +116,8 @@ A refused `SendSignal` carries `error_code` alongside `error_message`, one of th
 | `signal_mismatch` | The synapse's `signal` differs from the payload's | No |
 | `trader_not_registered` | `origin_hotkey` is not registered on the subnet | No |
 | `not_permissionless_entity_miner` | The sender does not hold the role on this validator | No |
-| `relay_eliminated` | The sender holds the role but has been eliminated on this validator | No |
-| `relay_check_unavailable` | The role could not be checked | Yes, when `should_retry` |
+| `relay_eliminated` | The sender holds the role but has been eliminated on this validator. The message names the elimination's reason | No |
+| `relay_check_unavailable` | The role or the relay's elimination could not be checked, for example while the validator's elimination cache has not loaded after a restart | Yes, when `should_retry` |
 | `duplicate` | This payload, or the order uuid, has already been received | No: check the order's outcome |
 | `signed_before_restart` | Signed before the validator's claim store started; whether it was used before the restart is unknown | No: check the order's outcome, then sign again |
 | `claim_unavailable` | The claim store could not be reached | Yes |
