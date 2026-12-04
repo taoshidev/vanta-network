@@ -720,6 +720,8 @@ vanta entity apikey --wallet-name <wallet> --wallet-hotkey <entity> --network te
 
 The command prints your API key. Store it — you will need it in `miner_secrets.json` as `validator_api_key`. Running the command again returns the same key (idempotent).
 
+The key reads only your own entity: on the validator's [one-hotkey endpoints](validator_rest_server.md#reading-one-hotkeys-data) (`/miner/<hotkey>`, `/miner-positions/<hotkey>`, the ledgers, the subaccount dashboards, ...) it reaches your entity hotkey and its subaccounts (`{entity_hotkey}_{N}`) and answers `403` for anyone else's. Your entity hotkey's signature reads the same data without the key, e.g. `vanta miner dashboard --subaccount 0`.
+
 ### 8. Configure Miner Secrets
 
 Create `mining/miner_secrets.json` with your wallet credentials (copy `mining/miner_secrets_example.json` as a starting point, which also documents the optional USDC auto-payout fields):

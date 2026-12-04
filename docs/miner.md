@@ -851,6 +851,17 @@ Once connected, clicking the `Miner Dashboard` button will bring you to your log
 
 ![Imgur](https://i.imgur.com/SrgtRpx.png)
 
+## From the command line
+
+You can also read your own miner's data straight from the validator, signed with the miner's hotkey (no API key needed):
+
+```bash
+vanta miner dashboard --wallet.name miner --wallet.hotkey default
+vanta miner positions --wallet.name miner --wallet.hotkey default
+```
+
+Any script can do the same by signing its requests: see [Reading One Hotkey's Data](validator_rest_server.md#reading-one-hotkeys-data). A miner can only read its own hotkey this way.
+
 ## Important Note
 
 The miner will only have data if validators have already picked up its orders.
