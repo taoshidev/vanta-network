@@ -435,6 +435,18 @@ class EntityManager(ValidatorBroadcastBase):
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Entity registration is only processed by the mothership validator"
 
+        # Validators refuse every order an eliminated relay sends (an elimination leaves the role in place), so the
+        # role is not sold to one. Refused when the eliminations can't be read, before any fee is taken
+        if is_pem:
+            try:
+                elimination = self._elimination_client.get_elimination(entity_hotkey)
+            except Exception as e:
+                logger.error(f"[ENTITY_MANAGER] Could not check whether {entity_hotkey} is eliminated: {e}")
+                return False, "Unable to check whether the hotkey has been eliminated. Please try again shortly."
+            if elimination is not None:
+                return False, (f"{entity_hotkey} has been eliminated, so validators would refuse the orders it relays "
+                               f"as a {role}. Choose a new hotkey.")
+
         # 1. Under the master lock: check, and reserve the hotkey so a concurrent registration of it is refused. The
         # chain slash below then runs with no lock held: holding the master lock across it stalled every entity
         # operation, and taking an entity lock inside it inverted the order eliminate_subaccount uses (entity, then

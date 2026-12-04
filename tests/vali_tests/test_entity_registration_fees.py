@@ -188,6 +188,65 @@ class TestEntityRegistrationFees(TestBase):
         self.contract.slash_miner_collateral.assert_called_once()
         self.assertEqual(self.m.entities[ENTITY].roles, [PEM])
 
+    # ==================== An eliminated hotkey ====================
+
+    def _eliminated(self, row=None, error=None):
+        self.m._elimination_client = MagicMock()
+        if error is not None:
+            self.m._elimination_client.get_elimination.side_effect = error
+        else:
+            self.m._elimination_client.get_elimination.return_value = row
+
+    def test_an_eliminated_hotkey_is_not_sold_the_pem_role(self):
+        # Validators refuse every order an eliminated relay sends, so the fee would buy nothing. Waived or not, new
+        # entity or a registered one adding the role
+        cases = (("new", None), ("whitelisted", None), ("adding the role", EM))
+        for name, existing_role in cases:
+            with self.subTest(case=name):
+                self.m.entities.clear()
+                self.m.entity_whitelist.clear()
+                self.contract.reset_mock()
+                self.collateral.reset_mock()
+                if existing_role:
+                    self._registered_entity(existing_role)
+                if name == "whitelisted":
+                    self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
+                self._eliminated({"hotkey": ENTITY, "reason": "DEREGISTERED"})
+                success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+                self.assertFalse(success)
+                self.assertIn("has been eliminated", message)
+                self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
+                self.contract.get_miner_collateral_balance.assert_not_called()
+                self.contract.slash_miner_collateral.assert_not_called()
+                self.collateral.offset_collateral_cache.assert_not_called()
+                if existing_role:
+                    self.assertEqual(self.m.entities[ENTITY].roles, [existing_role])
+                else:
+                    self.assertNotIn(ENTITY, self.m.entities)
+                self.assertNotIn(ENTITY, self.m._registrations_in_progress)
+
+    def test_unreadable_eliminations_refuse_the_pem_role_without_a_slash(self):
+        self._eliminated(error=ConnectionRefusedError("elimination server down"))
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertFalse(success)
+        self.assertIn("Unable to check whether the hotkey has been eliminated", message)
+        self.contract.slash_miner_collateral.assert_not_called()
+        self.assertNotIn(ENTITY, self.m.entities)
+
+    def test_a_hotkey_that_is_not_eliminated_registers_the_pem_role(self):
+        self._eliminated(None)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.assertTrue(success, message)
+        self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
+        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE)
+
+    def test_the_entity_miner_role_does_not_read_the_eliminations(self):
+        # Only a relay's orders are refused for its own elimination
+        self._eliminated({"hotkey": ENTITY, "reason": "DEREGISTERED"})
+        success, message = self.m.register_entity(ENTITY, role=EM)
+        self.assertTrue(success, message)
+        self.m._elimination_client.get_elimination.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

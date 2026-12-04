@@ -165,6 +165,24 @@ class TestPemOrderRouting(unittest.TestCase):
         self.eliminated.discard(PEM.ss58_address)
         self.assertTrue(self._send(payload, signature).successfully_processed)
 
+    def test_an_eliminated_relay_is_refused_before_the_traders_limit_and_the_replay_checks(self):
+        used_payload, used_signature = self._envelope(order_uuid="used")
+        self.assertTrue(self._send(used_payload, used_signature).successfully_processed)
+        traders_count = self.validator.order_rate_limiter.requests_history[TRADER.ss58_address][1]
+
+        self.eliminated.add(PEM.ss58_address)
+        self.validator.uuid_tracker.exists = Mock(wraps=self.validator.uuid_tracker.exists)
+        # More refusals than the trader's limit allows orders
+        for i in range(self.validator.order_rate_limiter.max_requests_per_window + 5):
+            payload, signature = self._envelope(order_uuid=f"refused-{i}")
+            self.assertEqual(self._send(payload, signature).error_code, "relay_eliminated")
+        # A used payload is refused as the relay's, not as a duplicate
+        self.assertEqual(self._send(used_payload, used_signature).error_code, "relay_eliminated")
+
+        self.validator.uuid_tracker.exists.assert_not_called()
+        self.assertEqual(self.validator.order_rate_limiter.requests_history[TRADER.ss58_address][1], traders_count)
+        self.validator.order_processor.validate.assert_called_once()
+
     def test_a_relay_that_is_not_eliminated_is_accepted(self):
         self.eliminated.add(OTHER_PEM.ss58_address)
         synapse = self._send(*self._envelope())
