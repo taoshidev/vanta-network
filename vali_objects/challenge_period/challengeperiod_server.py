@@ -210,18 +210,15 @@ class ChallengePeriodServer(RPCServerBase):
     def get_bucket_segments_rpc(self, hotkey: str) -> list[dict]:
         return self._manager.get_bucket_segments(hotkey)
 
-    def migrate_weekly_seals_rpc(self, seals: dict) -> dict:
-        return self._manager.migrate_weekly_seals(seals)
-
-    def get_unmatched_settlements_rpc(self, hotkey: str) -> list[dict]:
-        return self._manager.get_unmatched_settlements(hotkey)
-
     def get_payout_records_rpc(self, hotkey: str) -> list[dict]:
         return self._manager.get_payout_records(hotkey)
 
     def admin_update_payout_record_rpc(self, hotkey: str, segment_start_ms: int, remove: bool = False,
-                                       recompute: bool = False) -> Tuple[bool, str, dict | None]:
-        return self._manager.admin_update_payout_record(hotkey, segment_start_ms, remove, recompute)
+                                       recompute: bool = False, dry_run: bool = False) -> Tuple[bool, str, dict | None]:
+        return self._manager.admin_update_payout_record(hotkey, segment_start_ms, remove, recompute, dry_run)
+
+    def get_unrecorded_segment_payouts_rpc(self, payee: str) -> list[dict]:
+        return self._manager.get_unrecorded_segment_payouts(payee)
 
     def admin_drop_closed_weeks_rpc(self, hotkey: str, week_starts_ms: list[int] | None = None) -> Tuple[bool, str, list[int]]:
         return self._manager.admin_drop_closed_weeks(hotkey, week_starts_ms)
