@@ -36,6 +36,7 @@ class TestPemOrderRouting(unittest.TestCase):
     def setUp(self):
         self.registered = {TRADER.ss58_address, OTHER_TRADER.ss58_address, PEM.ss58_address, OTHER_PEM.ss58_address}
         self.pems = {PEM.ss58_address}
+        self.eliminated = set()
 
         v = object.__new__(Validator)
         v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="validator_hotkey"))
@@ -44,6 +45,8 @@ class TestPemOrderRouting(unittest.TestCase):
         v.subtensor_ops_manager.is_hotkey_registered_cached.side_effect = lambda hk: hk in self.registered
         v.entity_client = Mock()
         v.entity_client.is_permissionless_entity_miner.side_effect = lambda hk: hk in self.pems
+        v.elimination_client = Mock()
+        v.elimination_client.is_hotkey_eliminated_local_cache.side_effect = lambda hk: hk in self.eliminated
         v.order_rate_limiter = RateLimiter()
         v.position_inspector_rate_limiter = RateLimiter()
         v.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
@@ -149,6 +152,39 @@ class TestPemOrderRouting(unittest.TestCase):
     def test_the_relay_must_be_a_permissionless_entity_miner(self):
         payload, signature = self._envelope(relay=OTHER_PEM)
         self.assertRejected(self._send(payload, signature, sender=OTHER_PEM), "not registered as a permissionless_entity_miner")
+
+    def test_an_eliminated_relay_is_refused(self):
+        # An elimination leaves the entity's role in place, so the role check alone would let it keep relaying
+        self.eliminated.add(PEM.ss58_address)
+        payload, signature = self._envelope()
+        synapse = self._send(payload, signature)
+        self.assertRejected(synapse, "has been eliminated")
+        self.assertEqual(synapse.error_code, "relay_eliminated")
+        self.validator.order_processor.validate.assert_not_called()
+        # Refused before the payload is claimed, so the same payload goes through once the elimination is reverted
+        self.eliminated.discard(PEM.ss58_address)
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+
+    def test_a_relay_that_is_not_eliminated_is_accepted(self):
+        self.eliminated.add(OTHER_PEM.ss58_address)
+        synapse = self._send(*self._envelope())
+        self.assertTrue(synapse.successfully_processed, synapse.error_message)
+        self.validator.elimination_client.is_hotkey_eliminated_local_cache.assert_called_once_with(PEM.ss58_address)
+
+    def test_an_eliminated_trader_is_still_left_to_the_account_rules(self):
+        # The relay check reads the relay only. The trader's elimination is refused when the order is validated
+        self.eliminated.add(TRADER.ss58_address)
+        self.validator.order_processor.validate.return_value = (False, "Miner has been eliminated", None)
+        synapse = self._send(*self._envelope())
+        self.assertFalse(synapse.successfully_processed)
+        self.assertEqual(synapse.error_code, "rejected")
+        self.assertEqual(self.validator.order_processor.validate.call_args.kwargs["hotkey"], TRADER.ss58_address)
+        self.validator.elimination_client.is_hotkey_eliminated_local_cache.assert_called_once_with(PEM.ss58_address)
+        # A direct order does not read it at all
+        self.validator.elimination_client.is_hotkey_eliminated_local_cache.reset_mock()
+        direct = self._send(signal=MARKET, sender=TRADER, miner_order_uuid="direct-eliminated")
+        self.assertEqual(direct.error_code, "rejected")
+        self.validator.elimination_client.is_hotkey_eliminated_local_cache.assert_not_called()
 
     def test_the_trader_must_be_registered(self):
         self.registered.discard(TRADER.ss58_address)

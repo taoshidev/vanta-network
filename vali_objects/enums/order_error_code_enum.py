@@ -17,6 +17,7 @@ class OrderErrorCode(str, Enum):
     SIGNAL_MISMATCH = "signal_mismatch"                                    # the synapse's signal differs from the payload's
     TRADER_NOT_REGISTERED = "trader_not_registered"                        # origin_hotkey is not registered on the subnet
     NOT_PERMISSIONLESS_ENTITY_MINER = "not_permissionless_entity_miner"    # the sender does not hold the role
+    RELAY_ELIMINATED = "relay_eliminated"                                  # the sender holds the role but has been eliminated
     RELAY_CHECK_UNAVAILABLE = "relay_check_unavailable"                    # the role could not be checked
     DUPLICATE = "duplicate"                                                # the payload or order uuid was already received
     SIGNED_BEFORE_RESTART = "signed_before_restart"                        # signed before the claim store started

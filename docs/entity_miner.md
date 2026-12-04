@@ -58,7 +58,7 @@ These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_
 
 1. The trader's device builds the order payload, which names the trader, the PEM's hotkey as `relay_hotkey`, the netuid and the time, and signs it with the trader's hotkey. The format is in [pem_envelope.md](pem_envelope.md).
 2. The PEM posts the payload and signature unchanged to its entity miner's `POST /api/pem/submit-order` ([entity_miner_rest_server.md](entity_miner_rest_server.md#relay-a-traders-order)), which sends them to the validators in `SendSignal`.
-3. The validator checks the trader's signature, that the sender is the PEM the payload names and holds the role, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
+3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
 
 Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The profit share is meant to apply only to a position opened and closed through the same PEM.
 

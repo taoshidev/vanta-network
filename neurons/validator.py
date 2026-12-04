@@ -712,6 +712,11 @@ class Validator(ValidatorBase):
                 if not is_relay:
                     error_message = f"{miner_hotkey} is not registered as a permissionless_entity_miner"
                     error_code = OrderErrorCode.NOT_PERMISSIONLESS_ENTITY_MINER.value
+                elif self.elimination_client.is_hotkey_eliminated_local_cache(miner_hotkey):
+                    # An elimination leaves the entity's role in place, so it is checked on its own: a local cache
+                    # lookup, refreshed every 5 seconds, with no RPC per order
+                    error_message = f"The relay {miner_hotkey} has been eliminated"
+                    error_code = OrderErrorCode.RELAY_ELIMINATED.value
             if error_message is not None:
                 synapse.successfully_processed = False
                 synapse.should_retry = False
