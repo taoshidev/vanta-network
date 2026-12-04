@@ -1,8 +1,8 @@
 """
 The weights of standard miners: the buckets the weight calculator lists them in, a weight of exactly what they are
 owed when emissions cover everyone (paid out over the week, whatever the projection got wrong on the way), the same
-pro rata cut as everyone when they do not, no dust anywhere, and the part of its payout a miner share leaves unpaid
-burned rather than handed to anyone else.
+pro rata cut as everyone when they do not, no dust anywhere, and a miner share weighting the miner on the share it is
+paid, so the rest goes to the other miners as any weight it is not owed does.
 """
 import dataclasses
 from types import SimpleNamespace
@@ -27,22 +27,6 @@ def raw_weights(owed, projected, capped=None, capped_targets=None, emissions_cov
                                                                  capped_targets=capped_targets,
                                                                  emissions_cover_owed=emissions_cover_owed)
     return {hotkey: round(weight, 9) for hotkey, weight in weights.items()}
-
-
-class TestBurningTheWithheldShare(TestBase):
-
-    def test_a_miner_keeps_its_share_of_its_weight_and_the_rest_is_burned(self):
-        results = [(LEGACY, 0.6), (STANDARD, 0.3), ("burn", 0.1)]
-        weights = dict(DebtBasedScoring._burn_withheld_shares(results, {STANDARD: 0.8}, "burn"))
-        self.assertAlmostEqual(weights[STANDARD], 0.24)
-        self.assertAlmostEqual(weights["burn"], 0.16)
-        self.assertEqual(weights[LEGACY], 0.6)  # everyone else untouched
-        self.assertAlmostEqual(sum(weights.values()), 1.0)
-        # With no burn weight yet, one is added; a miner paid in full, or absent, changes nothing
-        weights = dict(DebtBasedScoring._burn_withheld_shares([(LEGACY, 0.7), (STANDARD, 0.3)],
-                                                              {STANDARD: 0.5, OTHER_STANDARD: 0.8, BIG_LEGACY: 1.0},
-                                                              "burn"))
-        self.assertEqual(weights, {LEGACY: 0.7, STANDARD: 0.15, "burn": 0.15})
 
 
 class TestWeightsOneToOne(TestBase):
@@ -275,14 +259,14 @@ class TestAWeekOfWeights(TestBase):
         accounts = self.calculator._miner_account_client.get_standard_accounts
         accounts.return_value = {STANDARD: dataclasses.replace(accounts.return_value[STANDARD], miner_share=share)}
 
-    def test_a_miner_share_pays_its_share_and_burns_the_rest_when_emissions_cover_everyone(self):
-        # Owed 700 at a 0.8 share (875 in full): 100 a day to the miner and 25 burned, and the legacy miner gets what it
-        # would if the standard miner were paid its 875 in full
+    def test_a_miner_share_pays_its_share_and_the_legacy_miner_the_rest_when_emissions_cover_everyone(self):
+        # Owed 700 at a 0.8 share (875 in full): 100 a day to the miner, nothing burned, and the legacy miner gets the
+        # rest, the 25 a day the share leaves unpaid included
         self._with_miner_share(0.8)
         weights, _ = self._weights_on(0)
         self.assertAlmostEqual(weights[STANDARD] * self.E_DAILY, 100.0, places=6)
-        self.assertAlmostEqual(weights["burn"] * self.E_DAILY, 25.0, places=6)
-        self.assertAlmostEqual(weights[LEGACY] * self.E_DAILY, self.E_DAILY - 125.0, places=6)
+        self.assertAlmostEqual(weights.get("burn", 0.0), 0.0, places=9)
+        self.assertAlmostEqual(weights[LEGACY] * self.E_DAILY, self.E_DAILY - 100.0, places=6)
         self.assertAlmostEqual(sum(weights.values()), 1.0, places=9)
         # Over the week the miner receives its 700 and no more
         paid = 0.0
@@ -293,46 +277,49 @@ class TestAWeekOfWeights(TestBase):
             self.received[STANDARD].append((now_ms, usd))
         self.assertAlmostEqual(paid, 700.0, places=6)
 
-    def _against_full_payment(self, e_daily, legacy_owed=300.0, dust_only=0):
-        """The day's weights with the standard miner owed 700 at a 0.8 share, and with it owed its full 875 at 1.0.
+    def _against_owed_in_full(self, e_daily, legacy_owed=300.0, dust_only=0):
+        """The day's weights with the standard miner owed 700 at a 0.8 share, and with it owed the same 700 at 1.0.
         dust_only hotkeys on the existing rules are owed nothing and get only their dust floor."""
         extra = [f"dust_only_miner_{index}" for index in range(dust_only)]
         self.buckets.update({hotkey: MinerBucket.MAINCOMP for hotkey in extra})
         self.settlements[LEGACY][0].payout_penalized = legacy_owed
-        self._with_miner_share(0.8)
         self.settlements[STANDARD][0].payout_penalized = 700.0
+        self._with_miner_share(0.8)
         shared, _ = self._weights_on(0, e_daily, extra)
         self._with_miner_share(1.0)
-        self.settlements[STANDARD][0].payout_penalized = 875.0
         full, _ = self._weights_on(0, e_daily, extra)
         return shared, full
 
-    def _assert_the_share_is_burned_out_of_the_full_payment(self, shared, full):
-        """Everyone else is weighted as if the miner were paid in full; the miner gets its share of that weight and the
-        burn address the rest, on top of whatever it got already."""
+    def _assert_weighted_as_if_owed_its_share_in_full(self, shared, full):
+        """A miner share only cuts what the miner is owed: every weight, the burn address's included, is what it would
+        be with the miner owed that much in full."""
+        self.assertEqual(set(shared), set(full))
         for hotkey in full:
-            if hotkey not in (STANDARD, "burn"):
-                self.assertAlmostEqual(shared[hotkey], full[hotkey], places=12, msg=hotkey)
-        self.assertAlmostEqual(shared[STANDARD], 0.8 * full[STANDARD], places=12)
-        self.assertAlmostEqual(shared["burn"], full.get("burn", 0.0) + 0.2 * full[STANDARD], places=12)
+            self.assertAlmostEqual(shared[hotkey], full[hotkey], places=12, msg=hotkey)
         self.assertAlmostEqual(sum(shared.values()), 1.0, places=9)
 
-    def test_a_miner_share_burns_its_part_of_a_pro_rata_cut_and_leaves_the_others_theirs(self):
-        # 100 a day against 875 + 300 owed: everyone is cut pro rata on the full figures
-        self._assert_the_share_is_burned_out_of_the_full_payment(*self._against_full_payment(100.0))
+    def test_a_miner_share_takes_the_same_pro_rata_cut_as_everyone_and_nothing_is_burned(self):
+        # 100 a day against 700 + 300 owed: everyone is cut pro rata on what it is owed, so the part the share leaves
+        # unpaid goes to the others in the cut
+        shared, full = self._against_owed_in_full(100.0)
+        self._assert_weighted_as_if_owed_its_share_in_full(shared, full)
+        self.assertAlmostEqual(shared[STANDARD], 0.7, places=12)
+        self.assertAlmostEqual(shared[LEGACY], 0.3, places=12)
+        self.assertAlmostEqual(shared.get("burn", 0.0), 0.0, places=12)
 
-    def test_a_miner_share_is_burned_the_same_through_dust_floors_and_the_held_cap(self):
+    def test_a_miner_share_is_weighted_the_same_through_dust_floors_and_the_held_cap(self):
         # Covered, with dust floors that lift the total past one, so the others are scaled into what the cap leaves
-        shared, full = self._against_full_payment(self.E_DAILY, dust_only=50)
+        shared, full = self._against_owed_in_full(self.E_DAILY, dust_only=50)
         self.assertGreater(sum(full[f"dust_only_miner_{index}"] for index in range(50)), 0.0)
-        self._assert_the_share_is_burned_out_of_the_full_payment(shared, full)
+        self._assert_weighted_as_if_owed_its_share_in_full(shared, full)
         # A pro rata cut with dust floors, normalized as a whole
-        self._assert_the_share_is_burned_out_of_the_full_payment(*self._against_full_payment(100.0, dust_only=50))
+        self._assert_weighted_as_if_owed_its_share_in_full(*self._against_owed_in_full(100.0, dust_only=50))
 
-    def test_with_only_the_standard_miner_owed_the_surplus_and_its_withheld_share_are_both_burned(self):
-        shared, full = self._against_full_payment(self.E_DAILY, legacy_owed=0.0)
+    def test_with_only_the_standard_miner_owed_what_nobody_is_owed_is_burned(self):
+        # The one case the part a share leaves unpaid is burned: no other miner is owed anything to take it
+        shared, full = self._against_owed_in_full(self.E_DAILY, legacy_owed=0.0)
         self.assertGreater(full["burn"], 0.9)  # the surplus nobody is owed
-        self._assert_the_share_is_burned_out_of_the_full_payment(shared, full)
+        self._assert_weighted_as_if_owed_its_share_in_full(shared, full)
 
     def test_owed_more_than_a_day_of_emissions_the_cap_holds_all_week(self):
         # 35,000 owed against 10,000 a day: covered over the week, so 5,000 a day, never the day-by-day test that

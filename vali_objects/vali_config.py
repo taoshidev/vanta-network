@@ -698,7 +698,7 @@ class ValiConfig:
     STANDARD_MINER_DRAWDOWN_TIERS = {"standard": (0.03, 0.05), "medium": (0.04, 0.07), "high": (0.05, 0.08)}
     # For accounts opened from the drawdown tiers' start only (STANDARD_MINER_TIERS_START_MS): the collateral percentage
     # of the account size by drawdown tier, the one leverage tier a new account opens on (Boost II), the account sizes
-    # the miner chooses from, and the share of every payout the miner is paid, the rest burned. The share is written
+    # the miner chooses from, and the share of every payout the miner is paid. The share is written
     # into the record at opening, so it never changes for an account. Accounts opened before the start keep their terms.
     STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER = {"standard": 0.010, "medium": 0.014, "high": 0.019}
     STANDARD_MINER_LEVERAGE_TIER = 3

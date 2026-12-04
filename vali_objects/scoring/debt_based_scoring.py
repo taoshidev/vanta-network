@@ -1742,21 +1742,6 @@ class DebtBasedScoring:
         return {hotkey: weight if hotkey in capped else weight * factor for hotkey, weight in weights.items()}
 
     @staticmethod
-    def _burn_withheld_shares(results: List[Tuple[str, float]], miner_shares: dict[str, float],
-                              burn_hotkey: str) -> List[Tuple[str, float]]:
-        """Pay each miner in miner_shares its share of its normalized weight and move the rest to the burn address,
-        leaving every other weight as it was: a miner paid a share of its payouts was weighted on its full payout."""
-        weights = dict(results)
-        burned = 0.0
-        for hotkey, share in miner_shares.items():
-            if hotkey in weights and share < 1.0:
-                burned += weights[hotkey] * (1.0 - share)
-                weights[hotkey] *= share
-        if burned > 0:
-            weights[burn_hotkey] = weights.get(burn_hotkey, 0.0) + burned
-        return sorted(weights.items(), key=lambda item: item[1], reverse=True)
-
-    @staticmethod
     def _get_burn_address_hotkey(
         metagraph_client: 'MetagraphClient',
         is_testnet: bool = False
