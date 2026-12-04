@@ -25,6 +25,8 @@ MS_IN_24_HOURS = 86400000
 EASTERN_TZ = ZoneInfo('America/New_York')
 MS_IN_WEEK = 604_800_000
 S_IN_24_HOURS = 86400
+# Equities sessions outside the regular session where only LIMIT orders fill, against Nasdaq Basic trades
+EQUITY_LIMIT_ONLY_SESSIONS = ('pre', 'post', 'night')
 
 
 class ForexHolidayCalendar(USFederalHolidayCalendar):

@@ -9,7 +9,7 @@ from data_generator.polygon_nasdaq_basic_data_service import PolygonNasdaqBasicD
 from vali_objects.vali_dataclasses.price_source import NASDAQ_BASIC_TRADE_SOURCE
 from data_generator.databento_data_service import DatabentoDataService
 from data_generator.hyperliquid_data_service import HyperliquidDataService
-from time_util.time_util import TimeUtil
+from time_util.time_util import TimeUtil, EQUITY_LIMIT_ONLY_SESSIONS
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.trade_pair import NATIVE_CRYPTO_TO_HL_TRADE_PAIR, TradePair, TradePairSource
 from vali_objects.vali_config import ValiConfig
@@ -192,7 +192,7 @@ class LivePriceFetcher:
         return self.polygon_data_service.is_market_open(trade_pair, time_ms)
 
     def get_equity_session(self, trade_pair: TradePair, time_ms=None) -> str | None:
-        """'pre', 'regular', 'post' or 'closed' for Vanta equities, None for anything else."""
+        """'pre', 'regular', 'post', 'night' or 'closed' for Vanta equities, None for anything else."""
         return self.polygon_data_service.get_equity_session(trade_pair, time_ms)
 
     def get_currency_conversion(self, base: str, quote: str):
@@ -260,9 +260,9 @@ class LivePriceFetcher:
         if trade_pair.src == TradePairSource.HYPERLIQUID:
             return hl_sources
 
-        # Equities in pre-market/after-hours: only Nasdaq Basic trades fill (limit orders), and without the
-        # Nasdaq Basic expansion nothing does
-        if self.get_equity_session(trade_pair, end_ms) in ('pre', 'post'):
+        # Equities in pre-market/after-hours/night session: only Nasdaq Basic trades fill (limit orders), and
+        # without the Nasdaq Basic expansion nothing does
+        if self.get_equity_session(trade_pair, end_ms) in EQUITY_LIMIT_ONLY_SESSIONS:
             if not self.nasdaq_quotes_enabled():
                 return []
             return self.polygon_nasdaq_basic_data_service.get_trades_in_range(trade_pair, start_ms, end_ms)

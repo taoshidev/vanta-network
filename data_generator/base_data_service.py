@@ -92,7 +92,7 @@ class BaseDataService(ABC):
 
         # Test-only override for market open status
         self._test_market_open_override = None  # None = use real calendar, True/False = override all markets
-        self._test_equity_session_override = None  # None = use real calendar, else 'pre'/'regular'/'post'/'closed'
+        self._test_equity_session_override = None  # None = use real calendar, else 'pre'/'regular'/'post'/'night'/'closed'
 
 
 
@@ -143,7 +143,7 @@ class BaseDataService(ABC):
         self._test_equity_session_override = None
 
     def get_equity_session(self, trade_pair: TradePair, time_ms=None) -> str | None:
-        """'pre', 'regular', 'post' or 'closed' for Vanta equities, None for anything else."""
+        """'pre', 'regular', 'post', 'night' or 'closed' for Vanta equities, None for anything else."""
         if trade_pair.is_equities and trade_pair.src == TradePairSource.VANTA:
             test_session = self._test_equity_session()
             if test_session is not None:
@@ -163,7 +163,7 @@ class BaseDataService(ABC):
 
     @ErrorUtils.require_test_mode
     def set_test_equity_session(self, session: str) -> None:
-        """Test-only override of the equities session ('pre', 'regular', 'post', 'closed')."""
+        """Test-only override of the equities session ('pre', 'regular', 'post', 'night', 'closed')."""
         self._test_equity_session_override = session
 
     def _websocket_session_active(self, trade_pair: TradePair) -> bool:

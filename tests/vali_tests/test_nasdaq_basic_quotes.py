@@ -486,13 +486,16 @@ class TestNasdaqBasicTrades(unittest.TestCase):
         self.assertEqual(ps.source, NASDAQ_BASIC_TRADE_SOURCE)
         self.assertEqual((ps.open, ps.close, ps.bid, ps.ask, ps.start_ms), (330.25, 330.25, 330.25, 330.25, self.now_ms - 100))
 
-    def test_trades_stored_in_pre_but_not_regular_or_closed(self):
+    def test_trades_stored_in_pre_and_night_but_not_regular_or_closed(self):
         self.svc.set_test_equity_session('pre')
         self.feed(trade_msg(self.now_ms - 300, 330.0))
         for session in ('regular', 'closed'):
             self.svc.set_test_equity_session(session)
             self.feed(trade_msg(self.now_ms - 200, 331.0))
-        self.assertEqual([ps.open for ps in self.stored()], [330.0])
+        # Night session prints carry Form T (12), which is kept
+        self.svc.set_test_equity_session('night')
+        self.feed(trade_msg(self.now_ms - 100, 332.0, conditions=(12,)))
+        self.assertEqual([ps.open for ps in self.stored()], [330.0, 332.0])
 
     def test_untradable_trades_dropped(self):
         self.feed(trade_msg(self.now_ms, 330.0, size=99),                 # odd lot
@@ -522,8 +525,9 @@ class TestNasdaqBasicTrades(unittest.TestCase):
         self.svc.clear_test_quotes()
         self.assertEqual(self.stored(), [])
 
-    def test_websocket_stays_up_in_pre_and_post(self):
-        for session, expected in (('pre', True), ('regular', True), ('post', True), ('closed', False)):
+    def test_websocket_stays_up_in_pre_post_and_night(self):
+        for session, expected in (('pre', True), ('regular', True), ('post', True), ('night', True),
+                                  ('closed', False)):
             self.svc.set_test_equity_session(session)
             self.assertEqual(self.svc._websocket_session_active(TradePair.AAPL), expected)
 
@@ -547,6 +551,9 @@ class TestNasdaqBasicTrades(unittest.TestCase):
         trade = PriceSource(source=NASDAQ_BASIC_TRADE_SOURCE, open=99.5, start_ms=now_ms - 100, websocket=True,
                             bid=99.5, ask=99.5)
         fetcher.set_test_price_source(TradePair.AAPL, trade)
+        window = fetcher.get_ws_price_sources_in_window(TradePair.AAPL, now_ms - 30_000, now_ms)
+        self.assertEqual([(ps.source, ps.open) for ps in window], [(NASDAQ_BASIC_TRADE_SOURCE, 99.5)])
+        fetcher.set_test_equity_session('night')
         window = fetcher.get_ws_price_sources_in_window(TradePair.AAPL, now_ms - 30_000, now_ms)
         self.assertEqual([(ps.source, ps.open) for ps in window], [(NASDAQ_BASIC_TRADE_SOURCE, 99.5)])
         # Regular hours: trades are not used

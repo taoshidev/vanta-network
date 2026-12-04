@@ -4,7 +4,7 @@ import traceback
 
 
 from shared_objects.cache_controller import CacheController
-from time_util.time_util import TimeUtil
+from time_util.time_util import TimeUtil, EQUITY_LIMIT_ONLY_SESSIONS
 from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.enums.order_type_enum import OrderType, StopCondition
 from vali_objects.exceptions.signal_exception import SignalException
@@ -926,9 +926,10 @@ class LimitOrderManager(CacheController):
             if trade_pair.is_blocked or not hotkey_dict:
                 continue
 
-            # Check if market is open. Equities also check limit orders in pre-market/after-hours, where only
-            # LIMIT orders fill (against Nasdaq Basic trades) and other order types wait for the regular session.
-            extended_hours = self.live_price_fetcher.get_equity_session(trade_pair, now_ms) in ('pre', 'post')
+            # Check if market is open. Equities also check limit orders in pre-market/after-hours/night session,
+            # where only LIMIT orders fill (against Nasdaq Basic trades) and other order types wait for the regular
+            # session.
+            extended_hours = self.live_price_fetcher.get_equity_session(trade_pair, now_ms) in EQUITY_LIMIT_ONLY_SESSIONS
             if not extended_hours and not self.live_price_fetcher.is_market_open(trade_pair, now_ms):
                 if self.running_unit_tests:
                     print(f"[CHECK_ORDERS DEBUG] Market closed for {trade_pair.trade_pair_id}")
@@ -1265,7 +1266,7 @@ class LimitOrderManager(CacheController):
             result = self.market_order_client.execute_order(
                 miner_hotkey, order.order_uuid, trade_pair,
                 order.execution_type, order_type, order_size,
-                # A trade (pre-market/after-hours) at or through the limit fills at the miner's limit price
+                # A trade (pre-market/after-hours/night session) at or through the limit fills at the miner's limit price
                 fill_price=trigger_price if price_source.source == NASDAQ_BASIC_TRADE_SOURCE else None,
                 trigger_price=trigger_price,
                 price_sources=[price_source],
