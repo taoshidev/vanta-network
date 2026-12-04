@@ -441,6 +441,95 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         return None
 
+    def _authorize_hotkey_read(self, hotkey: str, tier_required: int = 0):
+        """
+        Decide whether the caller may read one hotkey's data (a miner, an entity or a subaccount).
+
+        Two credentials are accepted, both as request headers; either one is enough:
+
+        1. An API key (Authorization). A key whose alias is a registered entity hotkey reads only that
+           entity and its subaccounts, live, whatever its tier. Any other key reads every hotkey at its
+           tier, as before: tier_required to be let in, tier 100 for the live view.
+        2. A signature: X-Vanta-Hotkey (the signer's ss58), X-Vanta-Timestamp (ms) and X-Vanta-Signature
+           (hex), the signer's sr25519 signature over "{METHOD}|{path}|{timestamp}", within
+           ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS of now. The signer must be the hotkey itself or the
+           entity whose subaccount it is. A signed read is live.
+
+        Returns (error_response, live_access): error_response is None when the read is allowed, else the
+        (body, status) to return; live_access says whether the caller gets live data rather than its key
+        tier's delayed file. With neither credential valid: 401; with one valid but not covering this
+        hotkey (another owner, too low a tier): 403.
+        """
+        entity_owner, _ = parse_synthetic_hotkey(hotkey)
+        owners = {hotkey, entity_owner} - {None}
+
+        key_error = None
+        api_key = self._get_api_key_safe()
+        if api_key is not None and self.is_valid_api_key(api_key):
+            alias = self.api_key_to_alias.get(api_key)
+            # Entity keys are stored under the entity hotkey (/request-api-key); operator keys under
+            # names, which are not ss58, so they never reach the entity lookup.
+            alias_is_ss58 = False
+            if alias and self.can_access_tier(api_key, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER):
+                try:
+                    Keypair(ss58_address=alias)
+                    alias_is_ss58 = True
+                except Exception:
+                    pass
+            is_entity_key = False
+            if alias_is_ss58:
+                if not self._entity_client:
+                    return (jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE), False
+                try:
+                    is_entity_key = self._entity_client.get_entity_data(alias) is not None
+                except Exception as e:
+                    # Fail closed: an entity key must never fall through to the unscoped tier check
+                    logger.error(f"Error looking up entity for API key alias {alias}: {e}")
+                    return (jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE), False
+            if is_entity_key:
+                if alias in owners:
+                    return None, True
+                key_error = (jsonify({'error': 'This API key may only read its own entity and subaccounts'}),
+                             HTTPStatus.FORBIDDEN)
+            elif self.can_access_tier(api_key, tier_required):
+                return None, self.can_access_tier(api_key, 100)
+            else:
+                key_error = (jsonify({'error': f'Your API key does not have access to tier {tier_required} data'}),
+                             HTTPStatus.FORBIDDEN)
+
+        signer = request.headers.get('X-Vanta-Hotkey')
+        signature_hex = request.headers.get('X-Vanta-Signature')
+        timestamp_raw = request.headers.get('X-Vanta-Timestamp')
+        if not (signer or signature_hex or timestamp_raw):
+            return key_error or (jsonify({'error': 'Unauthorized access'}), HTTPStatus.UNAUTHORIZED), False
+
+        if not (signer and signature_hex and timestamp_raw):
+            signature_error = 'X-Vanta-Hotkey, X-Vanta-Timestamp and X-Vanta-Signature are all required'
+        else:
+            try:
+                timestamp = int(timestamp_raw)
+                signature = bytes.fromhex(signature_hex.removeprefix('0x'))
+            except ValueError:
+                timestamp, signature = None, None
+            if timestamp is None:
+                signature_error = 'X-Vanta-Timestamp must be an integer (ms) and X-Vanta-Signature hex'
+            elif abs(TimeUtil.now_in_millis() - timestamp) > ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS:
+                signature_error = 'Signature timestamp is outside the accepted window'
+            else:
+                message = f"{request.method}|{request.path}|{timestamp}".encode('utf-8')
+                try:
+                    is_valid = Keypair(ss58_address=signer).verify(message, signature)
+                except Exception:  # an invalid ss58 or a signature of the wrong length
+                    is_valid = False
+                if not is_valid:
+                    signature_error = 'Invalid signature'
+                elif signer not in owners:
+                    return key_error or (jsonify({'error': 'The signer may only read its own data'}),
+                                         HTTPStatus.FORBIDDEN), False
+                else:
+                    return None, True
+        return key_error or (jsonify({'error': signature_error}), HTTPStatus.UNAUTHORIZED), False
+
     def health_endpoint(self):
         """
         GET /api/health - Server health check.
