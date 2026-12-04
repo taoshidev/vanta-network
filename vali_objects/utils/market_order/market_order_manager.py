@@ -7,7 +7,7 @@ from vali_objects.miner_account.miner_account_manager import MinerAccount
 from vali_objects.trade_pair import TradePairSource
 from vali_objects.vali_dataclasses.price_source import PriceSource
 from vanta_api.websocket_notifier import WebSocketNotifierClient
-from time_util.time_util import TimeUtil
+from time_util.time_util import TimeUtil, EQUITY_LIMIT_ONLY_SESSIONS
 from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.exceptions.signal_exception import SignalException
@@ -91,14 +91,14 @@ class MarketOrderManager():
         now_ms = now_ms or _start
 
         if not self._live_price_client.is_market_open(trade_pair):
-            # Equities pre-market/after-hours: only limit orders fill (from Nasdaq Basic trades). The session is
-            # taken at the fill time so a trade just before the session ends still fills rather than failing,
-            # which would cancel the limit order.
-            if self._live_price_client.get_equity_session(trade_pair, now_ms) not in ('pre', 'post'):
+            # Equities pre-market/after-hours/night session: only limit orders fill (from Nasdaq Basic trades). The
+            # session is taken at the fill time so a trade just before the session ends still fills rather than
+            # failing, which would cancel the limit order.
+            if self._live_price_client.get_equity_session(trade_pair, now_ms) not in EQUITY_LIMIT_ONLY_SESSIONS:
                 raise SignalException(f"The market for {trade_pair.trade_pair_id} is currently closed.")
             if execution_type != ExecutionType.LIMIT:
                 raise SignalException(f"Only limit orders are accepted for {trade_pair.trade_pair_id} during "
-                                      f"pre-market and after-hours.")
+                                      f"pre-market, after-hours and the night session.")
 
         logger.info(
             f"[ORDER_EXECUTION] {hotkey} {order_uuid} {trade_pair.trade_pair_id} "

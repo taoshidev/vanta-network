@@ -919,7 +919,7 @@ class TestLimitOrderIntegration(TestBase):
 
 
     # ============================================================================
-    # Pre-market / after-hours: LIMIT orders fill on Nasdaq Basic round-lot trades
+    # Pre-market / after-hours / night session: LIMIT orders fill on Nasdaq Basic round-lot trades
     # ============================================================================
 
     def enter_session(self, session='post'):
@@ -967,6 +967,31 @@ class TestLimitOrderIntegration(TestBase):
         position = self.position_client.get_open_position_for_trade_pair(self.DEFAULT_MINER_HOTKEY,
                                                                          self.DEFAULT_TRADE_PAIR.trade_pair_id)
         self.assertEqual(position.orders[-1].price, 52000.0)
+
+    def test_night_session_long_limit_fills_at_limit_price_on_trade_through(self):
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        self.submit_in_session(self.create_limit_order(order_type=OrderType.LONG, limit_price=48000.0, leverage=0.2),
+                               session='night')
+
+        self.inject_trade(47900.0)
+        self.limit_order_client.check_and_fill_limit_orders()
+
+        self.assertEqual(self.unfilled_orders(), [])
+        position = self.position_client.get_open_position_for_trade_pair(self.DEFAULT_MINER_HOTKEY,
+                                                                         self.DEFAULT_TRADE_PAIR.trade_pair_id)
+        self.assertEqual(position.orders[-1].price, 48000.0)
+
+    def test_night_session_stop_limit_waits_for_regular_session(self):
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        stop_limit = Order(
+            trade_pair=self.DEFAULT_TRADE_PAIR, order_uuid=f"stop_limit_{TimeUtil.now_in_millis()}",
+            processed_ms=TimeUtil.now_in_millis(), price=0.0, order_type=OrderType.LONG, leverage=0.2,
+            execution_type=ExecutionType.STOP_LIMIT, stop_price=52000.0, stop_condition=StopCondition.GTE,
+            limit_price=52500.0, src=OrderSource.STOP_LIMIT_UNFILLED)
+        self.submit_in_session(stop_limit, session='night')
+        self.inject_trade(52100.0)
+        self.limit_order_client.check_and_fill_limit_orders()
+        self.assertEqual([o['src'] for o in self.unfilled_orders()], [OrderSource.STOP_LIMIT_UNFILLED])
 
     def test_after_hours_trade_not_through_limit_does_not_fill(self):
         self.create_test_position(order_type=OrderType.LONG, leverage=0.3)

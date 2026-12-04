@@ -222,7 +222,7 @@ class LivePriceFetcherServer(RPCServerBase):
         return self._fetcher.clear_test_market_open()
 
     def set_test_equity_session(self, session: str) -> None:
-        """Test-only RPC method to override the equities session ('pre', 'regular', 'post', 'closed')."""
+        """Test-only RPC method to override the equities session ('pre', 'regular', 'post', 'night', 'closed')."""
         return self._fetcher.set_test_equity_session(session)
 
     def set_test_candle_data(self, trade_pair: TradePair, start_ms: int, end_ms: int, candles: List[PriceSource]) -> None:

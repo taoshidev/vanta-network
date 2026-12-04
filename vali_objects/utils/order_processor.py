@@ -296,7 +296,7 @@ class OrderProcessor:
         The limit order daemon (LimitOrderManager.check_and_fill_limit_orders) cancels a bracket
         whose pair has no open position, or whose open position was opened after the bracket was
         placed, but only on a pass that evaluates the pair's brackets: not while the pair is
-        blocked, while its market is closed, during the equities pre-market and after-hours
+        blocked, while its market is closed, during the equities pre-market, after-hours and night
         sessions, or while no recent websocket price has arrived for it. Until such a pass the
         bracket rests, and a position that opens on the pair dated at or before the bracket (a
         limit order filled from an earlier quote) keeps it as its own. A FLAT_ALL resent with the

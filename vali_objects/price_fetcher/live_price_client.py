@@ -69,7 +69,7 @@ class LivePriceFetcherClient(RPCClientBase):
 
     def get_equity_session(self, trade_pair: TradePair, time_ms=None) -> str | None:
         """
-        'pre', 'regular', 'post' or 'closed' for Vanta equities, None for anything else. Executes locally (no RPC).
+        'pre', 'regular', 'post', 'night' or 'closed' for Vanta equities, None for anything else. Executes locally (no RPC).
         """
         if self.running_unit_tests:
             return self._server.get_equity_session(trade_pair, time_ms)
