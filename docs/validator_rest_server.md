@@ -66,6 +66,49 @@ The [Request Network](https://request.taoshi.io/) is a Taoshi product which serv
 
 For end users who want to access Vanta data, you will need a Request Network API key. If you have any issues or questions, please reach out to the Taoshi team on Discord.
 
+### Reading One Hotkey's Data
+
+The endpoints that return one hotkey's data take one of two credentials, both sent as request headers. Either is enough.
+
+**1. An API key** in `Authorization: Bearer <key>` (or the raw key). Its reach depends on the key:
+
+- **An entity's key** (the one [`POST /request-api-key`](#request-entity-api-key) issues, stored under the entity hotkey) reads only its own entity hotkey and its subaccounts (`{entity_hotkey}_{N}`), always with live data, on these endpoints. Reading any other hotkey answers `403`. The bulk endpoints (`/miner-positions`, `/debt-ledger`, `/statistics`, ...) are unchanged for now.
+- **Any other key** reads every hotkey at its tier, as before: the endpoint's tier to be let in, tier 100 for live data where an endpoint has a delayed view.
+
+**2. A hotkey signature**, for miners and entities that have no API key:
+
+| Header | Value |
+|---|---|
+| `Vanta-Hotkey` | ss58 address of the signer |
+| `Vanta-Timestamp` | Unix time in milliseconds |
+| `Vanta-Signature` | hex (optionally `0x`-prefixed) sr25519 signature by that hotkey over `{METHOD}\|{path}\|{timestamp}` |
+
+- `path` is the request path without the query string, e.g. `GET|/miner/5GhDr3xy...abc|1733300000000`. Query parameters are not signed.
+- The timestamp must be within 60 seconds of the validator's clock (`ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS`), so a captured request can't be replayed later.
+- The signer must be the hotkey being read, or the entity hotkey that owns the subaccount being read. A signed read always gets live data.
+- Only the hotkey signs; the coldkey is not needed.
+
+The [`vanta miner`](vanta_cli.md#miner-data) commands sign for you. To sign yourself:
+
+```python
+import time, requests
+from bittensor_wallet import Wallet
+
+hotkey = Wallet(name="miner", hotkey="default").hotkey
+path = f"/miner/{hotkey.ss58_address}"
+timestamp = int(time.time() * 1000)
+headers = {
+    "Vanta-Hotkey": hotkey.ss58_address,
+    "Vanta-Timestamp": str(timestamp),
+    "Vanta-Signature": hotkey.sign(f"GET|{path}|{timestamp}".encode()).hex(),
+}
+print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=headers).json())
+```
+
+**Endpoints:** `/miner-positions/<hotkey>`, `/miner/<hotkey>`, `/orders/<hotkey>`, `/limit-orders/<hotkey>`, `/perf-ledger/<hotkey>`, `/debt-ledger/<hotkey>`, `/emissions-ledger/<hotkey>`, `/penalty-ledger/<hotkey>`, `/account-snapshots/<hotkey>`, `/statistics/<hotkey>/`, `/challenge-period/<hotkey>`, `/entity/<entity_hotkey>`, `/entity/subaccount/<synthetic_hotkey>`, `/v2/entity/subaccount/<synthetic_hotkey>` and `/subaccounts/<synthetic_hotkey>/limits`.
+
+**Errors:** `401` when no credential is valid (no key or an unknown one, a missing signature header, a malformed value, a timestamp outside the window, a bad signature); `403` when a valid credential does not cover the hotkey (an entity key or a signer reading another hotkey, a key below the endpoint's tier); `503` when an entity key can't be checked because entity management is unavailable.
+
 ### Command Line Options
 
 ```
@@ -241,6 +284,8 @@ Hotkeys are mapped to a data dict. The data dict contains positions which contai
 
 Returns position data for a specific miner identified by their hotkey.
 
+**Authentication:** Any valid API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)). Tier 100 keys, entity keys and signed reads get live positions; lower tiers get their tier's delayed file.
+
 ### Miner Hotkeys
 
 `GET /miner-hotkeys`
@@ -257,7 +302,7 @@ A miner on the [standard account track](miner.md#standard-account-track) that is
 
 For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms` and `reopened_at_ms`. It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
 
-**Authentication:** Requires **tier 100 API access**.
+**Authentication:** A tier 100 API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)).
 
 **Query Parameters:**
 - `positions_time_ms` (int, optional): Only include positions after this timestamp (milliseconds, exclusive)
@@ -291,14 +336,17 @@ Each section is omitted if its underlying manager returns no data (same fail-gra
 ```bash
 curl -H "Authorization: Bearer YOUR_TIER_100_API_KEY" \
      http://localhost:48888/miner/5GhDr3xy...abc
+
+# or, signed with the miner's hotkey
+vanta miner dashboard --wallet.name miner --wallet.hotkey default
 ```
 
 **Error Responses:**
 ```json
-// 401 - missing/invalid API key
+// 401 - missing/invalid API key or signature
 { "error": "Unauthorized access" }
 
-// 403 - insufficient tier access
+// 403 - insufficient tier access, or an entity key / signer reading another hotkey
 { "error": "Your API key does not have access to tier 100 data" }
 
 // 404 - hotkey has no data in any section
@@ -465,6 +513,8 @@ Returns statistics relevant for scoring miners, consumed by the Taoshi dashboard
 
 Returns statistics for a specific miner.
 
+**Authentication:** Any valid API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)).
+
 ### Eliminations
 
 `GET /eliminations`
@@ -494,6 +544,8 @@ e.x:
 `GET /challenge-period/<minerid>`
 
 Challenge-period status for a miner or subaccount hotkey. By default returns only the current bucket; pass `?history=true` to get the full ordered history of bucket transitions instead.
+
+**Authentication:** Any valid API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)).
 
 **Query Parameters:**
 - `history` (optional, default `false`): When `true`, returns the full ordered list of bucket transitions instead of just the current one.
@@ -538,8 +590,11 @@ curl -H "Authorization: Bearer YOUR_API_KEY" \
 
 **Error Responses:**
 ```json
-// 401 - missing/invalid API key
+// 401 - missing/invalid API key or signature
 { "error": "Unauthorized access" }
+
+// 403 - an entity key reading another hotkey (a signer reading another hotkey gets "The signer may only read its own data")
+{ "error": "This API key may only read its own entity and subaccounts" }
 
 // 404 - hotkey not found
 { "error": "Miner ID 5GhDr3xy...abc not found" }
@@ -617,7 +672,7 @@ Perf ledgers are built based off realtime price data and are consumed in the sco
 
 `GET /perf-ledger/<minerid>`
 
-Returns the portfolio-level performance ledger for a single miner. Requires a valid API key.
+Returns the portfolio-level performance ledger for a single miner. Requires any valid API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)). The same applies to `/debt-ledger/<minerid>`, `/emissions-ledger/<minerid>`, `/penalty-ledger/<minerid>` and `/account-snapshots/<minerid>`.
 
 **Parameters:**
 - `minerid`: The miner's hotkey (SS58 address)
@@ -1008,7 +1063,7 @@ curl -H "Authorization: Bearer YOUR_API_KEY" \
 The orders endpoint provides a unified view of all orders for a miner, combining unfilled/cancelled limit orders with filled orders from positions.
 
 **Access Requirements:**
-- Requires **tier 100 API access**
+- A **tier 100 API key**, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data))
 
 ### Get All Orders
 
@@ -1139,6 +1194,7 @@ The entity management endpoints enable entity miners to register, create subacco
 **Access Requirements:**
 - All entity management endpoints require **tier 200 API access**
 - Standard API keys (tier 0-100) will receive a 403 Forbidden response
+- An entity's own key reads only its entity and subaccounts on the read endpoints (`GET /entity/<entity_hotkey>`, the subaccount dashboards and `/subaccounts/<synthetic_hotkey>/limits`, as on every [one-hotkey endpoint](#reading-one-hotkeys-data)); the entity hotkey's signature is accepted there too
 
 ### Key Concepts
 
@@ -1186,7 +1242,7 @@ curl -X POST http://localhost:48888/entity/register \
 
 `POST /request-api-key`
 
-Returns (or creates) the validator API key for a registered entity. This key grants tier 200 access and is used to authenticate the entity miner gateway's WebSocket connection. Calling this endpoint multiple times for the same entity hotkey returns the same key (idempotent).
+Returns (or creates) the validator API key for a registered entity. This key grants tier 200 access and is used to authenticate the entity miner gateway's WebSocket connection. On the [one-hotkey endpoints](#reading-one-hotkeys-data) it reads only the entity's own hotkey and subaccounts. Calling this endpoint multiple times for the same entity hotkey returns the same key (idempotent).
 
 **Authentication:** Coldkey signature (no existing API key required).
 
@@ -2727,7 +2783,7 @@ Missing or invalid API key.
   "error": "Your API key does not have access to tier 200 data"
 }
 ```
-API key does not have tier 200 access required for entity management.
+API key does not have tier 200 access required for entity management, or (`"This API key may only read its own entity and subaccounts"`) an entity's key reading another entity's data.
 
 **404 Not Found:**
 ```json
@@ -2842,7 +2898,7 @@ Every limit an order against this subaccount is sized against, in one call. This
 
 All USD figures are against the live `balance`, which is what the order path applies — **not** the static `account_size`. Per-pair caps come back resolved in `positional_leverage`, one multiplier per pair this subaccount may trade, from the same functions the order path applies. `tier_curve` and `tier` still say which [`GET /trade-pairs`](#get-allowed-trade-pairs) table they match — `pro_positional_leverage` on the pro curve, `standard_positional_leverage_by_tier` on the standard one, `subaccount_positional_leverage_by_tier` on the legacy one. A subaccount with no stored `leverage_tier` reports a negative `tier` (minus its legacy tier) and `/trade-pairs` publishes its rows under that key, so either source gives the same numbers.
 
-**Authentication:** API key required (same tier as the v2 dashboard). Unlike the HL limits endpoint this one is authenticated, because it reports entity collateral.
+**Authentication:** API key required (same tier as the v2 dashboard; an entity's key only for its own subaccounts), or the entity hotkey's signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)). Unlike the HL limits endpoint this one is authenticated, because it reports entity collateral.
 
 **Response:**
 ```json

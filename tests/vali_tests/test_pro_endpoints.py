@@ -487,7 +487,7 @@ class TestProSubaccountLimitsEndpoint(unittest.TestCase):
         self.server._miner_account_client = MagicMock()
         self.server._entity_collateral_client = MagicMock()
         # Auth is exercised elsewhere; these tests are about the payload.
-        self.server._get_access_error_response = lambda *a, **kw: None
+        self.server._authorize_hotkey_read = lambda *a, **kw: (None, True)
 
         self.server._entity_client.get_subaccount_dashboard.return_value = {"account_type": "pro"}
         self.server._miner_account_client.get_account.return_value = _pro_account()
@@ -854,6 +854,7 @@ class TestDashboardEndpointsProAccountSize(unittest.TestCase):
         self.pro = _add_pro(self.manager)
 
         server = object.__new__(ValidatorRestServer)
+        server.api_key_to_alias = {}  # no entity-scoped keys
         server._get_api_key_safe = MagicMock(return_value="key")
         server.is_valid_api_key = MagicMock(return_value=True)
         server.can_access_tier = MagicMock(return_value=True)
@@ -971,6 +972,7 @@ class TestDashboardEndpointsAutoPromotion(unittest.TestCase):
         _seed(self.challenge_period, self.in_challenge, bucket=MinerBucket.SUBACCOUNT_CHALLENGE)
 
         server = object.__new__(ValidatorRestServer)
+        server.api_key_to_alias = {}  # no entity-scoped keys
         server._get_api_key_safe = MagicMock(return_value="key")
         server.is_valid_api_key = MagicMock(return_value=True)
         server.can_access_tier = MagicMock(return_value=True)
