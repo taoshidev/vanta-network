@@ -677,7 +677,8 @@ Process a collateral deposit with encoded extrinsic data.
 **Request Body:**
 ```json
 {
-  "extrinsic": "0x1234567890abcdef..."
+  "extrinsic": "1234567890abcdef...",
+  "version": "3.2.0"
 }
 ```
 
@@ -690,7 +691,8 @@ Process a collateral deposit with encoded extrinsic data.
 ```
 
 **Parameters:**
-- `extrinsic_data` (string): Hex-encoded signed extrinsic for stake transfer
+- `extrinsic` (string, required): The signed stake-transfer extrinsic, hex-encoded without a `0x` prefix: an even number of hex digits (anything else, a `0x` prefix included, is a 400), at most 200,000 characters (a longer one is a 413)
+- `version` (string): The vanta-cli version; a missing or outdated one is rejected with a 400. A client other than vanta-cli, such as a permissionless entity miner's backend posting a deposit its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`. The deposit is authorized by the extrinsic's signature, whoever posts it
 
 ### Query Withdrawal
 
@@ -707,7 +709,7 @@ What a withdrawal would do, without doing it: the slash, the net amount and, for
 }
 ```
 
-`version` is the vanta-cli version; an outdated one is rejected with a 400. A client other than vanta-cli, such as a permissionless entity miner's backend posting a deposit its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`. The deposit is authorized by the extrinsic's signature, whoever posts it.
+`version` is the vanta-cli version; an outdated one is rejected with a 400.
 
 **Response (existing rules):**
 ```json
