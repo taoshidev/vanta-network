@@ -656,7 +656,7 @@ class ValiConfig:
     # Minimum tier required for subaccount dashboard subscriptions
     SUBACCOUNT_SUBSCRIPTION_TIER = 200
 
-    # A signed read of one hotkey's data (X-Vanta-Hotkey / X-Vanta-Timestamp / X-Vanta-Signature) is accepted
+    # A signed read of one hotkey's data (Vanta-Hotkey / Vanta-Timestamp / Vanta-Signature) is accepted
     # within this many ms of the validator's clock, either side
     HOTKEY_READ_SIGNATURE_WINDOW_MS = 60_000
 

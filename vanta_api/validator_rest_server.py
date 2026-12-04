@@ -450,7 +450,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         1. An API key (Authorization). A key whose alias is a registered entity hotkey reads only that
            entity and its subaccounts, live, whatever its tier. Any other key reads every hotkey at its
            tier, as before: tier_required to be let in, tier 100 for the live view.
-        2. A signature: X-Vanta-Hotkey (the signer's ss58), X-Vanta-Timestamp (ms) and X-Vanta-Signature
+        2. A signature: Vanta-Hotkey (the signer's ss58), Vanta-Timestamp (ms) and Vanta-Signature
            (hex), the signer's sr25519 signature over "{METHOD}|{path}|{timestamp}", within
            ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS of now. The signer must be the hotkey itself or the
            entity whose subaccount it is. A signed read is live.
@@ -497,14 +497,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 key_error = (jsonify({'error': f'Your API key does not have access to tier {tier_required} data'}),
                              HTTPStatus.FORBIDDEN)
 
-        signer = request.headers.get('X-Vanta-Hotkey')
-        signature_hex = request.headers.get('X-Vanta-Signature')
-        timestamp_raw = request.headers.get('X-Vanta-Timestamp')
+        signer = request.headers.get('Vanta-Hotkey')
+        signature_hex = request.headers.get('Vanta-Signature')
+        timestamp_raw = request.headers.get('Vanta-Timestamp')
         if not (signer or signature_hex or timestamp_raw):
             return key_error or (jsonify({'error': 'Unauthorized access'}), HTTPStatus.UNAUTHORIZED), False
 
         if not (signer and signature_hex and timestamp_raw):
-            signature_error = 'X-Vanta-Hotkey, X-Vanta-Timestamp and X-Vanta-Signature are all required'
+            signature_error = 'Vanta-Hotkey, Vanta-Timestamp and Vanta-Signature are all required'
         else:
             try:
                 timestamp = int(timestamp_raw)
@@ -512,7 +512,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             except ValueError:
                 timestamp, signature = None, None
             if timestamp is None:
-                signature_error = 'X-Vanta-Timestamp must be an integer (ms) and X-Vanta-Signature hex'
+                signature_error = 'Vanta-Timestamp must be an integer (ms) and Vanta-Signature hex'
             elif abs(TimeUtil.now_in_millis() - timestamp) > ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS:
                 signature_error = 'Signature timestamp is outside the accepted window'
             else:
