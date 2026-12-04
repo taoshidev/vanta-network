@@ -660,6 +660,9 @@ class ValiConfig:
     # within this many ms of the validator's clock, either side
     HOTKEY_READ_SIGNATURE_WINDOW_MS = 60_000
 
+    # Admin API keys: read every hotkey's data, never scoped to an entity
+    ADMIN_API_TIER = 500
+
     # Distributional statistics
     SOFTMAX_TEMPERATURE = 0.15
 

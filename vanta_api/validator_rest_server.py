@@ -447,9 +447,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         Two credentials are accepted, both as request headers; either one is enough:
 
-        1. An API key (Authorization). A key whose alias is a registered entity hotkey reads only that
-           entity and its subaccounts, live, whatever its tier. Any other key reads every hotkey at its
-           tier, as before: tier_required to be let in, tier 100 for the live view.
+        1. An API key (Authorization). An admin key (ValiConfig.ADMIN_API_TIER) reads every hotkey, live.
+           Below that, a key whose alias is a registered entity hotkey reads only that entity and its
+           subaccounts, live, whatever its tier. Any other key reads every hotkey at its tier, as
+           before: tier_required to be let in, tier 100 for the live view.
         2. A signature: Vanta-Hotkey (the signer's ss58), Vanta-Timestamp (ms) and Vanta-Signature
            (hex), the signer's sr25519 signature over "{METHOD}|{path}|{timestamp}", within
            ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS of now. The signer must be the hotkey itself or the
@@ -466,6 +467,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         key_error = None
         api_key = self._get_api_key_safe()
         if api_key is not None and self.is_valid_api_key(api_key):
+            # Admin keys see everything, whatever their alias
+            if self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+                return None, True
             alias = self.api_key_to_alias.get(api_key)
             # Entity keys are stored under the entity hotkey (/request-api-key); operator keys under
             # names, which are not ss58, so they never reach the entity lookup.

@@ -28,6 +28,8 @@ OTHER_ENTITY_SUB = f"{OTHER_ENTITY.ss58_address}_0"
 # key -> (alias, tier)
 KEYS = {
     "entity-key": (ENTITY.ss58_address, 200),
+    "admin-entity-alias": (ENTITY.ss58_address, 500),
+    "admin": ("taoshi-admin", 500),
     "operator-200": ("taoshi-dashboard", 200),
     "ss58-not-entity-200": (NOT_AN_ENTITY.ss58_address, 200),
     "tier-100": ("pro-user", 100),
@@ -224,6 +226,21 @@ class TestHotkeyReadAuth(unittest.TestCase):
         path = f"/miner/{MINER.ss58_address}"
         status, _ = self._get(path, key="entity-key", headers=self._signed(MINER, path))
         self.assertEqual(status, 200)
+
+    # ---------------------------------------------------------------- admin keys
+
+    def test_an_admin_key_reads_everything_live_even_under_an_entity_alias(self):
+        for key in ("admin", "admin-entity-alias"):
+            for path in (f"/entity/{OTHER_ENTITY.ss58_address}", f"/v2/entity/subaccount/{OTHER_ENTITY_SUB}",
+                         f"/miner/{MINER.ss58_address}", f"/perf-ledger/{MINER.ss58_address}"):
+                with self.subTest(key=key, path=path):
+                    self.assertEqual(self._get(path, key=key)[0], 200)
+            with self.subTest(key=key, path="positions"):
+                self.assertEqual(self._get(f"/miner-positions/{MINER.ss58_address}", key=key), (200, LIVE))
+
+    def test_an_admin_key_never_looks_up_an_entity(self):
+        self.server._entity_client.get_entity_data.side_effect = ConnectionError("down")
+        self.assertEqual(self._get(f"/miner/{MINER.ss58_address}", key="admin-entity-alias")[0], 200)
 
     # ---------------------------------------------------------------- other keys
 
