@@ -240,7 +240,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._journal_path = None if running_unit_tests else os.path.join(
             ValiBkpUtils.get_vali_dir(running_unit_tests), self.JOURNAL_FILE_NAME)
         if not running_unit_tests:
-            self._report_unfinished_operations()
+            # Rotate only once every unfinished transaction is reported, or one could move out unreported
+            if self._report_unfinished_operations():
+                self._rotate_journal()
             threading.Thread(target=self._monitor_chain_writes, daemon=True,
                              name="collateral_write_monitor").start()
 
@@ -334,9 +336,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
     _last_chain_success_ms: Optional[int] = None
     # How long a transaction waits for the one ahead of it before giving up, having sent nothing
     CHAIN_WRITE_LOCK_TIMEOUT_S = 240.0
-    # A transaction holding the lock this long is reported as stuck (matches the RPC chain-call timeout)
-    CHAIN_WRITE_STUCK_S = ValiConfig.RPC_CHAIN_CALL_TIMEOUT_S
-    CHAIN_WRITE_MONITOR_INTERVAL_S = 60.0
+    # A transaction holding the lock this long is reported as stuck; with the monitor's interval, the alert
+    # goes out before the transactions queued behind it start giving up
+    CHAIN_WRITE_STUCK_S = 180.0
+    CHAIN_WRITE_MONITOR_INTERVAL_S = 30.0
 
     @contextmanager
     def _chain_write(self, operation: str, hotkey: Optional[str] = None):
@@ -438,13 +441,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     continue
         return [record for record in last_by_op.values() if record.get("event") == "started"]
 
-    def _report_unfinished_operations(self) -> None:
+    def _report_unfinished_operations(self) -> bool:
         """At startup: alert on every transaction the previous process left without an outcome, then mark
-        it so it is reported once."""
+        it so it is reported once. False when the journal could not be checked."""
         try:
             unfinished = self._unfinished_operations()
             if not unfinished:
-                return
+                return True
             lines = [
                 f"- {r['operation']} for {r.get('hotkey')} started {TimeUtil.millis_to_formatted_date_str(r['time_ms'])} UTC"
                 f" (op {r['op_id']}, " + ", ".join(
@@ -456,8 +459,28 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 f"unknown; compare each with the chain (vault stake and contract balance):\n" + "\n".join(lines))
             for r in unfinished:
                 self._journal(r["op_id"], r["operation"], "abandoned", r.get("hotkey"))
+            return True
         except Exception as e:
             logger.error(f"Failed to check the collateral journal for unfinished transactions: {e}")
+            return False
+
+    JOURNAL_ROTATE_BYTES = 10 * 1024 * 1024
+    JOURNAL_KEEP_ROTATED = 3
+
+    def _rotate_journal(self) -> None:
+        """At startup, after the unfinished report: move a large journal aside, keeping the last few. Every
+        transaction in it has an outcome by then."""
+        path = getattr(self, "_journal_path", None)
+        try:
+            if not path or not os.path.exists(path) or os.path.getsize(path) < self.JOURNAL_ROTATE_BYTES:
+                return
+            for i in range(self.JOURNAL_KEEP_ROTATED - 1, 0, -1):
+                if os.path.exists(f"{path}.{i}"):
+                    os.replace(f"{path}.{i}", f"{path}.{i + 1}")
+            os.replace(path, f"{path}.1")
+            logger.info(f"Rotated the collateral journal to {path}.1")
+        except Exception as e:
+            logger.error(f"Failed to rotate the collateral journal: {e}")
 
     # Collateral node failover (--collateral.chain_endpoint)
     COLLATERAL_ENDPOINT_CHECK_INTERVAL_S = 60.0

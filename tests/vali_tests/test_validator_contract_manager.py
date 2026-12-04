@@ -947,6 +947,45 @@ class TestCollateralTransactionSafety(TestBase):
         m._report_unfinished_operations()
         m._slack_notifier.send_message.assert_called_once()
 
+    def test_large_journal_rotates_after_its_unfinished_transactions_are_reported(self):
+        import os
+        m = self._make_manager()
+        m.JOURNAL_ROTATE_BYTES = 1
+        m._journal("op-cut", "withdraw", "started", "5CUT", amount_theta=7.0)
+
+        self.assertTrue(m._report_unfinished_operations())
+        m._rotate_journal()
+        self.assertIn("op-cut", m._slack_notifier.send_message.call_args.args[0])
+        self.assertFalse(os.path.exists(m._journal_path))
+        self.assertTrue(os.path.exists(m._journal_path + ".1"))
+
+        # Older files shift down and the oldest beyond the limit is dropped
+        for i in range(m.JOURNAL_KEEP_ROTATED + 1):
+            m._journal(f"op-{i}", "deposit", "succeeded", self.HOTKEY)
+            m._rotate_journal()
+        rotated = sorted(p for p in os.listdir(self._tmp.name) if p.startswith("collateral_operations.jsonl."))
+        self.assertEqual(len(rotated), m.JOURNAL_KEEP_ROTATED)
+        with open(m._journal_path + ".1", encoding="utf-8") as f:
+            self.assertIn(f"op-{m.JOURNAL_KEEP_ROTATED}", f.read())
+
+    def test_small_journal_is_not_rotated(self):
+        import os
+        m = self._make_manager()
+        m._journal("op", "deposit", "succeeded", self.HOTKEY)
+        m._rotate_journal()
+        self.assertTrue(os.path.exists(m._journal_path))
+        self.assertFalse(os.path.exists(m._journal_path + ".1"))
+
+    def test_journal_that_cannot_be_checked_is_reported_as_such(self):
+        from unittest.mock import patch
+        m = self._make_manager()
+        with patch.object(m, "_unfinished_operations", side_effect=OSError("disk")):
+            self.assertFalse(m._report_unfinished_operations())
+
+    def test_stuck_alert_goes_out_before_waiters_give_up(self):
+        from vali_objects.contract.validator_contract_manager import ValidatorContractManager as V
+        self.assertLessEqual(V.CHAIN_WRITE_STUCK_S + V.CHAIN_WRITE_MONITOR_INTERVAL_S, V.CHAIN_WRITE_LOCK_TIMEOUT_S)
+
     def test_no_journal_in_unit_test_mode_without_a_path(self):
         m = self._make_manager()
         m._journal_path = None
