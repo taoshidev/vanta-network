@@ -124,11 +124,7 @@ class Signal(BaseModel):
         """Exactly one of leverage/value/quantity must be provided."""
         execution_type = values.get('execution_type')
         order_type = values.get('order_type')
-        # This runs before field parsing, so order_type is the raw input: an OrderType, or its string value when the
-        # signal comes from JSON (a signed PEM payload, or a miner's signal validated again on the validator).
-        # OrderType is a plain Enum, so the string never equals the member. ExecutionType is a str Enum and needs no help
-        is_flat = order_type == OrderType.FLAT or order_type == OrderType.FLAT.value
-        if execution_type in [ExecutionType.LIMIT_CANCEL, ExecutionType.FLAT_ALL] or is_flat:
+        if execution_type in [ExecutionType.LIMIT_CANCEL, ExecutionType.FLAT_ALL] or order_type == OrderType.FLAT:
             return values
 
         fields = ['leverage', 'value', 'quantity']
@@ -234,6 +230,24 @@ class Signal(BaseModel):
             if sl is not None and tp is not None and float(sl) == float(tp):
                 raise ValueError("stop_loss and take_profit must be unique")
 
+        return values
+
+    # Defined last so it runs first among the mode='before' validators (reverse definition order). Keep it last.
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_order_type(cls, values):
+        """Convert a string order_type to OrderType before the other validators compare it with the members.
+
+        These validators run before field parsing, so order_type is the raw input: an OrderType, or its string value
+        when the signal comes from JSON (a miner's signal validated again on the validator). OrderType is a plain
+        Enum, so the string never equals the member and the LONG/SHORT/FLAT rules would be skipped. A string that is
+        not an OrderType value is left as is for field parsing to refuse.
+        """
+        if isinstance(values, dict) and isinstance(values.get('order_type'), str):
+            try:
+                values['order_type'] = OrderType(values['order_type'])
+            except ValueError:
+                pass
         return values
 
     @staticmethod

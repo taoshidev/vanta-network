@@ -2,7 +2,9 @@
 Signal.validate_size_fields: exactly one of leverage, value or quantity, except for LIMIT_CANCEL, FLAT_ALL and FLAT
 orders, with BRACKET orders also taking bracket_pct (docs/signal_reference.md). The validator runs before pydantic
 parses the fields, so order_type reaches it either as an OrderType or as its string value: a trader's signed payload
-and a miner's signal validated again on the validator from JSON both carry the string. Both must give the same result.
+and a miner's signal validated again on the validator from JSON both carry the string. Both must give the same result,
+for the size rule and for the LONG/SHORT rules (size sign, stop_loss/take_profit side of the limit price), because
+Signal.normalize_order_type converts the string to the enum before any other validator runs.
 """
 import unittest
 
@@ -122,6 +124,57 @@ class TestSizeRulesUnchanged(unittest.TestCase):
             for order_type in ("FLAT", OrderType.FLAT):
                 with self.subTest(fields=fields, order_type=order_type):
                     self.assertEqual(_outcome(order_type=order_type, **fields), "accepted")
+
+
+class TestLongShortRulesGivenAsString(unittest.TestCase):
+    """The LONG/SHORT rules apply the same with the order type as the enum and as its string value."""
+
+    def test_a_short_size_is_made_negative(self):
+        for order_type in ("SHORT", OrderType.SHORT):
+            for field in SIZE_FIELDS:
+                with self.subTest(order_type=order_type, field=field):
+                    signal = _validate(order_type=order_type, **{field: 0.5})
+                    self.assertEqual(signal.order_type, OrderType.SHORT)
+                    self.assertEqual(getattr(signal, field), -0.5)
+
+    def test_a_long_with_a_negative_size_is_refused(self):
+        for order_type in ("LONG", OrderType.LONG):
+            for field in SIZE_FIELDS:
+                with self.subTest(order_type=order_type, field=field):
+                    with self.assertRaisesRegex(ValidationError, "must be positive for LONG"):
+                        _validate(order_type=order_type, **{field: -0.5})
+
+    def test_stop_loss_and_take_profit_on_the_wrong_side_are_refused(self):
+        limit = dict(execution_type="LIMIT", limit_price=100.0, leverage=0.1)
+        stop_limit = dict(execution_type="STOP_LIMIT", stop_price=99.0, limit_price=100.0, stop_condition="GTE",
+                          leverage=0.1)
+        cases = [
+            ("LONG", OrderType.LONG, limit, dict(stop_loss=110.0), "LONG LIMIT orders must satisfy"),
+            ("LONG", OrderType.LONG, limit, dict(take_profit=90.0), "LONG LIMIT orders must satisfy"),
+            ("SHORT", OrderType.SHORT, limit, dict(stop_loss=90.0), "SHORT LIMIT orders must satisfy"),
+            ("SHORT", OrderType.SHORT, limit, dict(take_profit=110.0), "SHORT LIMIT orders must satisfy"),
+            ("LONG", OrderType.LONG, stop_limit, dict(stop_loss=110.0), "LONG STOP_LIMIT orders must satisfy"),
+            ("SHORT", OrderType.SHORT, stop_limit, dict(stop_loss=90.0), "SHORT STOP_LIMIT orders must satisfy"),
+        ]
+        for as_string, as_enum, base, prices, error in cases:
+            for order_type in (as_string, as_enum):
+                with self.subTest(order_type=order_type, base=base["execution_type"], prices=prices):
+                    with self.assertRaisesRegex(ValidationError, error):
+                        _validate(order_type=order_type, **base, **prices)
+
+    def test_stop_loss_and_take_profit_on_the_right_side_are_accepted(self):
+        for order_type, prices in (("LONG", dict(stop_loss=90.0, take_profit=110.0)),
+                                   ("SHORT", dict(stop_loss=110.0, take_profit=90.0))):
+            with self.subTest(order_type=order_type):
+                signal = _validate(order_type=order_type, execution_type="LIMIT", limit_price=100.0, leverage=0.1,
+                                   **prices)
+                self.assertEqual(signal.order_type, OrderType[order_type])
+
+    def test_an_unknown_order_type_string_is_still_refused(self):
+        for order_type in ("BUY", "long", ""):
+            with self.subTest(order_type=order_type):
+                with self.assertRaises(ValidationError):
+                    _validate(order_type=order_type, leverage=0.1)
 
 
 if __name__ == "__main__":
