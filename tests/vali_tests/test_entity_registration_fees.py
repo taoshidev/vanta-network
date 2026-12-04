@@ -214,7 +214,7 @@ class TestEntityRegistrationFees(TestBase):
                 self._eliminated({"hotkey": ENTITY, "reason": reason})
                 success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
                 self.assertFalse(success)
-                self.assertIn("has been eliminated", message)
+                self.assertIn(f"{ENTITY} has been eliminated", message)
                 self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
                 self.contract.get_miner_collateral_balance.assert_not_called()
                 self.contract.slash_miner_collateral.assert_not_called()
@@ -238,6 +238,7 @@ class TestEntityRegistrationFees(TestBase):
                 self.contract.slash_miner_collateral.assert_not_called()
                 self.collateral.offset_collateral_cache.assert_not_called()
                 self.assertNotIn(ENTITY, self.m.entities)
+                self.assertNotIn(ENTITY, self.m._registrations_in_progress)
 
     def test_a_hotkey_that_is_not_eliminated_registers_the_pem_role(self):
         self._eliminated(None)

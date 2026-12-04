@@ -437,8 +437,8 @@ class EntityManager(ValidatorBroadcastBase):
 
         # Validators refuse the orders an eliminated relay sends (an elimination leaves the role in place), so the
         # role is not sold to one. Refused when the eliminations can't be read, before any fee is taken. An entity
-        # that already holds the role skips it, so a retry of a registration that went through still answers
-        # "already registered" below
+        # that already holds the role skips it, so a retry of a registration that went through gets the "already
+        # registered" refusal below rather than a lookup failure
         existing_roles = getattr(self.entities.get(entity_hotkey), "roles", None) or []
         if is_pem and role not in existing_roles:
             try:
