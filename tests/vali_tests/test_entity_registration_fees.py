@@ -214,7 +214,10 @@ class TestEntityRegistrationFees(TestBase):
                 self._eliminated({"hotkey": ENTITY, "reason": reason})
                 success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
                 self.assertFalse(success)
-                self.assertIn(f"{ENTITY} has been eliminated", message)
+                # Names the reason and the remedies that exist: another hotkey, or the team for a revert
+                self.assertIn(f"{ENTITY} has been eliminated ({reason})", message)
+                self.assertIn("a hotkey that has not been eliminated", message)
+                self.assertIn("contact the team if you believe the elimination is in error", message)
                 self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
                 self.contract.get_miner_collateral_balance.assert_not_called()
                 self.contract.slash_miner_collateral.assert_not_called()
@@ -244,8 +247,12 @@ class TestEntityRegistrationFees(TestBase):
         self._eliminated(None)
         # Read before the hotkey is reserved, so a slow lookup holds no registration slot
         reserved_during_lookup = []
-        self.m._elimination_client.get_elimination.side_effect = lambda hk: (
-            reserved_during_lookup.append(hk in self.m._registrations_in_progress))
+
+        def not_eliminated(hotkey):
+            reserved_during_lookup.append(hotkey in self.m._registrations_in_progress)
+            return None
+
+        self.m._elimination_client.get_elimination.side_effect = not_eliminated
         success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
         self.assertTrue(success, message)
         self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
