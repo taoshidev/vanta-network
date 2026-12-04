@@ -45,16 +45,6 @@ python tests/run_vali_testing_suite.py
 python tests/run_vali_testing_suite.py test_positions.py
 ```
 
-### Miner Dashboard (React/TypeScript)
-```bash
-cd miner_objects/miner_dashboard
-npm install
-npm run dev      # Development server
-npm run build    # TypeScript compilation + Vite build
-npm run lint     # ESLint
-npm run preview  # Preview production build
-```
-
 ## Architecture Overview
 
 ### Core Network Components
@@ -81,7 +71,6 @@ npm run preview  # Preview production build
   - `metagraph/` - Metagraph management and caching
   - Utilities: cache_controller, slack_notifier, error_utils
 - **`miner_objects/`** - Miner tooling
-  - `miner_dashboard/` - React/TypeScript dashboard for monitoring
   - `prop_net_order_placer.py` - Order placement utilities
   - `position_inspector.py` - Position analysis tools
 - **`entity_management/`** - Entity miners: entity registration, subaccount creation, bucket promotion, and payout calculation

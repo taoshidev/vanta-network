@@ -165,7 +165,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             # Set up metagraph BEFORE creating miner
@@ -190,7 +189,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 116
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             # Set up metagraph before creating miner
@@ -223,7 +221,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             # Set up metagraph with full neuron data (includes stake)
@@ -242,7 +239,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             # Set empty metagraph (miner not registered)
@@ -259,7 +255,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -278,7 +273,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -297,7 +291,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = True  # Enable position inspector (thread will start)
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -328,7 +321,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -344,24 +336,6 @@ class TestMinerIntegration(TestBase):
             # Verify thread pool is created
             self.assertIsNotNone(miner.prop_net_order_placer.executor)
 
-    def test_miner_initialization_dashboard_skipped(self):
-        """Test that dashboard is skipped in test mode"""
-        with patch('neurons.miner.Miner.get_config') as mock_get_config:
-            mock_config = MagicMock()
-            mock_config.netuid = 8
-            mock_config.full_path = tempfile.mkdtemp()
-            mock_config.run_position_inspector = False
-            mock_config.start_dashboard = True  # Request dashboard
-            mock_get_config.return_value = mock_config
-
-            self._setup_metagraph_for_test()
-
-            miner = Miner(running_unit_tests=True)
-
-            # Dashboard should be None in test mode
-            self.assertIsNone(miner.dashboard)
-            self.assertIsNone(miner.dashboard_api_thread)
-
     # ============================================================
     # SIGNAL PROCESSING TESTS
     # ============================================================
@@ -373,7 +347,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -405,7 +378,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -430,7 +402,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -464,7 +435,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -501,7 +471,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -549,7 +518,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -582,7 +550,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -607,7 +574,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             # Set up metagraph before creating miner
@@ -653,7 +619,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -705,7 +670,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -763,7 +727,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -793,7 +756,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -845,7 +807,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -885,7 +846,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -905,7 +865,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -928,7 +887,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -962,7 +920,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -1006,7 +963,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -1047,7 +1003,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -1090,7 +1045,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -1135,7 +1089,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_get_config.return_value = mock_config
 
             self._setup_metagraph_for_test()
@@ -1180,7 +1133,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_config.write_failed_signal_logs = False  # Don't write failed signals
             mock_get_config.return_value = mock_config
 
@@ -1228,7 +1180,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_config.write_failed_signal_logs = False
             mock_get_config.return_value = mock_config
 
@@ -1278,7 +1229,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_config.write_failed_signal_logs = False
             mock_get_config.return_value = mock_config
 
@@ -1323,7 +1273,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_config.write_failed_signal_logs = False
             mock_get_config.return_value = mock_config
 
@@ -1366,7 +1315,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_config.write_failed_signal_logs = True  # Enable failed signal logging
             mock_get_config.return_value = mock_config
 
@@ -1414,7 +1362,6 @@ class TestMinerIntegration(TestBase):
             mock_config.netuid = 8
             mock_config.full_path = tempfile.mkdtemp()
             mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
             mock_config.write_failed_signal_logs = True
             mock_get_config.return_value = mock_config
 
@@ -1452,65 +1399,6 @@ class TestMinerIntegration(TestBase):
                 self.assertIn('signal_data', data)
                 self.assertIn('order_json', data)
                 self.assertIn('processing_timestamp', data)
-
-    # ============================================================
-    # DASHBOARD TESTS
-    # ============================================================
-
-    @patch('neurons.miner.subprocess.run')
-    def test_start_dashboard_npm_detected(self, mock_subprocess_run):
-        """Test dashboard starts with npm when detected"""
-        with patch('neurons.miner.Miner.get_config') as mock_get_config:
-            mock_config = MagicMock()
-            mock_config.netuid = 8
-            mock_config.full_path = tempfile.mkdtemp()
-            mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
-            mock_get_config.return_value = mock_config
-
-            self._setup_metagraph_for_test()
-
-            miner = Miner(running_unit_tests=True)
-
-            # Mock npm detection
-            def subprocess_side_effect(*args, **kwargs):
-                if args[0] == ['which', 'npm']:
-                    mock_result = MagicMock()
-                    mock_result.returncode = 0
-                    return mock_result
-                elif args[0] == ['npm', 'install']:
-                    mock_result = MagicMock()
-                    mock_result.returncode = 0
-                    return mock_result
-                return MagicMock(returncode=1)
-
-            mock_subprocess_run.side_effect = subprocess_side_effect
-
-            # In production mode, this would start dashboard
-            # In test mode, we just verify the mock works
-            self.assertTrue(True)  # Placeholder for more detailed testing
-
-    @patch('neurons.miner.subprocess.run')
-    def test_start_dashboard_no_package_manager(self, mock_subprocess_run):
-        """Test dashboard handles no package manager found"""
-        with patch('neurons.miner.Miner.get_config') as mock_get_config:
-            mock_config = MagicMock()
-            mock_config.netuid = 8
-            mock_config.full_path = tempfile.mkdtemp()
-            mock_config.run_position_inspector = False
-            mock_config.start_dashboard = False
-            mock_get_config.return_value = mock_config
-
-            self._setup_metagraph_for_test()
-
-            miner = Miner(running_unit_tests=True)
-
-            # Mock no package manager found
-            mock_subprocess_run.return_value = MagicMock(returncode=1)
-
-            # This would log an error in production
-            # In test mode, dashboard is skipped
-            self.assertIsNone(miner.dashboard)
 
 
 if __name__ == '__main__':

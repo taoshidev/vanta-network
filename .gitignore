@@ -192,9 +192,6 @@ tests/validation/plagiarism/
 # Migration tracking
 runnable/migrations/migrations_completed.txt
 
-# Miner build files
-miner_objects/miner_dashboard/*.tsbuildinfo
-
 # macOS files
 .DS_Store
 
