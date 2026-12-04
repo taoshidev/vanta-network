@@ -6,7 +6,7 @@ Covers:
 - Entitlement detection from subscribe status replies, reconnect spacing
 - PriceSource.apply_nasdaq_fmv_rule: quotes replace FMV (within 8s for a single price, any quote in a window)
 - Equities events, the limit/stop trigger window and get_quote through LivePriceFetcher
-- Equities sessions (pre/regular/post/closed) and Nasdaq Basic trades kept for pre-market/after-hours
+- Equities sessions (pre/regular/post/night/closed) and Nasdaq Basic trades kept for pre-market/after-hours/night
 """
 import asyncio
 import json
@@ -391,6 +391,53 @@ class TestEquitySession(unittest.TestCase):
     def test_holiday_and_weekend_closed(self):
         self.assertEqual(self.session(2026, 11, 26, 6, 0), 'closed')  # Thanksgiving
         self.assertEqual(self.session(2026, 10, 3, 6, 0), 'closed')   # Saturday
+
+    def test_night_session_sunday_to_thursday(self):
+        # 2026-12-06 is the Sunday of the first night session
+        self.assertEqual(self.session(2026, 12, 6, 20, 59), 'closed')
+        self.assertEqual(self.session(2026, 12, 6, 21, 0), 'night')
+        self.assertEqual(self.session(2026, 12, 6, 23, 59), 'night')
+        self.assertEqual(self.session(2026, 12, 7, 0, 0), 'night')
+        self.assertEqual(self.session(2026, 12, 7, 3, 59), 'night')
+        self.assertEqual(self.session(2026, 12, 7, 4, 0), 'pre')
+        self.assertEqual(self.session(2026, 12, 7, 19, 59), 'post')
+        # 20:00-21:00 is the nightly pause
+        self.assertEqual(self.session(2026, 12, 7, 20, 0), 'closed')
+        self.assertEqual(self.session(2026, 12, 7, 20, 59), 'closed')
+        self.assertEqual(self.session(2026, 12, 7, 21, 0), 'night')
+        self.assertEqual(self.session(2026, 12, 10, 22, 0), 'night')  # Thursday night, before Friday
+
+    def test_no_night_session_before_a_closed_day(self):
+        self.assertEqual(self.session(2026, 12, 11, 21, 0), 'closed')  # Friday night
+        self.assertEqual(self.session(2026, 12, 12, 2, 0), 'closed')   # Saturday morning
+        self.assertEqual(self.session(2026, 12, 12, 22, 0), 'closed')  # Saturday night
+        # Christmas Eve (13:00 close): Christmas Day doesn't trade, so no night session
+        self.assertEqual(self.session(2026, 12, 24, 21, 0), 'closed')
+        self.assertEqual(self.session(2026, 12, 25, 2, 0), 'closed')
+        # Sunday night before Independence Day observed on Monday 2027-07-05
+        self.assertEqual(self.session(2027, 7, 4, 21, 0), 'closed')
+        self.assertEqual(self.session(2027, 7, 5, 2, 0), 'closed')
+
+    def test_no_night_session_before_start(self):
+        # Thursday 2026-12-03, before NASDAQ_NIGHT_SESSION_START_MS
+        self.assertEqual(self.session(2026, 12, 3, 21, 0), 'closed')
+        self.assertEqual(self.session(2026, 12, 4, 2, 0), 'closed')
+        with mock.patch.object(ValiConfig, 'NASDAQ_NIGHT_SESSION_START_MS', None):
+            self.assertEqual(self.session(2026, 12, 7, 21, 0), 'closed')
+            self.assertEqual(self.session(2026, 12, 8, 2, 0), 'closed')
+
+    def test_night_session_bounds(self):
+        bounds = self.calendar.get_equity_session_bounds
+        self.assertEqual(bounds(TradePair.AAPL, et_ms(2026, 12, 7, 20, 30)),
+                         ('closed', et_ms(2026, 12, 7, 20, 0), et_ms(2026, 12, 7, 21, 0)))
+        self.assertEqual(bounds(TradePair.AAPL, et_ms(2026, 12, 7, 22, 0)),
+                         ('night', et_ms(2026, 12, 7, 21, 0), et_ms(2026, 12, 8, 0, 0)))
+        self.assertEqual(bounds(TradePair.AAPL, et_ms(2026, 12, 8, 1, 0)),
+                         ('night', et_ms(2026, 12, 8, 0, 0), et_ms(2026, 12, 8, 4, 0)))
+        self.assertEqual(bounds(TradePair.AAPL, et_ms(2026, 12, 6, 12, 0)),
+                         ('closed', et_ms(2026, 12, 6, 0, 0), et_ms(2026, 12, 6, 21, 0)))
+        self.assertEqual(bounds(TradePair.AAPL, et_ms(2026, 12, 11, 21, 0)),
+                         ('closed', et_ms(2026, 12, 11, 20, 0), et_ms(2026, 12, 12, 0, 0)))
 
     def test_bounds_span_the_session(self):
         session, start_ms, end_ms = self.calendar.get_equity_session_bounds(TradePair.AAPL, et_ms(2026, 10, 1, 17, 0))
