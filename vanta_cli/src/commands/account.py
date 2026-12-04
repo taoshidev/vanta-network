@@ -192,7 +192,7 @@ def open_account(
         console.print("[dim]Until the drawdown tiers start, the leverage tier sets the collateral percentage.[/dim]")
     elif (quote.get("miner_share") or 1) < 1:
         console.print(f"You are paid {quote['miner_share']:.0%} of every payout; the other "
-                      f"{1 - quote['miner_share']:.0%} is burned.")
+                      f"{1 - quote['miner_share']:.0%} goes to the other miners.")
     for tier, terms in quote["tiers"].items():
         if not terms.get("can_open"):
             console.print(f"[red]{tier}: {escape(terms.get('reason') or 'cannot open')}[/red]")

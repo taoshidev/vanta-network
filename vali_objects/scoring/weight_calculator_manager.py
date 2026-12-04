@@ -556,22 +556,13 @@ class WeightCalculatorManager(CacheController):
                 f"(${projected_usd_available / days_until_target:.2f}/day)"
             )
 
-        # A standard miner paid a share of its payouts is weighted on its full payout, so everyone else gets what they
-        # would if it were paid in full; the part of its weight it is not paid goes to the burn address at the end. The
-        # figures logged above are what each miner is paid.
-        withheld_shares = {hotkey: share for hotkey, share in miner_shares.items() if share < 1.0}
-        weighted_payouts_usd = {hotkey: remaining / withheld_shares.get(hotkey, 1.0)
-                                for hotkey, remaining in miner_remaining_payouts_usd.items()}
-        total_weighted_payout_usd = sum(weighted_payouts_usd.values())
-
-        if total_weighted_payout_usd > 0:
-            DebtBasedScoring.log_projections(self._metagraph_client, days_until_target, verbose,
-                                             total_weighted_payout_usd)
+        if total_remaining_payout_usd > 0:
+            DebtBasedScoring.log_projections(self._metagraph_client, days_until_target, verbose, total_remaining_payout_usd)
 
         # Spread remaining payouts over days until target
         miner_daily_target_payouts_usd = {
             hotkey: remaining / days_until_target
-            for hotkey, remaining in weighted_payouts_usd.items()
+            for hotkey, remaining in miner_remaining_payouts_usd.items()
         }
         projected_daily_usd = projected_usd_available / days_until_target
 
@@ -589,10 +580,9 @@ class WeightCalculatorManager(CacheController):
             owed_usd = sum(p.payout_penalized for p in payouts if p.start_ms >= owed_since_ms)
             paid_usd = sum(cp.chunk_emissions_usd for cp in emissions_checkpoints
                            if cp.chunk_start_ms >= owed_since_ms + MS_IN_WEEK)
-            still_owed_usd = max(0.0, owed_usd - paid_usd) / withheld_shares.get(hotkey, 1.0)
-            capped_targets[hotkey] = still_owed_usd / days_until_target
+            capped_targets[hotkey] = max(0.0, owed_usd - paid_usd) / days_until_target
         # Whether the week's emissions cover everything owed decides the cap for the whole week
-        emissions_cover_owed = projected_daily_usd > 0 and projected_daily_usd * 7 >= total_weighted_payout_usd
+        emissions_cover_owed = projected_daily_usd > 0 and projected_daily_usd * 7 >= total_remaining_payout_usd
         cap_applied = emissions_cover_owed and any(hotkey in miner_daily_target_payouts_usd for hotkey in standard_miners)
 
         # Normalize daily payouts against projected daily emissions to get raw weights
@@ -642,10 +632,6 @@ class WeightCalculatorManager(CacheController):
             is_testnet=not self.is_mainnet,
             verbose=verbose
         )
-        if withheld_shares:
-            checkpoint_results = DebtBasedScoring._burn_withheld_shares(
-                checkpoint_results, withheld_shares,
-                DebtBasedScoring._get_burn_address_hotkey(self._metagraph_client, not self.is_mainnet))
 
         logger.info(f"Debt-based scoring results: [{checkpoint_results}]")
 

@@ -120,7 +120,7 @@ class TestAccountOpenCommand(unittest.TestCase):
                             sort_keys=True).encode("utf-8")
         self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
         text = _text(result)
-        self.assertIn("You are paid 80% of every payout; the other 20% is burned", text)
+        self.assertIn("You are paid 80% of every payout; the other 20% goes to the other miners", text)
         self.assertIn("Paid to you", text)
 
     def test_the_quote_shows_each_sizes_deposit(self):
