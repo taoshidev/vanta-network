@@ -727,6 +727,13 @@ class EliminationManager(CacheController):
 
         candidate_hotkeys = set()
         candidate_hotkeys.update(self._challenge_period_client.get_hotkeys_by_bucket(active_buckets))
+        # Open standard accounts, each holding an account slot. A miner enters a stage with its first order, so an
+        # account that never traded is in none and is added here
+        standard_accounts = {
+            hotkey: record for hotkey, record in self._miner_account_client.get_standard_accounts().items()
+            if not record.is_closed}
+        staged_hotkeys = set(self._challenge_period_client.get_all_miner_hotkeys())
+        candidate_hotkeys.update(hotkey for hotkey in standard_accounts if hotkey not in staged_hotkeys)
 
         if not candidate_hotkeys:
             return set()
@@ -734,6 +741,12 @@ class EliminationManager(CacheController):
         hotkey_to_positions = self._position_client.get_positions_for_hotkeys(
             list(candidate_hotkeys), only_open_positions=False
         )
+        # A move to a new stage archives a standard account's positions, so one with no live order is read with them
+        no_live_order = {hotkey for hotkey, positions in hotkey_to_positions.items()
+                         if hotkey in standard_accounts and not PositionUtils.flatten_orders(positions)}
+        if no_live_order:
+            hotkey_to_positions.update(self._position_client.get_positions_for_hotkeys(
+                list(no_live_order), archived_positions=True))
 
         idle_threshold_ms = ValiConfig.IDLE_MINER_MAXIMUM_MS
         near_idle_threshold_ms = idle_threshold_ms * 0.98
@@ -747,6 +760,12 @@ class EliminationManager(CacheController):
 
             orders = PositionUtils.flatten_orders(positions)
             last_order_ms = max(orders, key=lambda o: o.processed_ms).processed_ms if orders else None
+            if hotkey in no_live_order and (orders or hotkey not in staged_hotkeys):
+                # A standard account counts from its last archived order, or from its opening if it never traded; an
+                # admin reopening restarts the count. One in a stage with no order at all (an admin reset deletes
+                # them) is left alone, as any miner without orders
+                record = standard_accounts[hotkey]
+                last_order_ms = max(last_order_ms or 0, record.opened_at_ms, record.reopened_at_ms or 0)
 
             if last_order_ms is not None and (now_ms - last_order_ms) > idle_threshold_ms:
                 idle_hotkeys[hotkey] = last_order_ms

@@ -132,6 +132,21 @@ class TestWeeklySettlementsWithTheGrowMultiplier(TestBase):
                                                                    end_time_ms=WEEK + MS_IN_WEEK, payout_scale=GROW_SCALE)
         self.assertEqual(payouts(settlements), [(WEEK, 90.0, 90.0)])
 
+    def test_the_miner_is_paid_its_share_of_every_weeks_payout_in_every_bucket(self):
+        for ledger in (debt_ledger([MinerBucket.SUBACCOUNT_FUNDED] * 42), debt_ledger([GROW] * 42),
+                       debt_ledger([PRO] * 42), debt_ledger([GROW, GROW] + [PRO] * 40)):
+            with self.subTest(buckets=sorted({cp.challenge_period_status for cp in ledger.checkpoints})):
+                full = self._settle(ledger, GROW_SCALE)
+                shared = DebtBasedScoring.generate_weekly_settlements(
+                    self.THREE_WEEKS, perf_ledger(), ledger, start_time_ms=WEEK, end_time_ms=self.END,
+                    payout_scale=GROW_SCALE, miner_share=0.8)
+                self.assertTrue(any(s.payout_penalized for s in full))
+                self.assertEqual(payouts(shared), [(s.start_ms, round(s.payout_raw * 0.8, 6),
+                                                    round(s.payout_penalized * 0.8, 6)) for s in full])
+                # The trading figures are the account's own, whatever it is paid
+                self.assertEqual([(s.balance, s.unrealized_pnl) for s in shared],
+                                 [(s.balance, s.unrealized_pnl) for s in full])
+
     def test_fees_and_penalties_still_apply_inside_a_stretch(self):
         grow = debt_ledger([GROW] * 14)
         grow.checkpoints[1].total_penalty = 0.5  # the window Monday 12:00 to Tuesday 00:00
@@ -145,11 +160,23 @@ class TestWeeklySettlementsWithTheGrowMultiplier(TestBase):
 class TestPayoutSettlementsWithSettledSegments(TestBase):
     """generate_payout_settlements pays what an earlier account settled at a switch in the week it was earned."""
 
-    def _generate(self, pos=None, perf=None, ledger=None, scales=None, segments=None, hotkey=HOTKEY):
+    def _generate(self, pos=None, perf=None, ledger=None, scales=None, segments=None, hotkey=HOTKEY, shares=None):
         return DebtBasedScoring.generate_payout_settlements(
             [hotkey], {hotkey: pos} if pos else {}, {hotkey: perf} if perf else {}, {hotkey: ledger} if ledger else {},
             start_time_ms=WEEK, end_time_ms=WEEK + 2 * MS_IN_WEEK + HOUR, payout_scales=scales,
-            settled_segments=segments)[hotkey]
+            settled_segments=segments, miner_shares=shares)[hotkey]
+
+    def test_a_miner_share_cuts_what_is_earned_but_not_what_a_switch_already_settled(self):
+        pos = positions(order(WEEK + MS_IN_WEEK + 6 * HOUR, 40.0))
+        ledger = debt_ledger([GROW] * 28)
+        # The segment was settled at the switch at the account's share already
+        segments = {HOTKEY: [settled(WEEK, 16.0)]}
+        settlements = self._generate(pos, perf_ledger(), ledger, {HOTKEY: GROW_SCALE}, segments, shares={HOTKEY: 0.8})
+        # 40 x 0.6 = 24 earned, 80% of it paid
+        self.assertEqual(payouts(settlements), [(WEEK, 16.0, 16.0), (WEEK + MS_IN_WEEK, 19.2, 19.2)])
+        # Without a share the account is paid in full, as every account opened before the tiers
+        self.assertEqual(payouts(self._generate(pos, perf_ledger(), ledger, {HOTKEY: GROW_SCALE})),
+                         [(WEEK + MS_IN_WEEK, 24.0, 24.0)])
 
     def test_an_account_wiped_by_a_switch_still_pays_what_it_settled(self):
         segments = {HOTKEY: [settled(WEEK, 80.0, 100.0), settled(WEEK + MS_IN_WEEK, 30.0)]}
@@ -303,6 +330,21 @@ class TestSettlingAtTheSwitch(TestBase):
         self.assertTrue(moved, message)
         self.assertEqual(self._pinned(), [(self.week_start, GROW.value, 90.0, 90.0, GROW_SCALE)])
 
+    def test_a_week_is_settled_at_the_accounts_miner_share(self):
+        self.records[HOTKEY] = record(pro_account_size=PRO_SIZE, miner_share=0.8)
+        self._leave_the_transition()
+        self.assertEqual(self._pinned(), [(self.last_week, TRANSITION.value, 80.0, 80.0, 1.0),
+                                          (self.week_start, TRANSITION.value, 40.0, 40.0, 1.0)])
+        # Too young for a checkpoint: settled on its positions, at the same share
+        self.settle.reset_mock()
+        self.manager._debt_ledger_client.get_ledger.return_value = None
+        self.manager._position_client.get_positions_for_one_hotkey.return_value = positions(
+            order(NOW_MS - 5 * HOUR, 100.0), order(NOW_MS - 2 * HOUR, 50.0))
+        self.records[HOTKEY] = record(pro_account_size=PRO_SIZE, miner_share=0.8)
+        self.manager.set_miner_bucket(HOTKEY, TRANSITION, NOW_MS - 10 * ValiConfig.DAILY_MS)
+        self.manager.promote_hotkeys({HOTKEY: TRANSITION}, NOW_MS)
+        self.assertEqual(self._pinned(), [(self.week_start, TRANSITION.value, 120.0, 120.0, 1.0)])
+
     def test_a_settlement_that_fails_holds_the_switch_for_a_retry(self):
         for failure in ("raises", "not written"):
             with self.subTest(failure=failure):
@@ -368,24 +410,27 @@ class TestWeightCalculatorInputs(TestBase):
         calculator._miner_account_client = MagicMock()
         calculator._debt_ledger_client = MagicMock()
         calculator._miner_account_client.get_standard_accounts.return_value = {
-            HOTKEY: record(pro_account_size=PRO_SIZE), "other": record()}
+            HOTKEY: record(pro_account_size=PRO_SIZE, miner_share=0.8), "other": record()}
         calculator._debt_ledger_client.get_all_settled_segments.return_value = {
             HOTKEY: [settled(WEEK, 10.0)], "other": [settled(WEEK, 5.0)]}
         calculator._debt_ledger_client.get_sealed_weeks_for.return_value = {HOTKEY: {WEEK: "sealed"}}
-        scales, segments, sealed = calculator._standard_miner_payout_inputs([HOTKEY, LEGACY])
+        scales, segments, sealed, shares = calculator._standard_miner_payout_inputs([HOTKEY, LEGACY])
         self.assertAlmostEqual(scales[HOTKEY], GROW_SCALE)
         self.assertEqual(set(scales), {HOTKEY})
         self.assertEqual(segments, {HOTKEY: [settled(WEEK, 10.0)]})
         self.assertEqual(sealed, {HOTKEY: {WEEK: "sealed"}})
+        self.assertEqual(shares, {HOTKEY: 0.8})
         calculator._debt_ledger_client.get_all_settled_segments.assert_called_once_with()
         calculator._debt_ledger_client.get_sealed_weeks_for.assert_called_once_with([HOTKEY])
-        # Before the pro size is granted the multiplier is 1, and with no standard miner paid nothing is fetched
+        # Before the pro size is granted the multiplier is 1, a record from before the tiers is paid in full, and with
+        # no standard miner paid nothing is fetched
         calculator._miner_account_client.get_standard_accounts.return_value = {HOTKEY: record()}
         calculator._debt_ledger_client.get_all_settled_segments.return_value = {}
         calculator._debt_ledger_client.get_sealed_weeks_for.return_value = {}
-        self.assertEqual(calculator._standard_miner_payout_inputs([HOTKEY]), ({HOTKEY: 1.0}, {HOTKEY: []}, {HOTKEY: {}}))
+        self.assertEqual(calculator._standard_miner_payout_inputs([HOTKEY]),
+                         ({HOTKEY: 1.0}, {HOTKEY: []}, {HOTKEY: {}}, {HOTKEY: 1.0}))
         calculator._debt_ledger_client.reset_mock()
-        self.assertEqual(calculator._standard_miner_payout_inputs([LEGACY]), ({}, {}, {}))
+        self.assertEqual(calculator._standard_miner_payout_inputs([LEGACY]), ({}, {}, {}, {}))
         calculator._debt_ledger_client.get_all_settled_segments.assert_not_called()
         calculator._debt_ledger_client.get_sealed_weeks_for.assert_not_called()
 

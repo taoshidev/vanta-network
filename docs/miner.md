@@ -45,7 +45,7 @@ A long position is a bet that the trade pair will increase, while a short positi
    of size .25x leverage to reduce the size of the position. LONG and SHORT signals can be thought of working in opposite
    directions in this way.
 9. Miners that have passed the challenge period will be eliminated for exceeding a 5% intraday drawdown (measured from the day-open equity) or an 8% EOD drawdown (measured from the highest-ever end-of-day equity). Miners in the main competition are no longer demoted on rank: there is no probation.
-10. Miners are eliminated for inactivity: if a miner in the challenge period or the main competition, or a standard account in any stage, goes **60 days** without submitting a single order, it is eliminated with reason `INACTIVE`. This is checked continuously alongside the other elimination checks.
+10. Miners are eliminated for inactivity: if a miner in the challenge period or the main competition, or a standard account in any stage, goes **60 days** without submitting a single order, it is eliminated with reason `INACTIVE`; a standard account that has not placed an order yet counts from its opening. This is checked continuously alongside the other elimination checks.
 11. A miner can have a maximum of 1 open position per trade pair. No limit on the number of closed positions.
 12. Each asset class has its own trading hours, and which order types are accepted and filled depends on the session. See [Market Hours and Order Types](#market-hours-and-order-types). Market orders sent while their market is closed are rejected.
 13. A miner's order will be ignored if they are rate limited (maliciously sending too many requests)
@@ -54,45 +54,56 @@ A long position is a bet that the trade pair will increase, while a short positi
 
 ## Standard Account Track
 
-A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standard account track: the same stages and leverage tables as a standard entity subaccount, with the drawdown limits below, under the miner's own hotkey.
+A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standard account track: the same stages and leverage tables as a standard entity subaccount, with the drawdown limits of the drawdown tier it opens with until the pro challenge, under the miner's own hotkey.
 
 ### Opening the account
 
 1. Register the hotkey on the subnet and deposit collateral (`vanta collateral deposit`). No asset class is selected: a standard account trades all markets (the `all_markets` asset class), and the opening sets it whatever was selected before.
-2. Open the account with `vanta account open --tier N` (tier 1 Base, 2 Boost I, 3 Boost II). The request is signed by your coldkey and processed by the mothership validator, which broadcasts the account to the other validators. Until the account is open the hotkey has no account and its orders are rejected.
-3. The account size is the USD value of your collateral at that moment divided by the tier's collateral percentage, capped at $100,000; an opening below $5,000 is rejected. The size never changes afterwards: later deposits do not raise it, and no promotion costs more collateral. The opening tier is fixed too; passing the challenge moves the account to tier 3.
+2. Open the account with `vanta account open --drawdown-tier standard|medium|high --account-size 25000|50000|100000`. Accounts open on leverage tier 3 (Boost II). The command first shows a quote for your collateral: each drawdown tier's collateral percentage and the deposit for each account size. The locked theta follows the theta price until the mothership processes the request; the size and the percentage are what you confirm. Nothing is opened until you confirm. Your coldkey signs the request together with the drawdown tier, the size and that percentage, and the mothership validator processes it and broadcasts the account to the other validators. If the percentage has risen since the quote, the opening is refused and nothing is locked: run the command again to see the new quote. Until the account is open the hotkey has no account and its orders are rejected.
+3. The account size is the one you choose: $25,000, $50,000 or $100,000. The opening locks the drawdown tier's collateral percentage of it, valued at the theta price at that moment, and is rejected if your collateral does not cover that. The size never changes afterwards: later deposits do not raise it, and no promotion costs more collateral. The drawdown tier is fixed too.
 
-| Tier | Collateral percentage | Collateral for a $100,000 account |
-|------|-----------------------|-----------------------------------|
-| 1 Base | 0.7% | $700 |
-| 2 Boost I | 1.1% | $1,100 |
-| 3 Boost II | 1.5% | $1,500 |
+| Drawdown tier | Daily loss limit | Drawdown limit | Collateral percentage | Collateral for a $100,000 account |
+|---------------|------------------|----------------|-----------------------|-----------------------------------|
+| Standard | 3% | 5% | 1.0% | $1,000 |
+| Medium | 4% | 7% | 1.4% | $1,400 |
+| High | 5% | 8% | 1.9% | $1,900 |
+
+The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages).
+
+**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before {START_DATE} included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
+An account opened before {START_DATE} keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.
+
 ### Stages
+
+The tier's limits are a 3% daily loss limit and a 5% drawdown limit for Standard, 4% and 7% for Medium, and 5% and 8% for High. They apply until the pro challenge; the pro challenge and pro funded stages have the same limits for every tier.
 
 | Stage | Bucket | Daily loss limit | Drawdown limit | Leverage | Paid |
 |-------|--------|------------------|----------------|----------|------|
-| Challenge | `SUBACCOUNT_CHALLENGE` | 3% | 5% below the starting balance | standard tier tables at the opening tier | nothing |
-| Funded | `SUBACCOUNT_FUNDED` | 3% | 5% below the starting balance | standard tier tables at tier 3, set on passing | PnL |
-| Transition to the pro challenge (pass-through: closed out on entry, moved on at the next refresh) | `PRO_CHALLENGE_TRANSITION` | 3% | 5% below the starting balance | standard tier tables at tier 3 | PnL |
+| Challenge | `SUBACCOUNT_CHALLENGE` | the tier's | the tier's, below the starting balance | standard tier tables at the opening tier | nothing |
+| Funded | `SUBACCOUNT_FUNDED` | the tier's | the tier's, below the starting balance | standard tier tables at tier 3, set on passing | PnL |
+| Transition to the pro challenge (pass-through: closed out on entry, moved on at the next refresh) | `PRO_CHALLENGE_TRANSITION` | the tier's | the tier's, below the starting balance | standard tier tables at tier 3 | PnL |
 | Pro challenge (Grow) | `PRO_CHALLENGE_FROM_STANDARD` | 3% | 5% below the EOD high-water mark | pro tables | PnL × 1.3, 1.5 or 2.0 on the standard size, by the auto-promotion |
 | Pro funded | `PRO_FUNDED` | 5% | 8% below the EOD high-water mark | pro tables | PnL on the pro size |
 
 - The challenge is passed on cumulative returns of 10%, measured on equity (unrealized PnL included) and held for 3 minutes; there is no rank and no time limit. Passing moves the account to funded on the same size.
 - A funded account is promoted into the pro challenge automatically, on the fast or the steady track described in the [entity miner guide](entity_miner.md#auto-promotion), with the pro size the network grants: there is no promotion fee, no extra collateral and no self-service promotion. Its fast track asks for less: equity, unrealized PnL included, 3% above the account size at any time in the first week from the account's first order as a funded account, then 5% in the second week and 10% after that (`ValiConfig.AUTO_PROMOTION_FAST_TRACK_WEEKLY_RETURNS`), and 3% in any week once the account's leverage use has reached 50% at any time as a funded account: the whole account at half its portfolio cap, or any asset class at half its class cap (`ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE`, `peak_leverage_use` in the account data). Equity has to stay above the target for 3 minutes. Entering the transition stage closes every position and cancels every limit order on the standard account, and the next refresh moves the account on to the pro challenge, where it trades the pro size in the pro challenge, paid on the standard size at the multiplier fixed with the pro size: 1.3× PnL after the fast track (3x), 1.5× after the steady track at 5x and 2.0× at 10x (`ValiConfig.AUTO_PROMOTION_PAYOUT_MULTIPLIERS`), until the account reaches `PRO_FUNDED`, where it is paid on the pro size. The pro challenge is passed on a 6% return read on the lower of balance and equity, also held for 3 minutes; reaching `PRO_FUNDED` closes every position and cancels every limit order but keeps the account.
-- Until the pro challenge the account runs a standard subaccount's static rules: equity, unrealized PnL included, may never be more than 5% below the starting balance (the account size, from which a funded account starts again), checked continuously, and there is no end-of-day limit. From the pro challenge on, the drawdown limit is measured from the highest-ever end-of-day equity and checked once a day. The daily loss is measured from the day-open balance in the challenge, funded and transition stages and from the day-open equity after that. The leverage tables are in the entity miner guide: [Leverage Limits](entity_miner.md#leverage-limits) and [Pro account leverage](entity_miner.md#pro-account-leverage).
-- Instant Funded accounts and Hyperliquid-linked accounts are not available on this track, and the drawdown rules cannot be chosen.
+- Until the pro challenge the account runs static rules: equity, unrealized PnL included, may never be more than its tier's drawdown limit (5%, 7% or 8%) below the starting balance (the account size, from which a funded account starts again). This is checked continuously, and there is no end-of-day limit. From the pro challenge on, the limits are the same whatever the tier: in the pro challenge (Grow) a 3% daily loss limit and 5% below the highest-ever end-of-day equity, checked once a day, and in pro funded a 5% daily loss limit and 8% from the high-water mark. The daily loss is measured from the day-open balance in the challenge, funded and transition stages and from the day-open equity after that. The leverage tables are in the entity miner guide: [Leverage Limits](entity_miner.md#leverage-limits) and [Pro account leverage](entity_miner.md#pro-account-leverage).
+- Instant Funded accounts and Hyperliquid-linked accounts are not available on this track, and the only choice of drawdown limits is the drawdown tier, which covers the stages before the pro challenge.
 
 ### Payouts
 
-A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
+A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from {START_DATE} on is paid 80% of that amount, and the other 20% goes to the other miners. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
 
 ### Withdrawals, closing and elimination
 
 - Withdrawing unlocked collateral never slashes and never touches the account.
-- A withdrawal that goes into the locked theta **closes the account for good**: every position must be closed first, all of the collateral comes out, and the locked theta is slashed by min(1, max(today's loss ÷ the daily loss limit, the drawdown ÷ the drawdown limit)) at the stage's limits, the drawdown being the one from the starting balance until the pro challenge and the one from the EOD high-water mark after. For example, down 2% today under a 3% limit and 4% below the starting balance under the 5% limit slashes 80% of the locked theta. `vanta collateral withdraw` shows this before asking you to confirm, the confirmation is signed with the request, and a closed hotkey can never trade again or be reopened. Payouts not yet received are forfeited.
+- A withdrawal that goes into the locked theta **closes the account for good**: every position must be closed first, all of the collateral comes out, and the locked theta is slashed by min(1, max(today's loss ÷ the daily loss limit, the drawdown ÷ the drawdown limit)) at the stage's limits: the drawdown tier's until the pro challenge, with the drawdown from the starting balance, and the same for every tier after that, with the drawdown from the EOD high-water mark (3% and 5% in the pro challenge). `vanta collateral withdraw` shows this before asking you to confirm, the confirmation is signed with the request, and a closed hotkey can never trade again or be reopened. Payouts not yet received are forfeited. For example:
+  - A Standard account down 2% today under its 3% limit and 4% below the starting balance under its 5% limit slashes 80% of the locked theta.
+  - A Medium account down 2% today under its 4% limit and 3.5% below the starting balance under its 7% limit slashes 50%.
+  - In the pro challenge, an account of any tier down 1.5% today under the 3% limit and 4% below its high-water mark under the 5% limit slashes 80%.
 - An elimination for a daily loss, static drawdown or EOD drawdown breach slashes the whole locked theta. An elimination for inactivity (60 days without an order) or for a hotkey that left the metagraph slashes by the closing formula above, so with no drawdown everything comes back on withdrawal. Any other reason slashes the locked theta in proportion to the drawdown at elimination, as for every miner.
 
 ## Market Hours and Order Types
@@ -824,11 +835,21 @@ To manage collateral on the testnet add the `--subtensor.network test` flag
 
 ### Opening the trading account
 
-A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets. Omit `--tier` to pick the tier from a prompt; the command prints the account size, the locked theta and the theta price at opening.
+A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets, on leverage tier 3 (Boost II). Omit `--drawdown-tier` or `--account-size` to pick from a prompt.
+
+Before asking for confirmation the command shows the quote:
+- each drawdown tier's limits and collateral percentage
+- the deposit for each account size, and which sizes your collateral covers
+- the share of every payout you are paid
+- whether all 2,300 account slots are taken, in which case nothing can open
+
+The request carries the percentage you confirmed, so a price that rose in between is refused rather than charged. Once the account is open, the command prints its size, its drawdown tier, the locked theta and the theta price at opening.
 
 ```bash
-vanta account open --tier 2
+vanta account open --drawdown-tier medium --account-size 50000
 ```
+
+Before {START_DATE} the command asks for the leverage tier instead (`--tier`), and the account size follows your collateral.
 
 # Miner Dashboard
 

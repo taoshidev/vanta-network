@@ -1,8 +1,10 @@
 """
 The weights of standard miners: the buckets the weight calculator lists them in, a weight of exactly what they are
 owed when emissions cover everyone (paid out over the week, whatever the projection got wrong on the way), the same
-pro rata cut as everyone when they do not, and no dust anywhere.
+pro rata cut as everyone when they do not, no dust anywhere, and a miner share weighting the miner on the share it is
+paid, so the rest goes to the other miners as any weight it is not owed does.
 """
+import dataclasses
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -184,10 +186,10 @@ class TestAWeekOfWeights(TestBase):
         c._miner_account_client.get_standard_accounts.return_value = {STANDARD: StandardMinerAccount(
             opened_at_ms=self.WEEK, opening_leverage_tier=2, asset_class="crypto", account_size=50_000.0,
             locked_theta=70.0, opening_price_usd=7.857)}
-        buckets = {STANDARD: MinerBucket.SUBACCOUNT_FUNDED, LEGACY: MinerBucket.MAINCOMP}
-        c._challengeperiod_client.get_miner_bucket.side_effect = buckets.get
+        self.buckets = {STANDARD: MinerBucket.SUBACCOUNT_FUNDED, LEGACY: MinerBucket.MAINCOMP}
+        c._challengeperiod_client.get_miner_bucket.side_effect = lambda hotkey: self.buckets.get(hotkey)
         c._challengeperiod_client.get_hotkeys_by_bucket.side_effect = lambda b: [
-            hotkey for hotkey, bucket in buckets.items() if bucket in (b if isinstance(b, list) else [b])]
+            hotkey for hotkey, bucket in self.buckets.items() if bucket in (b if isinstance(b, list) else [b])]
         # (chunk_start_ms, usd) paid out so far; the ledgers start two weeks back, as a miner's would
         self.received = {STANDARD: [(self.WEEK - 2 * MS_IN_WEEK, 0.0)], LEGACY: [(self.WEEK - 2 * MS_IN_WEEK, 0.0)]}
         c._debt_ledger_client.get_all_emissions_ledgers.side_effect = lambda: {
@@ -218,17 +220,21 @@ class TestAWeekOfWeights(TestBase):
                 self.received[hotkey].append((now_ms, usd))
         return paid
 
-    def _weights_on(self, day, e_daily=None):
+    def _weights_on(self, day, e_daily=None, extra_hotkeys=()):
         self.E_DAILY = e_daily or self.E_DAILY
         now_ms = self.WEEK + day * DAY_MS + 60 * 60 * 1000
+        hotkeys = [STANDARD, LEGACY, *extra_hotkeys]
         with patch.object(TimeUtil, "now_in_millis", return_value=now_ms), \
-                patch.object(DebtBasedScoring, "generate_payout_settlements", return_value=self.settlements), \
+                patch.object(DebtBasedScoring, "generate_payout_settlements",
+                             return_value=self.settlements) as generate, \
                 patch.object(DebtBasedScoring, "_estimate_alpha_emissions_until_target",
                              side_effect=lambda metagraph_client, days_until_target, **kwargs: self.E_DAILY * days_until_target), \
                 patch.object(DebtBasedScoring, "_convert_alpha_to_usd", side_effect=lambda alpha_amount, **kwargs: alpha_amount), \
                 patch.object(DebtBasedScoring, "log_projections"), \
                 patch.object(DebtBasedScoring, "_get_burn_address_hotkey", return_value="burn"):
-            _, results = self.calculator._compute_miner_weights([STANDARD, LEGACY], {STANDARD: 0, LEGACY: 1, "burn": 2}, now_ms)
+            _, results = self.calculator._compute_miner_weights(
+                hotkeys, {hotkey: index for index, hotkey in enumerate([*hotkeys, "burn"])}, now_ms)
+        self.payouts_asked = generate.call_args.kwargs
         return dict(results), now_ms
 
     def test_a_standard_miner_is_paid_its_week_over_the_week_and_the_legacy_miner_the_rest(self):
@@ -240,6 +246,80 @@ class TestAWeekOfWeights(TestBase):
             self.received[LEGACY].append((self.WEEK + day * DAY_MS, self.E_DAILY - 100.0))
         paid = self._run_week()  # the same week once more, now already paid: nothing further
         self.assertAlmostEqual(paid[STANDARD], 0.0, places=6)
+
+    def test_the_payouts_are_priced_at_each_records_miner_share(self):
+        self._weights_on(0)
+        self.assertEqual(self.payouts_asked["miner_shares"], {STANDARD: 1.0})  # opened before the tiers: paid in full
+        accounts = self.calculator._miner_account_client.get_standard_accounts
+        accounts.return_value = {STANDARD: dataclasses.replace(accounts.return_value[STANDARD], miner_share=0.8)}
+        self._weights_on(0)
+        self.assertEqual(self.payouts_asked["miner_shares"], {STANDARD: 0.8})
+
+    def _with_miner_share(self, share):
+        accounts = self.calculator._miner_account_client.get_standard_accounts
+        accounts.return_value = {STANDARD: dataclasses.replace(accounts.return_value[STANDARD], miner_share=share)}
+
+    def test_a_miner_share_pays_its_share_and_the_legacy_miner_the_rest_when_emissions_cover_everyone(self):
+        # Owed 700 at a 0.8 share (875 in full): 100 a day to the miner, nothing burned, and the legacy miner gets the
+        # rest, the 25 a day the share leaves unpaid included
+        self._with_miner_share(0.8)
+        weights, _ = self._weights_on(0)
+        self.assertAlmostEqual(weights[STANDARD] * self.E_DAILY, 100.0, places=6)
+        self.assertAlmostEqual(weights.get("burn", 0.0), 0.0, places=9)
+        self.assertAlmostEqual(weights[LEGACY] * self.E_DAILY, self.E_DAILY - 100.0, places=6)
+        self.assertAlmostEqual(sum(weights.values()), 1.0, places=9)
+        # Over the week the miner receives its 700 and no more
+        paid = 0.0
+        for day in range(7):
+            weights, now_ms = self._weights_on(day)
+            usd = weights.get(STANDARD, 0.0) * self.E_DAILY
+            paid += usd
+            self.received[STANDARD].append((now_ms, usd))
+        self.assertAlmostEqual(paid, 700.0, places=6)
+
+    def _against_owed_in_full(self, e_daily, legacy_owed=300.0, dust_only=0):
+        """The day's weights with the standard miner owed 700 at a 0.8 share, and with it owed the same 700 at 1.0.
+        dust_only hotkeys on the existing rules are owed nothing and get only their dust floor."""
+        extra = [f"dust_only_miner_{index}" for index in range(dust_only)]
+        self.buckets.update({hotkey: MinerBucket.MAINCOMP for hotkey in extra})
+        self.settlements[LEGACY][0].payout_penalized = legacy_owed
+        self.settlements[STANDARD][0].payout_penalized = 700.0
+        self._with_miner_share(0.8)
+        shared, _ = self._weights_on(0, e_daily, extra)
+        self._with_miner_share(1.0)
+        full, _ = self._weights_on(0, e_daily, extra)
+        return shared, full
+
+    def _assert_weighted_as_if_owed_its_share_in_full(self, shared, full):
+        """A miner share only cuts what the miner is owed: every weight, the burn address's included, is what it would
+        be with the miner owed that much in full."""
+        self.assertEqual(set(shared), set(full))
+        for hotkey in full:
+            self.assertAlmostEqual(shared[hotkey], full[hotkey], places=12, msg=hotkey)
+        self.assertAlmostEqual(sum(shared.values()), 1.0, places=9)
+
+    def test_a_miner_share_takes_the_same_pro_rata_cut_as_everyone_and_nothing_is_burned(self):
+        # 100 a day against 700 + 300 owed: everyone is cut pro rata on what it is owed, so the part the share leaves
+        # unpaid goes to the others in the cut
+        shared, full = self._against_owed_in_full(100.0)
+        self._assert_weighted_as_if_owed_its_share_in_full(shared, full)
+        self.assertAlmostEqual(shared[STANDARD], 0.7, places=12)
+        self.assertAlmostEqual(shared[LEGACY], 0.3, places=12)
+        self.assertAlmostEqual(shared.get("burn", 0.0), 0.0, places=12)
+
+    def test_a_miner_share_is_weighted_the_same_through_dust_floors_and_the_held_cap(self):
+        # Covered, with dust floors that lift the total past one, so the others are scaled into what the cap leaves
+        shared, full = self._against_owed_in_full(self.E_DAILY, dust_only=50)
+        self.assertGreater(sum(full[f"dust_only_miner_{index}"] for index in range(50)), 0.0)
+        self._assert_weighted_as_if_owed_its_share_in_full(shared, full)
+        # A pro rata cut with dust floors, normalized as a whole
+        self._assert_weighted_as_if_owed_its_share_in_full(*self._against_owed_in_full(100.0, dust_only=50))
+
+    def test_with_only_the_standard_miner_owed_what_nobody_is_owed_is_burned(self):
+        # The one case the part a share leaves unpaid is burned: no other miner is owed anything to take it
+        shared, full = self._against_owed_in_full(self.E_DAILY, legacy_owed=0.0)
+        self.assertGreater(full["burn"], 0.9)  # the surplus nobody is owed
+        self._assert_weighted_as_if_owed_its_share_in_full(shared, full)
 
     def test_owed_more_than_a_day_of_emissions_the_cap_holds_all_week(self):
         # 35,000 owed against 10,000 a day: covered over the week, so 5,000 a day, never the day-by-day test that

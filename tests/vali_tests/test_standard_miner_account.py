@@ -86,6 +86,29 @@ class TestStandardMinerAccount(TestBase):
         with self.assertRaises(TypeError):
             StandardMinerAccount.from_dict({"opened_at_ms": 1})
 
+    def test_the_drawdown_tier_defaults_to_standard_and_must_be_known(self):
+        self.assertEqual(record().drawdown_tier, "standard")
+        # A record written before the tiers loads as standard
+        older = {key: value for key, value in record(drawdown_tier="medium").to_dict().items() if key != "drawdown_tier"}
+        self.assertEqual(StandardMinerAccount.from_dict(older).drawdown_tier, "standard")
+        high = record(drawdown_tier="high")
+        self.assertEqual(StandardMinerAccount.from_dict(high.to_dict()), high)
+        for bad in ("extreme", "Medium", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                record(drawdown_tier=bad)
+
+    def test_the_miner_share_defaults_to_all_of_every_payout_and_must_be_a_share(self):
+        self.assertEqual(record().miner_share, 1.0)
+        # A record written before the share loads as paid in full
+        older = {key: value for key, value in record(miner_share=0.8).to_dict().items() if key != "miner_share"}
+        self.assertEqual(StandardMinerAccount.from_dict(older).miner_share, 1.0)
+        shared = record(miner_share=0.8)
+        self.assertEqual(StandardMinerAccount.from_dict(shared.to_dict()), shared)
+        self.assertEqual(record(miner_share=1).miner_share, 1.0)
+        for bad in (0, 0.0, -0.2, 1.5, float("nan"), True, "0.8", None):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                record(miner_share=bad)
+
     def test_record_lives_on_the_account_and_survives_a_reload_and_an_account_reset(self):
         m = manager()
         m.set_miner_account_size(LEGACY, collateral_balance_theta=300.0, timestamp_ms=TimeUtil.now_in_millis())

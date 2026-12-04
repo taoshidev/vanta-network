@@ -111,14 +111,16 @@ Select the asset class your miner trades. Once selected, it cannot be changed. A
 ```bash
 vanta account open [OPTIONS]
 ```
-Open the trading account of a miner on the [standard account track](miner.md#standard-account-track), sized once from its deposited collateral at the chosen leverage tier, on all markets. Deposit collateral first; no asset class is selected. The size cannot be changed afterwards and the opening tier is fixed (passing the challenge moves the account to tier 3); a higher tier allows more leverage but opens a smaller account from the same collateral.
+Open the trading account of a miner on the [standard account track](miner.md#standard-account-track), on all markets and leverage tier 3 (Boost II). Deposit collateral first; no asset class is selected. The command first shows a quote: each drawdown tier's limits and collateral percentage, the deposit for each account size, and the share of every payout the miner is paid. It opens only after confirmation, or without asking under `--no-prompt`; nothing opens while all 2,300 account slots are taken. The request carries the chosen drawdown tier and account size and the confirmed percentage. The size and the drawdown tier cannot be changed afterwards. Before {START_DATE} the command asks for the leverage tier instead of the size, and the size follows the collateral.
 
 **Options:**
 - `--wallet-name, --name` - Name of the wallet (required)
 - `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)
 - `--hotkey, --wallet_hotkey` - Hotkey name
 - `--network` - Network to connect to (default: `finney`)
-- `--tier` - Leverage tier: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
+- `--tier` - Leverage tier before {START_DATE}: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
+- `--drawdown-tier` - Drawdown tier: standard, medium or high (prompted when omitted)
+- `--account-size` - Account size in dollars from {START_DATE}: 25000, 50000 or 100000 (prompted when omitted)
 - `--prompt/--no-prompt` - Whether to prompt for confirmation
 
 ### Entity Management
