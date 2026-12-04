@@ -124,7 +124,11 @@ class Signal(BaseModel):
         """Exactly one of leverage/value/quantity must be provided."""
         execution_type = values.get('execution_type')
         order_type = values.get('order_type')
-        if execution_type in [ExecutionType.LIMIT_CANCEL, ExecutionType.FLAT_ALL] or order_type == OrderType.FLAT:
+        # This runs before field parsing, so order_type is the raw input: an OrderType, or its string value when the
+        # signal comes from JSON (a signed PEM payload, or a miner's signal validated again on the validator).
+        # OrderType is a plain Enum, so the string never equals the member. ExecutionType is a str Enum and needs no help
+        is_flat = order_type == OrderType.FLAT or order_type == OrderType.FLAT.value
+        if execution_type in [ExecutionType.LIMIT_CANCEL, ExecutionType.FLAT_ALL] or is_flat:
             return values
 
         fields = ['leverage', 'value', 'quantity']
