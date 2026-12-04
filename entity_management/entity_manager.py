@@ -55,7 +55,7 @@ from vali_objects.enums.account_type_enum import AccountType
 from vali_objects.enums.drawdown_criteria_enum import DrawdownCriteria
 from vali_objects.statistics.miner_statistics_client import MinerStatisticsClient
 from vali_objects.position_management.position_manager_client import PositionManagerClient
-from vali_objects.vali_dataclasses.ledger.debt.debt_ledger import WeeklyPayoutContext, WeekTrack, apply_deferral
+from vali_objects.vali_dataclasses.ledger.debt.debt_ledger import WeeklyPayoutContext, apply_deferral
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from vali_objects.contract.contract_client import ContractClient
 from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
@@ -2211,12 +2211,6 @@ class EntityManager(ValidatorBroadcastBase):
             end_ms = min(end_ms, segment['end_ms'])
         scale = self._segment_scale(hotkey, segment)
         week_context = debt_ledger.weekly_payout_context(scale) if debt_ledger else {}
-        # Weeks sealed before the weekly seal ledger was migrated keep the terms they were sealed with
-        for week_ms, seal in (segment.get('sealed_weeks') or {}).items():
-            week = week_context.setdefault(int(week_ms), WeeklyPayoutContext(payout_scale=scale))
-            week.weekly_penalty = seal['weekly_penalty']
-            week.payout_scale = seal['payout_scale']
-            week.track = WeekTrack[seal['track']]
         default_week = WeeklyPayoutContext(payout_scale=scale)
 
         settle_from = resume['end_ms'] if resume else segment['start_ms']

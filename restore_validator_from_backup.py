@@ -203,12 +203,6 @@ def regenerate_miner_positions():
     logger.info(f"syncing {len(entities)} entity records")
     EntityManager(**kwargs).sync_entity_data(entities)
 
-    # A checkpoint written before bucket history carries the weekly seal ledger instead: migrated into the segments
-    weekly_seals = data.get('weekly_seals', {})
-    if weekly_seals:
-        logger.info("migrating weekly seal records into bucket history")
-        challenge_period_manager.migrate_weekly_seals(weekly_seals)
-
     # Penalty and emissions ledgers are owned by the debt ledger manager
     debt_ledger_manager = DebtLedgerManager(**kwargs)
     penalty_ledgers = data.get('penalty_ledgers', {})

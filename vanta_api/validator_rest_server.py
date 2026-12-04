@@ -379,6 +379,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/admin/reset/<hotkey>", methods=["POST"])(self.reset_hotkey)
         self.app.route("/admin/payout-record/<hotkey>", methods=["GET"])(self.get_payout_records)
         self.app.route("/admin/payout-record/<hotkey>", methods=["POST"])(self.update_payout_record)
+        self.app.route("/admin/payout-record/<hotkey>/unrecorded", methods=["GET"])(self.get_unrecorded_segment_payouts)
         self.app.route("/admin/payout-override/<hotkey>", methods=["GET"])(self.get_payout_overrides)
         self.app.route("/admin/payout-override/<hotkey>", methods=["POST"])(self.set_payout_override)
         self.app.route("/admin/soft-breach/<hotkey>", methods=["GET"])(self.get_soft_breach_weeks)
@@ -2222,7 +2223,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 'status': 'success',
                 'hotkey': hotkey,
                 'payout_records': self._challenge_period_client.get_payout_records(hotkey),
-                'unmatched_settled_segments': self._challenge_period_client.get_unmatched_settlements(hotkey),
             }), 200
         except Exception as e:
             logger.error(f"Error reading payout records for {hotkey}: {e}")
@@ -2236,10 +2236,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Query params:
           segment_start_ms: start of the bucket segment holding the record (required)
           remove=true:      drop the record; the segment is no longer paid from it
-          recompute=true:   rebuild the record from the positions in the segment directory
+          recompute=true:   rebuild the record from the positions the segment traded (its segment directory,
+                            else the archived and live positions overlapping it)
+          dry_run=true:     with recompute, return the rebuilt record without saving it
 
         Example:
-        curl -X POST "http://localhost:48888/admin/payout-record/<hotkey>?segment_start_ms=1700000000000&recompute=true" \\
+        curl -X POST "http://localhost:48888/admin/payout-record/<hotkey>?segment_start_ms=1700000000000&recompute=true&dry_run=true" \\
           -H "Authorization: Bearer YOUR_API_KEY"
         """
         api_key = self._get_api_key_safe()
@@ -2254,23 +2256,51 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'segment_start_ms is required and must be an integer'}), 400
         remove = request.args.get('remove', '').lower() == 'true'
         recompute = request.args.get('recompute', '').lower() == 'true'
+        dry_run = request.args.get('dry_run', '').lower() == 'true'
         if remove == recompute:
             return jsonify({'error': 'pass exactly one of remove=true or recompute=true'}), 400
+        if dry_run and not recompute:
+            return jsonify({'error': 'dry_run=true applies to recompute=true only'}), 400
 
         try:
             success, message, record = self._challenge_period_client.admin_update_payout_record(
-                hotkey, segment_start_ms, remove, recompute)
+                hotkey, segment_start_ms, remove, recompute, dry_run)
             if not success:
                 return jsonify({'error': message}), 400
             return jsonify({
                 'status': 'success',
                 'hotkey': hotkey,
                 'segment_start_ms': segment_start_ms,
+                'dry_run': dry_run,
                 'payout_record': record,
                 'message': message,
             }), 200
         except Exception as e:
             logger.error(f"Error updating the payout record for {hotkey}: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+
+    def get_unrecorded_segment_payouts(self, hotkey: str):
+        """
+        List the closed earning segments without a payout record (not ended by elimination) of an
+        entity's subaccounts, or of one hotkey, with what recompute=true would pin on each. These
+        segments are paid only the weeks they froze. Read-only. Requires tier 500 access.
+
+        Example:
+        curl "http://localhost:48888/admin/payout-record/<entity_or_hotkey>/unrecorded" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Payout record endpoint requires tier 500 access'}), 403
+        try:
+            return jsonify({
+                'status': 'success',
+                'hotkey': hotkey,
+                'segments': self._challenge_period_client.get_unrecorded_segment_payouts(hotkey),
+            }), 200
+        except Exception as e:
+            logger.error(f"Error listing unrecorded segment payouts for {hotkey}: {e}")
             return jsonify({'error': f'Internal server error: {str(e)}'}), 500
 
     def _override_weeks(self, hotkey: str) -> list:

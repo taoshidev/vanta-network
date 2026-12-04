@@ -69,8 +69,8 @@ class FakePositions:
         self.live.setdefault(position.miner_hotkey, []).append(position)
         return position
 
-    def get_positions_for_one_hotkey(self, hotkey, sort_positions=False, **kwargs):
-        return list(self.live.get(hotkey, []))
+    def get_positions_for_one_hotkey(self, hotkey, sort_positions=False, archived_positions=False, **kwargs):
+        return list((self.archived if archived_positions else self.live).get(hotkey, []))
 
     def close_all_positions(self, hotkey, close_time_ms, order_source=None):
         for position in self.live.get(hotkey, []):
@@ -621,6 +621,29 @@ def test_admin_removes_and_recomputes_a_record(subaccount):
     assert manager.admin_update_payout_record(HOTKEY, T1)[0] is False
 
 
+def test_a_segment_backfilled_after_an_account_switch_is_recomputed_from_the_archive(subaccount):
+    """A subaccount already in the pro challenge at deploy: its funded stint was never copied and has no
+    record, so it pays nothing until an admin recomputes it from the archived positions."""
+    manager, calls = subaccount
+    manager.sync_challenge_period_data({HOTKEY: {"entries": [
+        {"bucket": "SUBACCOUNT_FUNDED", "start_time_ms": T1},
+        {"bucket": "PRO_CHALLENGE_FROM_STANDARD", "start_time_ms": T3}]}})
+    manager._position_client.archived[HOTKEY] = [_position("funded", T1 + 1, T3 - 1),
+                                                 _position("challenge", T0, T1 - 1)]
+    funded = _segment(manager, MinerBucket.SUBACCOUNT_FUNDED, T1)
+    assert funded.backfilled and funded.payout_record is None
+
+    [row] = manager.get_unrecorded_segment_payouts(HOTKEY)
+    assert (row["start_ms"], row["frozen_payout_usd"], row["recomputed_payout_usd"]) == (T1, 0.0, 10.0)
+    ok, _, record = manager.admin_update_payout_record(HOTKEY, T1, recompute=True, dry_run=True)
+    assert ok and record["payout_usd"] == 10.0 and funded.payout_record is None
+
+    assert manager.admin_update_payout_record(HOTKEY, T1, recompute=True)[0]
+    assert calls[-1] == ("SUBACCOUNT_FUNDED", ["funded"], T3)
+    assert funded.payout_record["payout_usd"] == 10.0 and funded.payout_scale == 0.6
+    assert manager.get_unrecorded_segment_payouts(HOTKEY) == []
+
+
 # ── Closed weeks ──────────────────────────────────────────────────────────────
 
 def test_closed_weeks_freeze_once_final_and_once_per_week(subaccount):
@@ -759,13 +782,13 @@ def _admin_server():
 def payout_rest():
     server = _admin_server()
     server._challenge_period_client.get_payout_records.return_value = [{"start_ms": T1}]
-    server._challenge_period_client.get_unmatched_settlements.return_value = []
     server._challenge_period_client.admin_update_payout_record.return_value = (True, "updated", {})
     server._challenge_period_client.get_payout_overrides.return_value = [{"start_ms": T1}]
     server._challenge_period_client.admin_set_payout_override.return_value = (True, "updated", {})
     app = Flask(__name__)
     app.route("/admin/payout-record/<hotkey>", methods=["GET"])(server.get_payout_records)
     app.route("/admin/payout-record/<hotkey>", methods=["POST"])(server.update_payout_record)
+    app.route("/admin/payout-record/<hotkey>/unrecorded", methods=["GET"])(server.get_unrecorded_segment_payouts)
     app.route("/admin/payout-override/<hotkey>", methods=["GET"])(server.get_payout_overrides)
     app.route("/admin/payout-override/<hotkey>", methods=["POST"])(server.set_payout_override)
     return server, app.test_client()
@@ -775,13 +798,17 @@ def test_rest_payout_record_actions(payout_rest):
     server, client = payout_rest
     assert client.get(f"/admin/payout-record/{HOTKEY}").get_json()["payout_records"] == [{"start_ms": T1}]
     update = server._challenge_period_client.admin_update_payout_record
-    for query, args in (("remove=true", (True, False)), ("recompute=true", (False, True))):
+    for query, args in (("remove=true", (True, False, False)), ("recompute=true", (False, True, False)),
+                        ("recompute=true&dry_run=true", (False, True, True))):
         assert client.post(f"/admin/payout-record/{HOTKEY}?segment_start_ms={T1}&{query}").status_code == 200
         update.assert_called_with(HOTKEY, T1, *args)
+    server._challenge_period_client.get_unrecorded_segment_payouts.return_value = [{"start_ms": T1}]
+    assert client.get(f"/admin/payout-record/{HOTKEY}/unrecorded").get_json()["segments"] == [{"start_ms": T1}]
 
 
 @pytest.mark.parametrize("query", ["remove=true", f"segment_start_ms={T1}", f"segment_start_ms={T1}&payout_usd=1",
-                                   f"segment_start_ms={T1}&remove=true&recompute=true"])
+                                   f"segment_start_ms={T1}&remove=true&recompute=true",
+                                   f"segment_start_ms={T1}&remove=true&dry_run=true"])
 def test_rest_payout_record_rejects_bad_params(payout_rest, query):
     server, client = payout_rest
     assert client.post(f"/admin/payout-record/{HOTKEY}?{query}").status_code == 400
@@ -877,7 +904,7 @@ def _ledger(bucket, start_ms, end_ms, breached_weeks=(), hotkey=HOTKEY):
     return DebtLedger(hotkey, checkpoints=cps)
 
 
-def _entity(positions, ledger, scale=1.0, settled=None):
+def _entity(positions, ledger, scale=1.0):
     em = object.__new__(EntityManager)
     em.running_unit_tests = True
     em.get_payout_scale = lambda _hk: scale
@@ -886,8 +913,7 @@ def _entity(positions, ledger, scale=1.0, settled=None):
         get_perf_ledger_for_hotkey=lambda hk: {hk: SimpleNamespace(get_checkpoint_at_time=lambda *_a: None)},
         get_frozen_ledgers=lambda: {})
     em._debt_ledger_client = SimpleNamespace(
-        get_ledger=lambda _hk: ledger, get_settled_segments=lambda _hk: [], get_sealed_weeks=lambda _hk: {},
-        record_settled_segment=lambda *args: settled.append(args) or True)
+        get_ledger=lambda _hk: ledger)
     return em
 
 
@@ -902,8 +928,7 @@ def test_a_record_pays_every_week_of_its_segment_and_agrees_with_the_settled_seg
     hotkey, switch_ms = "entity_hk_1", MON + WK + 3 * DAILY_MS
     positions = [_closed("a", MON + DAILY_MS, MON + 2 * DAILY_MS, 100.0, hotkey),
                  _closed("b", MON + WK + DAILY_MS, switch_ms - 1, 50.0, hotkey)]
-    settled = []
-    em = _entity(positions, _ledger(MinerBucket.SUBACCOUNT_FUNDED, MON, switch_ms, hotkey=hotkey), settled=settled)
+    em = _entity(positions, _ledger(MinerBucket.SUBACCOUNT_FUNDED, MON, switch_ms, hotkey=hotkey))
     em._challenge_period_client = SimpleNamespace(get_miner_bucket=lambda *_a: MinerBucket.SUBACCOUNT_FUNDED)
     em.get_entity_data = lambda _hk: SimpleNamespace(subaccounts={1: object()})
     segment = {"hotkey": hotkey, "bucket": "SUBACCOUNT_FUNDED", "start_ms": MON, "end_ms": None}
@@ -1018,90 +1043,8 @@ def test_rest_payout_balance_reports_the_table_and_the_comparison():
     assert body["debt_ledger_method"] == {"target": 0.0, "owed_current_week": 0.0, "overflow": 0.0}
 
 
-# ── Migrating the weekly seal ledger (M1, M2, M3, M6, M7) ─────────────────────
-
-def _settled(week_ms, end_ms, bucket, payout, gross=None, penalty=1.0, scale=1.0):
-    return {"week_start_ms": week_ms, "segment_start_ms": week_ms, "segment_end_ms": end_ms, "bucket": bucket,
-            "payout_usd": payout, "gross_payout_usd": gross if gross is not None else payout,
-            "weekly_penalty": penalty, "payout_scale": scale, "recorded_ms": end_ms, "amended_ms": None}
-
-
-def _sealed(week_ms, penalty, scale=1.0, track="ON_TRACK"):
-    return {"week_start_ms": week_ms, "weekly_penalty": penalty, "payout_scale": scale, "track": track,
-            "first_earning_ms": None, "sealed_ms": week_ms}
-
-
-@pytest.fixture
-def seal_fixture(subaccount):
-    """A subaccount wound down out of the retired transition, then a standard miner (a real hotkey) whose
-    settled weeks span two accounts, as the seal file on main holds them."""
-    manager, _ = subaccount
-    standard = "standard_miner_hk"
-    manager.sync_challenge_period_data({
-        HOTKEY: {"entries": [{"bucket": "SUBACCOUNT_FUNDED", "start_time_ms": MON},
-                             {"bucket": "PRO_CHALLENGE_TRANSITION", "start_time_ms": MON + 3 * DAILY_MS},
-                             {"bucket": "PRO_CHALLENGE_FROM_STANDARD", "start_time_ms": MON + 3 * DAILY_MS + 1},
-                             {"bucket": "PRO_FUNDED", "start_time_ms": MON + 2 * WK}]},
-        standard: {"entries": [{"bucket": "SUBACCOUNT_FUNDED", "start_time_ms": MON - WK},
-                               {"bucket": "PRO_CHALLENGE_FROM_STANDARD", "start_time_ms": MON + DAILY_MS}]},
-    })
-    seals = {
-        "settled": {
-            HOTKEY: [_settled(MON, MON + 3 * DAILY_MS + 1, "PRO_CHALLENGE_TRANSITION", 80.0, 100.0)],
-            standard: [_settled(MON - WK, MON + DAILY_MS, "SUBACCOUNT_FUNDED", 40.0),
-                       _settled(MON, MON + DAILY_MS, "SUBACCOUNT_FUNDED", 10.0),
-                       _settled(MON - 2 * WK, MON - WK, "SUBACCOUNT_CHALLENGE", 5.0)],  # no such segment
-        },
-        "sealed": {HOTKEY: {str(MON + 2 * WK): _sealed(MON + 2 * WK, 0.0, scale=0.3)}},
-    }
-    return manager, standard, seals
-
-
-def test_settled_segments_become_the_records_of_the_segments_they_wound_down(seal_fixture):
-    """M1: grouped by (bucket, segment_end_ms), one row per week; the retired transition name reads as funded."""
-    manager, standard, seals = seal_fixture
-    stats = manager.migrate_weekly_seals(seals, MON + 3 * WK)
-    assert (stats["records"], stats["unmatched"]) == (2, 1)
-
-    funded = manager._bucket_history.get_segment(HOTKEY, MON, "SUBACCOUNT_FUNDED")
-    record = funded.payout_record
-    assert (record["end_ms"], record["payout_usd"], record["gross_payout_usd"]) == (MON + 3 * DAILY_MS + 1, 80.0, 100.0)
-    assert [(r["start_ms"], r["end_ms"], r["payout"]) for r in record["settlements"]] == [
-        (MON, MON + 3 * DAILY_MS + 1, 80.0)]
-    standard_funded = manager._bucket_history.get_segment(standard, MON - WK, "SUBACCOUNT_FUNDED")
-    assert [(r["start_ms"], r["end_ms"], r["payout"]) for r in standard_funded.payout_record["settlements"]] == [
-        (MON - WK, MON, 40.0), (MON, MON + DAILY_MS, 10.0)]
-    assert manager.get_unmatched_settlements(standard)[0]["bucket"] == "SUBACCOUNT_CHALLENGE"
-
-    # Idempotent: a second intake (a checkpoint from a peer still on the old release) changes nothing
-    again = manager.migrate_weekly_seals(seals, MON + 3 * WK)
-    assert again["records"] == 0 and len(manager.get_unmatched_settlements(standard)) == 1
-    assert manager._bucket_history.get_segment(HOTKEY, MON, "SUBACCOUNT_FUNDED").payout_record == record
-
-
-def test_sealed_weeks_are_pinned_on_the_segments_they_fall_in(seal_fixture):
-    """M2: the live PRO_FUNDED segment keeps the sealed week's terms for when it freezes, and takes its scale."""
-    manager, _, seals = seal_fixture
-    manager.migrate_weekly_seals(seals, MON + 3 * WK)
-    pro_funded = manager._bucket_history.get_live_segment(HOTKEY)
-    assert pro_funded.bucket == "PRO_FUNDED"
-    assert pro_funded.sealed_weeks == {str(MON + 2 * WK): {"weekly_penalty": 0.0, "payout_scale": 0.3,
-                                                           "track": "ON_TRACK"}}
-    assert pro_funded.payout_scale == 0.3
-
-
-def test_a_sealed_week_is_settled_on_its_sealed_terms():
-    """M2 at settlement: the ledger now reads the week clean, but it was sealed withheld."""
-    positions = [_closed("a", MON + DAILY_MS, MON + 2 * DAILY_MS, 100.0)]
-    em = _entity(positions, _ledger(MinerBucket.PRO_FUNDED, MON, MON + WK + DAILY_MS))
-    segment = {"hotkey": HOTKEY, "bucket": "PRO_FUNDED", "start_ms": MON, "end_ms": None,
-               "sealed_weeks": {str(MON): {"weekly_penalty": 0.0, "payout_scale": 1.0, "track": "ON_TRACK"}}}
-    rows = em.calculate_segment_closed_weeks(HOTKEY, segment, MON + WK + DAILY_MS)
-    assert [(r["payout"], r["deferred"]) for r in rows] == [(0.0, 100.0)]
-
-
 def test_a_position_spanning_an_old_boundary_is_paid_exactly_once():
-    """M3: before every earning boundary closed positions, a pro challenge passed with a position open. Settled by
+    """Before every earning boundary closed positions, a pro challenge passed with a position open. Settled by
     order time, the record of the challenge pays what was realized before the promotion and PRO_FUNDED the rest."""
     promoted_ms = MON + 3 * DAILY_MS
     spanning = _closed("span", MON + DAILY_MS, MON + 5 * DAILY_MS, 100.0)
@@ -1115,51 +1058,6 @@ def test_a_position_spanning_an_old_boundary_is_paid_exactly_once():
     rows = em.calculate_segment_closed_weeks(HOTKEY, funded, MON + WK + DAILY_MS)
     assert record["payout_usd"] == 30.0
     assert [r["payout"] for r in rows] == [100.0]  # realized after the promotion, never the 30 again
-
-
-def test_a_stint_that_ended_before_the_migration_gets_a_record_from_its_live_account(subaccount):
-    """M3 through the manager: computed from the live positions by order time, as of when the stint ended."""
-    manager, calls = subaccount
-    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, T1)
-    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_FUNDED, T2)  # no record: pre-#979, without a switch
-    manager.set_miner_bucket("eliminated_hk", MinerBucket.PRO_FUNDED, T1)
-    manager.set_miner_bucket("eliminated_hk", MinerBucket.ELIMINATED, T2)
-    manager._position_client.add(_position("challenge_trade", T1 + 1, T1 + 2))
-
-    stats = manager.migrate_weekly_seals({"sealed": {}, "settled": {}}, T3, compute_missing_records=True)
-
-    assert stats["computed_records"] == 1
-    assert calls == [("PRO_CHALLENGE_FROM_STANDARD", ["challenge_trade"], T2)]
-    assert manager._entity_client.calculate_segment_payout_record.call_args.args[4] is False  # not realtime
-    assert manager._bucket_history.get_segment("eliminated_hk", T1).payout_record is None  # E10 still holds
-
-
-def test_the_seal_file_is_migrated_once_and_kept_for_a_rollback(seal_fixture):
-    """M7: renamed, never deleted; the next refresh finds nothing left to migrate."""
-    manager, standard, seals = seal_fixture
-    path = ValiBkpUtils.get_weekly_seal_ledger_file_location(running_unit_tests=True)
-    ValiBkpUtils.write_compressed_json(path, {"format_version": "1.1", **seals})
-    try:
-        manager._migrate_weekly_seal_file(MON + 3 * WK)
-        assert not os.path.exists(path) and os.path.exists(path + ".migrated")
-        assert manager._bucket_history.get_segment(HOTKEY, MON, "SUBACCOUNT_FUNDED").payout_record is not None
-        manager._migrate_weekly_seal_file(MON + 3 * WK)  # nothing to do
-    finally:
-        for leftover in (path, path + ".migrated"):
-            if os.path.exists(leftover):
-                os.remove(leftover)
-
-
-def test_an_unreadable_seal_file_is_left_in_place(manager):
-    path = ValiBkpUtils.get_weekly_seal_ledger_file_location(running_unit_tests=True)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "wb") as f:
-        f.write(b"not gzip")
-    try:
-        manager._migrate_weekly_seal_file(T1)
-        assert os.path.exists(path) and not os.path.exists(path + ".migrated")
-    finally:
-        os.remove(path)
 
 
 def test_an_override_on_a_week_without_a_row_is_still_paid():
