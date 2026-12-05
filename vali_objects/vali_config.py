@@ -673,7 +673,7 @@ class ValiConfig:
     # nothing. Accounts opened before keep the collateral in the contract. None = off; set it after every validator runs
     # the release that reads it, and never move it back
     STANDARD_MINER_BURN_START_MS = None
-    STANDARD_MINER_BURN_START_MS_TESTNET = None
+    STANDARD_MINER_BURN_START_MS_TESTNET = 1796490000000  # 2026-12-05 17:00:00 UTC
     # A refund is paid over this many days: a day pays at most this share of it
     STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
     # An opening burn settles from its own signed transaction, on the finalized block only, and is never given up while
