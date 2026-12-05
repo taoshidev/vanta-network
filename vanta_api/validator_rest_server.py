@@ -394,6 +394,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/admin/entity-whitelist", methods=["GET"])(self.get_entity_whitelist)
         self.app.route("/admin/entity-whitelist", methods=["POST"])(self.set_entity_whitelist_entry)
         self.app.route("/admin/entity-whitelist/<hotkey>", methods=["DELETE"])(self.remove_entity_whitelist_entry)
+        self.app.route("/admin/entity-blacklist", methods=["GET"])(self.get_pem_blacklist)
+        self.app.route("/admin/entity-blacklist", methods=["POST"])(self.set_pem_blacklisted)
+        self.app.route("/admin/entity-blacklist/<hotkey>", methods=["DELETE"])(self.remove_pem_blacklisted)
         self.app.route("/admin/reset/<hotkey>", methods=["POST"])(self.reset_hotkey)
         self.app.route("/admin/force-deposit/<hotkey>", methods=["POST"])(self.force_deposit)
         self.app.route("/admin/refresh-account-size/<hotkey>", methods=["POST"])(self.refresh_account_size)
@@ -424,6 +427,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/v2/entity/subaccount/<synthetic_hotkey>", methods=["GET"])(self.v2_get_subaccount_dashboard)
         self.app.route("/entity/subaccount/payout", methods=["POST"])(self.calculate_subaccount_payout)
         self.app.route("/entity/set-endpoint", methods=["POST"])(self.set_entity_endpoint)
+        self.app.route("/entity/close", methods=["POST"])(self.close_permissionless_entity_miner)
         self.app.route("/entity/endpoint", methods=["GET"])(self.get_entity_endpoint)
 
         # Public HL trader lookup (no auth required)
@@ -4309,6 +4313,150 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if not success:
             return jsonify({'error': message}), 404 if 'not on the entity whitelist' in message else 400
         return jsonify({'status': 'success', 'message': message}), 200
+
+    def get_pem_blacklist(self):
+        """
+        List the blacklisted permissionless entity miners. Requires tier 500 access.
+
+        Example:
+        curl "http://localhost:48888/admin/entity-blacklist" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity blacklist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            return jsonify({'status': 'success', 'blacklist': self._entity_client.get_pem_blacklist()}), 200
+        except Exception as e:
+            logger.error(f"Error reading entity blacklist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+
+    def set_pem_blacklisted(self):
+        """
+        Blacklist a permissionless entity miner: validators refuse the orders it relays, traders cannot name it as their
+        referral, and its referral and terminal shares stay with its traders until the blacklist is lifted. Mothership
+        only; broadcast to the other validators. Requires tier 500 access.
+
+        JSON body:
+          hotkey: the permissionless entity miner's hotkey (SS58)
+
+        Example:
+        curl -X POST "http://localhost:48888/admin/entity-blacklist" \\
+          -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '{"hotkey": "5GhDr..."}'
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity blacklist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get('hotkey'), str):
+            return jsonify({'error': 'Body must be a JSON object with hotkey'}), 400
+        try:
+            success, message = self._entity_client.set_pem_blacklisted(data['hotkey'], True)
+        except Exception as e:
+            logger.error(f"Error updating entity blacklist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if not success:
+            return jsonify({'error': message}), 400
+        return jsonify({'status': 'success', 'message': message}), 200
+
+    def remove_pem_blacklisted(self, hotkey: str):
+        """
+        Lift a permissionless entity miner's blacklist: it relays orders and is paid its shares again, including those
+        of the weeks it was blacklisted. Mothership only; broadcast to the other validators. Requires tier 500 access.
+
+        Example:
+        curl -X DELETE "http://localhost:48888/admin/entity-blacklist/<hotkey>" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity blacklist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            success, message = self._entity_client.set_pem_blacklisted(hotkey, False)
+        except Exception as e:
+            logger.error(f"Error updating entity blacklist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if not success:
+            return jsonify({'error': message}), 404 if 'not blacklisted' in message else 400
+        return jsonify({'status': 'success', 'message': message}), 200
+
+    def close_permissionless_entity_miner(self):
+        """
+        Close a permissionless entity miner at its own request, for good: validators refuse the orders it relays,
+        traders cannot name it as their referral, and its referral and terminal shares stay with its traders. If it holds
+        no other role its entity slot is freed. Processed by the mothership and broadcast to the other validators.
+
+        Example:
+        curl -X POST http://localhost:48888/entity/close \\
+          -H "Content-Type: application/json" \\
+          -d '{
+            "entity_coldkey": "5FxY...",
+            "entity_hotkey": "5GhDr...",
+            "network": "finney",
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature over the sorted JSON of close_pem (true), entity_coldkey, entity_hotkey, network, nonce and timestamp, hex without 0x>"
+          }'
+
+        close_pem is signed but not sent, so the signature verifies on no other endpoint.
+        """
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({'error': 'Invalid JSON body'}), 400
+            for field in ('entity_coldkey', 'entity_hotkey', 'network', 'nonce', 'timestamp', 'signature'):
+                if field not in data:
+                    return jsonify({'error': f'Missing required field: {field}'}), 400
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
+            entity_coldkey, entity_hotkey = data['entity_coldkey'], data['entity_hotkey']
+            try:
+                keypair = Keypair(ss58_address=entity_coldkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'entity_coldkey must be an SS58 address, signature a hex string and '
+                                         'timestamp an integer'}), 400
+            message = json.dumps({
+                "close_pem": True,
+                "entity_coldkey": entity_coldkey,
+                "entity_hotkey": entity_hotkey,
+                "network": data['network'],
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
+            }, sort_keys=True).encode('utf-8')
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
+            if not is_valid:
+                return jsonify({'error': 'Invalid signature. Request unauthorized'}), 401
+            if not self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey):
+                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}", nonce=str(data['nonce']), timestamp=timestamp)
+            if not nonce_ok:
+                return jsonify({'error': nonce_error}), 401
+            success, result = self._entity_client.close_permissionless_entity_miner(entity_hotkey)
+        except Exception as e:
+            logger.error(f"Error closing permissionless entity miner: {e}")
+            logger.error(traceback.format_exc())
+            return jsonify({'error': 'Internal server error'}), 500
+        if not success:
+            return jsonify({'error': result}), 400
+        return jsonify({'status': 'success', 'message': result}), 200
 
     def eliminate_hotkey(self, hotkey: str):
         """

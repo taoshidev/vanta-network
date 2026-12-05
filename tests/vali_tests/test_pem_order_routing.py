@@ -36,6 +36,8 @@ class TestPemOrderRouting(unittest.TestCase):
     def setUp(self):
         self.registered = {TRADER.ss58_address, OTHER_TRADER.ss58_address, PEM.ss58_address, OTHER_PEM.ss58_address}
         self.pems = {PEM.ss58_address}
+        # PEMs that closed or were blacklisted: they keep the role
+        self.deactivated = set()
         # The elimination client's local cache, {hotkey: elimination row}: None until its first refresh lands
         self.eliminations = {}
 
@@ -45,7 +47,8 @@ class TestPemOrderRouting(unittest.TestCase):
         v.subtensor_ops_manager = Mock()
         v.subtensor_ops_manager.is_hotkey_registered_cached.side_effect = lambda hk: hk in self.registered
         v.entity_client = Mock()
-        v.entity_client.is_permissionless_entity_miner.side_effect = lambda hk: hk in self.pems
+        v.entity_client.is_permissionless_entity_miner.side_effect = (
+            lambda hk, active_only=False: hk in self.pems and not (active_only and hk in self.deactivated))
         v.elimination_client = Mock()
         v.elimination_client.get_from_local_cache.side_effect = self._from_elimination_cache
         v.order_rate_limiter = RateLimiter()
@@ -161,6 +164,18 @@ class TestPemOrderRouting(unittest.TestCase):
     def test_the_relay_must_be_a_permissionless_entity_miner(self):
         payload, signature = self._envelope(relay=OTHER_PEM)
         self.assertRejected(self._send(payload, signature, sender=OTHER_PEM), "not registered as a permissionless_entity_miner")
+
+    def test_a_closed_or_blacklisted_relay_is_refused(self):
+        self.deactivated.add(PEM.ss58_address)
+        payload, signature = self._envelope()
+        synapse = self._send(payload, signature)
+        self.assertRejected(synapse, f"The relay {PEM.ss58_address} has closed or been blacklisted")
+        self.assertEqual(synapse.error_code, "relay_deactivated")
+        self.assertFalse(synapse.should_retry)
+        self.validator.order_processor.validate.assert_not_called()
+        # Refused before the payload is claimed, so the same payload goes through once a blacklist is lifted
+        self.deactivated.clear()
+        self.assertTrue(self._send(payload, signature).successfully_processed)
 
     def test_an_eliminated_relay_is_refused(self):
         # An elimination leaves the entity's role in place, so the role check alone would let it keep relaying

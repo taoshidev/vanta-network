@@ -371,9 +371,22 @@ class EntityClient(RPCClientBase):
         """Remove a hotkey from the entity whitelist. Mothership only."""
         return self._server.remove_entity_whitelist_entry_rpc(hotkey)
 
-    def is_permissionless_entity_miner(self, hotkey: str) -> bool:
-        """True if `hotkey` is a registered entity with the permissionless_entity_miner role."""
-        return self._server.is_permissionless_entity_miner_rpc(hotkey)
+    def is_permissionless_entity_miner(self, hotkey: str, active_only: bool = False) -> bool:
+        """True if `hotkey` is a registered entity with the permissionless_entity_miner role; with active_only, one that
+        has neither closed nor been blacklisted."""
+        return self._server.is_permissionless_entity_miner_rpc(hotkey, active_only)
+
+    def get_pem_blacklist(self) -> Dict[str, dict]:
+        """Blacklisted permissionless entity miners: {hotkey: {"blacklisted_at_ms": int}}."""
+        return self._server.get_pem_blacklist_rpc()
+
+    def set_pem_blacklisted(self, hotkey: str, blacklisted: bool = True) -> Tuple[bool, str]:
+        """Blacklist a permissionless entity miner, or with blacklisted=False lift its blacklist. Mothership only."""
+        return self._server.set_pem_blacklisted_rpc(hotkey, blacklisted)
+
+    def close_permissionless_entity_miner(self, hotkey: str) -> Tuple[bool, str]:
+        """Close a permissionless entity miner at its own request, for good. Mothership only."""
+        return self._server.close_permissionless_entity_miner_rpc(hotkey)
 
     def get_entity_data(self, entity_hotkey: str) -> Optional[dict]:
         """

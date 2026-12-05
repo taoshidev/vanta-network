@@ -499,7 +499,7 @@ Relays an order a trader signed to the validators, for an entity registered as a
 - `origin_payload` (string, required): The exact string the trader signed. Do not re-serialize it
 - `origin_signature` (string, required): The trader hotkey's sr25519 signature over `origin_payload`, hex
 
-Before relaying, the server checks the trader's signature, that the payload names this miner's hotkey as `relay_hotkey` and this miner's netuid, that `timestamp_ms` is within the validators' window (at most 60 seconds old, 5 seconds ahead), and that the signal is valid, so an order the validators would refuse fails fast. The validators repeat these checks and also require this hotkey to hold the `permissionless_entity_miner` role and not be eliminated (`relay_eliminated`).
+Before relaying, the server checks the trader's signature, that the payload names this miner's hotkey as `relay_hotkey` and this miner's netuid, that `timestamp_ms` is within the validators' window (at most 60 seconds old, 5 seconds ahead), and that the signal is valid, so an order the validators would refuse fails fast. The validators repeat these checks and also require this hotkey to hold the `permissionless_entity_miner` role, not be eliminated (`relay_eliminated`), and not have closed or been blacklisted (`relay_deactivated`).
 
 **Success Response (200):** as [`/api/submit-order`](miner_rest_server.md), plus the trader and the relay:
 ```json

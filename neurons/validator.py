@@ -729,7 +729,9 @@ class Validator(ValidatorBase):
             if error_message is None:
                 check_failure = check_retry = None
                 try:
-                    is_relay = self.entity_client.is_permissionless_entity_miner(miner_hotkey)
+                    is_relay = self.entity_client.is_permissionless_entity_miner(miner_hotkey, active_only=True)
+                    # Asked again only for a refusal, to tell a closed or blacklisted relay from one without the role
+                    holds_role = is_relay or self.entity_client.is_permissionless_entity_miner(miner_hotkey)
                     # An elimination leaves the entity's role in place, so it is checked on its own, in the elimination
                     # client's local cache (refreshed every 5 seconds, no RPC per order). The cache is None until its
                     # first refresh lands, which is refused for a retry rather than read as "not eliminated"
@@ -745,9 +747,12 @@ class Validator(ValidatorBase):
                     synapse.error_message = f"Could not check the relay {miner_hotkey}. Please try again shortly."
                     logger.error(f"Relay check failed for {miner_hotkey}: {check_failure}")
                     return synapse
-                if not is_relay:
+                if not holds_role:
                     error_message = f"{miner_hotkey} is not registered as a permissionless_entity_miner"
                     error_code = OrderErrorCode.NOT_PERMISSIONLESS_ENTITY_MINER.value
+                elif not is_relay:
+                    error_message = f"The relay {miner_hotkey} has closed or been blacklisted"
+                    error_code = OrderErrorCode.RELAY_DEACTIVATED.value
                 elif miner_hotkey in eliminations:
                     reason = eliminations[miner_hotkey]["reason"]
                     error_message = f"The relay {miner_hotkey} has been eliminated ({reason})"
