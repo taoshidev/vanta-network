@@ -907,6 +907,36 @@ class TestCollateralTransactionSafety(TestBase):
         self.assertEqual(len(under_lock), 1 + m.SLASH_CONFIRM_ATTEMPTS)
         self.assertTrue(all(under_lock))
 
+    def test_failure_returned_from_inside_the_lock_is_not_a_chain_success(self):
+        """A deposit whose extrinsic does not decode and a slash that did not land both return from inside
+        _chain_write; neither may advance the health check's last chain success."""
+        from unittest.mock import MagicMock, patch
+        from vali_objects.contract.validator_contract_manager import ValidatorContractManager
+
+        self.addCleanup(setattr, ValidatorContractManager, "_last_chain_success_ms", None)
+        ValidatorContractManager._last_chain_success_ms = 1
+        m = self._make_manager()
+        m.SLASH_CONFIRM_INTERVAL_S = 0
+        m.collateral_manager.decode_extrinsic.side_effect = ValueError("bad extrinsic")
+        m.get_miner_collateral_balance = MagicMock(side_effect=[500.0] + [None] * m.SLASH_CONFIRM_ATTEMPTS)
+        m.collateral_manager.slash.side_effect = RuntimeError("execution reverted")
+        with patch.object(ValiUtils, "get_secret", return_value="secret"):
+            self.assertFalse(m.process_deposit_request("00")["successfully_processed"])
+            self.assertFalse(m.slash_miner_collateral(self.HOTKEY, 10.0))
+        self.assertEqual(ValidatorContractManager._last_chain_success_ms, 1)
+        self.assertEqual(m.health_check()["last_chain_success_ms"], 1)
+
+    def test_landed_slash_is_a_chain_success(self):
+        from unittest.mock import patch
+        from vali_objects.contract.validator_contract_manager import ValidatorContractManager
+
+        self.addCleanup(setattr, ValidatorContractManager, "_last_chain_success_ms", None)
+        ValidatorContractManager._last_chain_success_ms = 1
+        m = self._make_manager()
+        with patch.object(ValiUtils, "get_secret", return_value="secret"):
+            self.assertTrue(m.slash_miner_collateral(self.HOTKEY, 10.0))
+        self.assertGreater(ValidatorContractManager._last_chain_success_ms, 1)
+
     def _slash_behind_held_lock(self, m, balance, change_while_waiting, slash_amount):
         """Run a slash while another transaction holds the signing lock, apply change_while_waiting to the
         balance once the slash is waiting, then release the lock. Returns the slash's result."""

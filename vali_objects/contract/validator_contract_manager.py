@@ -333,6 +333,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
     # service then hangs until restarted). Class-level: there is one signer per process.
     _CHAIN_WRITE_LOCK = threading.RLock()
     _chain_write_active: Optional[dict] = None
+    # Set where a transaction (or a balance read) is known to have succeeded, never on leaving _chain_write:
+    # an early return out of it is as often a failure (a bad extrinsic, an unconfirmed slash) as a success
     _last_chain_success_ms: Optional[int] = None
     # How long a transaction waits for the one ahead of it before giving up, having sent nothing
     CHAIN_WRITE_LOCK_TIMEOUT_S = 240.0
@@ -356,7 +358,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                                    "alerted": False}
         try:
             yield
-            cls._last_chain_success_ms = TimeUtil.now_in_millis()
         finally:
             cls._chain_write_active = previous
             cls._CHAIN_WRITE_LOCK.release()
@@ -675,6 +676,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         # The deposit is on chain from here on: nothing below may turn it into a reported failure, or the
         # miner retries a deposit that already landed.
         deposited_theta = self.to_theta(deposited_balance.rao)
+        ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
         self._journal(op_id, "deposit", "succeeded", miner_hotkey, amount_theta=deposited_theta)
         logger.info(f"Deposit successful: {deposited_theta} Theta deposited to miner: {miner_hotkey}")
         self._after_collateral_change(miner_hotkey, deposited_theta, "deposit")
@@ -733,6 +735,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 finally:
                     del owner_address
                     del owner_private_key
+            ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
             self._journal(op_id, "force_deposit", "succeeded", miner_hotkey, amount_theta=amount)
             logger.info(f"Force deposit successful: {amount} Theta deposited for {miner_hotkey}")
         except Exception as e:
@@ -1221,6 +1224,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 del owner_private_key
                 del vault_password
             returned_theta = self.to_theta(withdrawn_balance.rao)
+            ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
             self._journal(op_id, "withdraw", "succeeded", miner_hotkey, amount_theta=returned_theta)
         if query_result.get("owed_slash") and slashed:
             try:
@@ -1336,6 +1340,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         f"{slash_amount} Theta slash executed; treating it as successful so it is not charged again"
                     )
 
+                ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
                 self._journal(op_id, "slash", "succeeded", miner_hotkey, amount_theta=slash_amount)
                 logger.info(f"Successfully slashed {slash_amount} Theta from {miner_hotkey}")
 
@@ -1352,6 +1357,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         vault_wallet=self.wallet,
                         wallet_password=vault_password,
                     )
+                    ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
                     self._journal(burn_op_id, "burn", "succeeded", miner_hotkey, amount_theta=burn_amount)
                     logger.info(f"Successfully burned {burn_amount} of {slash_amount} slashed Theta for {miner_hotkey}")
                 except Exception as e:
