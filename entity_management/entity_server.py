@@ -403,6 +403,10 @@ class EntityServer(RPCServerBase):
         has neither closed nor been blacklisted."""
         return self._manager.is_permissionless_entity_miner(hotkey, active_only)
 
+    def get_active_pem_takes_rpc(self) -> Dict[str, float]:
+        """The take of each active permissionless entity miner."""
+        return self._manager.get_active_pem_takes()
+
     def get_pem_blacklist_rpc(self) -> Dict[str, dict]:
         """Blacklisted permissionless entity miners."""
         return self._manager.get_pem_blacklist()

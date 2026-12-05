@@ -63,7 +63,7 @@ These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_
 2. The PEM posts the payload and signature unchanged to its entity miner's `POST /api/pem/submit-order` ([entity_miner_rest_server.md](entity_miner_rest_server.md#relay-a-traders-order)), which sends them to the validators in `SendSignal`.
 3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
 
-Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The profit share is meant to apply only to a position opened and closed through the same PEM.
+Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The terminal share follows these orders: each week it goes to the PEMs whose orders realized the trader's profit (see below).
 
 ### Closing and the blacklist
 
@@ -72,7 +72,19 @@ Every order the trader places through the PEM records the PEM as `relay_hotkey`,
 - A lifted blacklist restores all of that, including the shares of the weeks it was blacklisted. A close is never undone.
 - An entity miner role the hotkey also holds, and its subaccounts, are not affected.
 
-**Not yet in place:** the profit share is recorded but not yet paid; the PEM's emissions are its entity dust weight. A PEM's validator API key (`vanta entity apikey`, tier 200) can read every miner's data, not only its own traders'.
+### Profit share
+
+A trader's weekly payout G (its realized PnL above the high-water mark, scaled and withheld as for any standard account) is split three ways, recomputed at every weight setting:
+
+- **Referral**: the PEM named at opening is paid (`pem_take` − 1%) × G, whichever terminal the trader used that week.
+- **Terminal**: 1% × G (`ValiConfig.PEM_TERMINAL_SHARE`) goes to the PEMs that relayed the trader's orders, in proportion to the profit each one's orders realized that week. A PEM whose orders lost on balance gets none of it; the part earned by orders the trader sent directly stays with the trader, as does all of it in a week no group made a profit. A trader with no referral (every account opened before referrals) still pays the terminal share out of its own part.
+- **Trader**: the rest. With a 20% take and every order through its referral, the trader keeps 80%.
+
+For example, a trader with a 20% referral owed $1,000, whose week realized $300 through PEM A, −$100 through A and $100 through PEM B, and $200 sent directly: the referral is paid $190, A $4 (200 of the 500 in profit), B $2, and the trader $804.
+
+A PEM is paid its shares as emission to its own hotkey, the way a standard account is paid: its weight is capped at what it is still owed, a week's shortfall carries to the next, and when the week's emissions do not cover everything owed it is cut pro rata like everyone else. A hotkey that is also an entity miner counts the emission it receives against its subaccounts' payout and its shares in proportion to what each is owed. Shares are paid only while the PEM is active and registered on the subnet: a closed or blacklisted PEM's shares stay with its traders (a lifted blacklist is owed the weeks it missed again), and one that is not registered is owed them until it is.
+
+**Not yet in place:** a PEM's validator API key (`vanta entity apikey`, tier 200) can read every miner's data, not only its own traders'.
 
 ## Collateral Requirements
 

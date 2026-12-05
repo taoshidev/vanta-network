@@ -53,15 +53,18 @@ class TestPemStatus(TestBase):
 
     def test_a_blacklist_keeps_the_role_but_not_the_activity_until_lifted(self):
         self.assertTrue(self.mothership.is_permissionless_entity_miner(PEM_HOTKEY, active_only=True))
+        self.assertEqual(self.mothership.get_active_pem_takes(), {PEM_HOTKEY: 0.2})
         success, message = self.mothership.set_pem_blacklisted(PEM_HOTKEY, True)
         self.assertTrue(success, message)
         self.assertTrue(self.mothership.is_permissionless_entity_miner(PEM_HOTKEY))
         self.assertFalse(self.mothership.is_permissionless_entity_miner(PEM_HOTKEY, active_only=True))
+        self.assertEqual(self.mothership.get_active_pem_takes(), {})  # paid no shares while blacklisted
         self.assertEqual(set(self.mothership.get_pem_blacklist()), {PEM_HOTKEY})
         self.assertFalse(self.mothership.set_pem_blacklisted(PEM_HOTKEY, True)[0])
         success, message = self.mothership.set_pem_blacklisted(PEM_HOTKEY, False)
         self.assertTrue(success, message)
         self.assertTrue(self.mothership.is_permissionless_entity_miner(PEM_HOTKEY, active_only=True))
+        self.assertEqual(self.mothership.get_active_pem_takes(), {PEM_HOTKEY: 0.2})
         self.assertEqual(self.mothership.get_pem_blacklist(), {})
         success, message = self.mothership.set_pem_blacklisted(PEM_HOTKEY, False)
         self.assertFalse(success)
@@ -73,6 +76,7 @@ class TestPemStatus(TestBase):
         self.assertIsNotNone(self._entity().pem_closed_at_ms)
         self.assertEqual(self._entity().roles, [PEM])
         self.assertFalse(self.mothership.is_permissionless_entity_miner(PEM_HOTKEY, active_only=True))
+        self.assertEqual(self.mothership.get_active_pem_takes(), {})
         self.assertFalse(self.mothership.close_permissionless_entity_miner(PEM_HOTKEY)[0])
         # Blacklisting and lifting it never reopens it
         self.assertTrue(self.mothership.set_pem_blacklisted(PEM_HOTKEY, True)[0])

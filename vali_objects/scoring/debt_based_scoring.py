@@ -41,7 +41,7 @@ Important Notes:
 - Uses real-time subtensor queries for emission rate estimation
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import List, Tuple
 
@@ -518,6 +518,49 @@ class DebtBasedScoring:
             result[hotkey] = settlements
 
         return result
+
+    @staticmethod
+    def split_pem_shares(
+        settlements: dict[str, list[PayoutSettlement]],
+        referrals: dict[str, str],
+        active_pem_takes: dict[str, float],
+    ) -> tuple[dict[str, list[PayoutSettlement]], dict[str, dict[int, float]]]:
+        """Split each standard account's weekly payout G with the permissionless entity miners it owes. The referral
+        named at opening is paid (pem_take - PEM_TERMINAL_SHARE) x G, whoever relays; PEM_TERMINAL_SHARE x G goes to
+        the relays of the week's orders, in proportion to the profit each one's orders realized (a relay whose orders
+        lost on balance gets none), the part earned by orders sent directly (or relayed by the trader itself) staying
+        with the trader, as does all of it when no group made a profit (a payout of settled weeks carries no orders).
+        Only active PEMs (active_pem_takes: neither closed nor blacklisted, as of now) are paid; an inactive one's share
+        stays with the trader. Returns the settlements with each week's payout_penalized cut to the trader's part (new
+        objects; those given are not changed) and each PEM's shares, {pem: {week_start_ms: usd}}."""
+        terminal_share = ValiConfig.PEM_TERMINAL_SHARE
+        split_settlements, pem_shares = {}, {}
+        for hotkey, weeks in settlements.items():
+            referral = referrals.get(hotkey)
+            referral_take = active_pem_takes.get(referral) if referral and referral != hotkey else None
+            split_weeks = []
+            for week in weeks:
+                gross = week.payout_penalized
+                if gross <= 0:
+                    split_weeks.append(week)
+                    continue
+                shares = {}
+                if referral_take is not None:
+                    shares[referral] = max(0.0, referral_take - terminal_share) * gross
+                realized = {}
+                for order in week.orders:
+                    relay = order.relay_hotkey if order.relay_hotkey != hotkey else None
+                    realized[relay] = realized.get(relay, 0.0) + order.realized_pnl
+                total_profit = sum(max(0.0, pnl) for pnl in realized.values())
+                for relay, pnl in realized.items():
+                    if relay is not None and pnl > 0 and relay in active_pem_takes:
+                        shares[relay] = shares.get(relay, 0.0) + terminal_share * gross * pnl / total_profit
+                for pem, usd in shares.items():
+                    pem_weeks = pem_shares.setdefault(pem, {})
+                    pem_weeks[week.start_ms] = pem_weeks.get(week.start_ms, 0.0) + usd
+                split_weeks.append(replace(week, payout_penalized=gross - sum(shares.values())) if shares else week)
+            split_settlements[hotkey] = split_weeks
+        return split_settlements, pem_shares
 
     @staticmethod
     def compute_results(
