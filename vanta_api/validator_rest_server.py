@@ -3739,6 +3739,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             subaccount_id = data['subaccount_id']
             reason = data.get('reason', 'manual_elimination')
 
+            # Only the entity's own key (issued under its hotkey by /request-api-key) or an admin key: any tier-200
+            # key would otherwise eliminate any entity's subaccounts
+            if (not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER)
+                    and self.api_key_to_alias.get(api_key) != entity_hotkey):
+                return jsonify({'error': "This API key can only eliminate its own entity's subaccounts"}), 403
+
             # Validate subaccount_id is an integer
             try:
                 subaccount_id = int(subaccount_id)
@@ -4570,6 +4576,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 start_time_ms,
                 end_time_ms
             )
+
+            # Only the entity's own key or an admin key reads a subaccount's payout
+            if payout_data and not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+                payout_entity, _ = parse_synthetic_hotkey(payout_data.get('hotkey') or '')
+                if payout_entity is None or self.api_key_to_alias.get(api_key) != payout_entity:
+                    return jsonify({'error': "This API key can only read its own entity's subaccounts"}), 403
 
             if payout_data:
                 return jsonify({

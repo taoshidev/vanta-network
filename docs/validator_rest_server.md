@@ -2646,6 +2646,8 @@ This section is only included if the subaccount is eliminated.
 
 Manually eliminate a subaccount. This permanently disables trading for the subaccount.
 
+Requires the entity's own API key (the one `/request-api-key` or `/entity/register` returns, stored under the entity hotkey) or an admin key (tier 500); any other key, including another entity's, gets 403.
+
 **Request Body:**
 ```json
 {
@@ -2671,7 +2673,7 @@ Manually eliminate a subaccount. This permanently disables trading for the subac
 **Example:**
 ```bash
 curl -X POST http://localhost:48888/entity/subaccount/eliminate \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
+  -H "Authorization: Bearer YOUR_ENTITY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "entity_hotkey": "5GhDr3xy...abc",
@@ -2691,6 +2693,8 @@ curl -X POST http://localhost:48888/entity/subaccount/eliminate \
 `POST /entity/subaccount/payout`
 
 Calculate payout for a subaccount based on debt ledger checkpoints within a specified time range. This endpoint aggregates performance data from the debt ledger to determine earnings over a period.
+
+Requires the API key of the entity that owns the subaccount, or an admin key (tier 500); any other key gets 403.
 
 **Request Body:**
 ```json
@@ -2733,7 +2737,7 @@ Calculate payout for a subaccount based on debt ledger checkpoints within a spec
 **Example:**
 ```bash
 curl -X POST http://localhost:48888/entity/subaccount/payout \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
+  -H "Authorization: Bearer YOUR_ENTITY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "subaccount_uuid": "550e8400-e29b-41d4-a716-446655440000",
