@@ -164,6 +164,19 @@ class Order(Signal):
         """
         return values
 
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_order_type(cls, values):
+        """
+        Overrides inherited normalize_order_type from Signal.
+        A stored order (disk, checkpoint, sync, websocket) is a record of what was applied: its order_type stays a
+        string here, so the LONG/SHORT entry rules in validate_order_type skip it as they always did, and an order
+        accepted before those rules held for strings (e.g. a LONG with a negative size, which reduced the position)
+        still loads. Field parsing still converts it to OrderType. Orders built in code pass the enum and are
+        still checked; miner signals are checked as Signal.
+        """
+        return values
+
     @classmethod
     def from_dict(cls, order_dict):
         """

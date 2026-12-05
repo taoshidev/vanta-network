@@ -121,6 +121,29 @@ Open the trading account of a miner on the [standard account track](miner.md#sta
 - `--tier` - Leverage tier: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
 - `--prompt/--no-prompt` - Whether to prompt for confirmation
 
+### Miner Data
+
+These commands read your own data from the validator, signed with your wallet's **hotkey** (no API key and no coldkey password needed; see [Reading One Hotkey's Data](validator_rest_server.md#reading-one-hotkeys-data)). They print JSON, so the output can be piped or redirected.
+
+#### Dashboard
+```bash
+vanta miner dashboard [OPTIONS]
+```
+Your miner's dashboard (`GET /miner/<hotkey>`): challenge period, drawdown, account size, positions, limit orders, ledger and statistics.
+
+#### Positions
+```bash
+vanta miner positions [OPTIONS]
+```
+Your miner's live positions, open and closed (`GET /miner-positions/<hotkey>`).
+
+**Options (both commands):**
+- `--wallet-name, --name` - Name of the wallet (required)
+- `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)
+- `--hotkey, --wallet_hotkey` - Hotkey name
+- `--network` - Network to connect to (default: `finney`)
+- `--subaccount` - For an entity: read subaccount `N` (`{entity_hotkey}_{N}`) instead of the entity hotkey
+
 ### Entity Management
 
 These commands are for entity miners. See the [entity miner guide](entity_miner.md) for the full workflow.

@@ -185,15 +185,13 @@ validation/miners/
 validation/outputs/
 validation/plagiarism/
 validation/tmp/
+validation/collateral_operations.jsonl*
 validation/*.bak*
 tests/validation/miners/
 tests/validation/plagiarism/
 
 # Migration tracking
 runnable/migrations/migrations_completed.txt
-
-# Miner build files
-miner_objects/miner_dashboard/*.tsbuildinfo
 
 # macOS files
 .DS_Store

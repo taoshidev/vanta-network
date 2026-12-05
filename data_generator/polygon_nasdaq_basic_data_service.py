@@ -9,7 +9,7 @@ from polygon.websocket import WebSocketClient, Feed, Market
 
 from data_generator.base_data_service import BaseDataService, POLYGON_PROVIDER_NAME
 from shared_objects.error_utils import ErrorUtils
-from time_util.time_util import TimeUtil
+from time_util.time_util import TimeUtil, EQUITY_LIMIT_ONLY_SESSIONS
 from vali_objects.trade_pair import TradePair, TradePairCategory, TradePairSource
 from vali_objects.vali_config import ValiConfig
 from vali_objects.vali_dataclasses.price_source import PriceSource, NASDAQ_BASIC_SOURCE, NASDAQ_BASIC_TRADE_SOURCE
@@ -29,10 +29,11 @@ class PolygonNasdaqBasicDataService(BaseDataService):
 
     Storage: the newest quote per ticker is always kept, and the last quote of every
     NASDAQ_QUOTE_TRACKER_SAMPLE_MS window goes into the recent event tracker. Round-lot trades with a tradable
-    sale condition are kept during pre-market and after-hours only. Messages are parsed off the websocket's
+    sale condition are kept during pre-market, after-hours and the night session only. Messages are parsed off the websocket's
     event loop by a worker thread so a slow parse cannot back up the socket.
 
-    The connection stays up through pre-market and after-hours (not just regular hours) for those trades.
+    The connection stays up through pre-market, after-hours and the night session (not just regular hours) for
+    those trades; it closes in the 20:00-21:00 ET pause and whenever there is no session.
     """
 
     def __init__(self, api_key, disable_ws=False, running_unit_tests=False):
@@ -150,8 +151,8 @@ class PolygonNasdaqBasicDataService(BaseDataService):
         logger.info(f"Created {self.provider_name} websocket for {tpc}. feed {Feed.NasdaqBasicBusiness.name}")
 
     def _websocket_session_active(self, trade_pair: TradePair) -> bool:
-        # Stay connected through pre-market and after-hours, when trades fill limit orders
-        return self._session_at(TimeUtil.now_in_millis()) in ('pre', 'regular', 'post')
+        # Stay connected through pre-market, after-hours and the night session, when trades fill limit orders
+        return self._session_at(TimeUtil.now_in_millis()) in ('regular',) + EQUITY_LIMIT_ONLY_SESSIONS
 
     def _client_unavailable_delay_s(self, tpc) -> float:
         retry_at_s = self._entitlement_retry_at_s if self.entitled is False else 0.0
@@ -331,7 +332,7 @@ class PolygonNasdaqBasicDataService(BaseDataService):
             self.n_trades += 1
 
         # Trades only fill limit orders outside regular hours
-        if self._session_at(t) not in ('pre', 'post'):
+        if self._session_at(t) not in EQUITY_LIMIT_ONLY_SESSIONS:
             return
 
         price = m.get('p') or 0.0
@@ -377,7 +378,7 @@ class PolygonNasdaqBasicDataService(BaseDataService):
     # ==================== Lookup ====================
 
     def get_trades_in_range(self, trade_pair: TradePair, start_ms: int, end_ms: int) -> List[PriceSource]:
-        """Stored trades (pre-market/after-hours, round lots, tradable conditions) with start_ms in [start_ms, end_ms]."""
+        """Stored trades (pre-market/after-hours/night session, round lots, tradable conditions) with start_ms in [start_ms, end_ms]."""
         trades = self.trade_pair_to_recent_trades.get(trade_pair.trade_pair)
         return sorted((ps for ps in list(trades) if start_ms <= ps.start_ms <= end_ms), key=lambda ps: ps.start_ms) if trades else []
 

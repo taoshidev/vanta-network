@@ -108,15 +108,17 @@ All times are US Eastern (ET).
 | Indices (Hyperliquid perps, e.g. SP500USDC) | 24/7 |
 | Equity perps on Hyperliquid (USDC pairs) | 24/7 |
 | Forex | Sunday 17:00 to Friday 17:00, closed on forex holidays (see [Holidays](#holidays)) |
-| Equities (Vanta stocks/ETFs, e.g. AAPL) | Pre-market 04:00–09:30, regular session 09:30–16:00, after-hours 16:00–20:00, on NYSE/Nasdaq trading days |
+| Equities (Vanta stocks/ETFs, e.g. AAPL) | Night session 21:00–04:00 (the evening before), pre-market 04:00–09:30, regular session 09:30–16:00, after-hours 16:00–20:00, on NYSE/Nasdaq trading days. Closed 20:00–21:00 |
 
 Equities follow the NYSE/Nasdaq calendar: closed on exchange holidays, and on early-close days (e.g. the day after Thanksgiving) the regular session ends at 13:00 and there is **no after-hours session**.
+
+The night session (Nasdaq 23/5, from Sunday 2026-12-06 21:00 ET) belongs to the next trading day: it runs Sunday to Thursday nights, never on Friday or Saturday night, and not on the night before an exchange holiday (e.g. none on Christmas Eve).
 
 ### Order types by session
 
 For 24/7 asset classes every order type is accepted and can fill at any time. Forex behaves like the equities "Closed" column outside forex hours and like the "Regular" column during them.
 
-| Order type | Equities pre-market | Equities regular session | Equities after-hours | Closed (equities overnight, weekends, holidays; forex outside hours) |
+| Order type | Equities night session and pre-market | Equities regular session | Equities after-hours | Closed (equities 20:00–21:00, weekends, holidays; forex outside hours) |
 |---|---|---|---|---|
 | `MARKET` (including `FLAT`) | Rejected | Accepted, fills immediately | Rejected | Rejected |
 | `FLAT_ALL` | Does not close equity positions | Closes positions | Does not close equity positions | Does not close positions in closed markets |
@@ -125,19 +127,19 @@ For 24/7 asset classes every order type is accepted and can fill at any time. Fo
 | `BRACKET` (stop loss / take profit), trailing stops | Accepted and stored; not triggered | Accepted; triggers | Accepted and stored; not triggered | Accepted and stored; not triggered |
 | `LIMIT_CANCEL`, `LIMIT_EDIT` | Accepted | Accepted | Accepted | Accepted |
 
-`LIMIT` orders cannot be `FLAT`. To reduce or close an equity position during pre-market or after-hours, send a `LIMIT` order in the opposite direction (e.g. a `SHORT` limit to reduce a `LONG` position).
+`LIMIT` orders cannot be `FLAT`. To reduce or close an equity position during the night session, pre-market or after-hours, send a `LIMIT` order in the opposite direction (e.g. a `SHORT` limit to reduce a `LONG` position).
 
 ### How equity orders fill
 
 **Regular session.** Market orders and limit orders fill against the quote: buys (`LONG`, or `FLAT` closing a short) at the ask, sells (`SHORT`, or `FLAT` closing a long) at the bid. Limit fills never fill worse than your `limit_price`. Validators with the Nasdaq Basic data feed use real Nasdaq quotes (or Databento quotes, whichever is closest in time). Validators without it use the Business fair market value (FMV), where bid and ask are the same price. Open equity positions are valued at the price they could be closed at: longs at the bid, shorts at the ask.
 
-**Pre-market and after-hours (LIMIT orders only).** A limit order fills when a qualifying trade prints **at or through** your `limit_price` after the order was placed:
+**Night session, pre-market and after-hours (LIMIT orders only).** A limit order fills when a qualifying trade prints **at or through** your `limit_price` after the order was placed:
 - `LONG` limit: a trade at or below `limit_price`. `SHORT` limit: a trade at or above `limit_price`.
-- Qualifying trades are round lots (100 shares or more) reported on the Nasdaq Basic feed. Odd lots, average-price, out-of-sequence, derivatively priced, contingent, prior-reference, closing-auction and similar prints do not count.
+- Qualifying trades are round lots (100 shares or more) reported on the Nasdaq Basic feed. Overnight (Form T) prints count. Odd lots, average-price, out-of-sequence, derivatively priced, contingent, prior-reference, closing-auction and similar prints do not count.
 - The fill price is your `limit_price`, with no slippage.
 - There is no immediate fill on submission. The order waits for a qualifying trade after it was placed.
 - Stop-limit, bracket (stop loss / take profit) and trailing-stop orders do not trigger until the next regular session.
-- Open equity positions are re-valued outside the regular session too, from the latest real-time quote (Nasdaq Basic quotes run to 20:00 ET), so equity and drawdown, the daily loss limit included, move with pre-market and after-hours prices. Overnight and on closed days the last quote stands. Since only limit orders fill in these sessions, a position you want out of before the open has to be closed with a limit order. A fill that reduces or closes a position realizes PnL at the limit price immediately.
+- Open equity positions are re-valued outside the regular session too, from the latest real-time quote (Nasdaq Basic quotes run through the night session, pre-market and after-hours), so equity and drawdown, the daily loss limit included, move with prices in those sessions. During the 20:00–21:00 pause and on closed days the last quote stands. Since only limit orders fill in these sessions, a position you want out of before the open has to be closed with a limit order. A fill that reduces or closes a position realizes PnL at the limit price immediately.
 
 ## Asset Class Selection
 Each miner selects a single asset class to compete in (crypto, forex, equities, or commodities), and competes only against other miners with the same asset class selection. Miners who do not select an asset class are restricted from placing orders. A miner on the [standard account track](#standard-account-track) selects none: its account trades all markets.
@@ -850,6 +852,17 @@ You may connect multiple miner hotkeys, and switch between them.
 Once connected, clicking the `Miner Dashboard` button will bring you to your logged in miner's page.
 
 ![Imgur](https://i.imgur.com/SrgtRpx.png)
+
+## From the command line
+
+You can also read your own miner's data straight from the validator, signed with the miner's hotkey (no API key needed):
+
+```bash
+vanta miner dashboard --wallet.name miner --wallet.hotkey default
+vanta miner positions --wallet.name miner --wallet.hotkey default
+```
+
+Any script can do the same by signing its requests: see [Reading One Hotkey's Data](validator_rest_server.md#reading-one-hotkeys-data). A miner can only read its own hotkey this way.
 
 ## Important Note
 

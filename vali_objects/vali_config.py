@@ -390,8 +390,11 @@ class ValiConfig:
     NASDAQ_QUOTE_MAX_SPREAD_BPS = 50  # wider quotes are dropped on receipt
     NASDAQ_ENTITLEMENT_RETRY_S = 600  # re-check entitlement this often after "not authorized" or failed connects
     NASDAQ_MIN_RECONNECT_INTERVAL_S = 15  # Massive asks for 10-30s between reconnects
-    # Nasdaq Basic trades (T.<ticker>), used to fill limit orders in pre-market and after-hours
+    # Nasdaq Basic trades (T.<ticker>), used to fill limit orders in pre-market, after-hours and the night session
     NASDAQ_TRADE_MIN_SIZE = 100  # round lots only
+    # Nasdaq 23/5 night session (21:00-04:00 ET, the evening before each trading day). Only night sessions starting
+    # at or after this moment exist, so earlier nights stay closed; None = no night session. Both networks.
+    NASDAQ_NIGHT_SESSION_START_MS = 1796608800000  # 2026-12-06 21:00 ET (2026-12-07 02:00 UTC), the first night session
     # Massive stocks sale conditions whose prints are not a tradable price: the ones consolidated feeds don't use
     # as the last price (Form T 12 and odd lot 37 aside, handled by session and size), plus closing-auction
     # prints and corrected closes so the 16:00 auction cannot fill after-hours limit orders.
@@ -655,6 +658,13 @@ class ValiConfig:
 
     # Minimum tier required for subaccount dashboard subscriptions
     SUBACCOUNT_SUBSCRIPTION_TIER = 200
+
+    # A signed read of one hotkey's data (Vanta-Hotkey / Vanta-Timestamp / Vanta-Signature) is accepted
+    # within this many ms of the validator's clock, either side
+    HOTKEY_READ_SIGNATURE_WINDOW_MS = 60_000
+
+    # Admin API keys: read every hotkey's data, never scoped to an entity
+    ADMIN_API_TIER = 500
 
     # Distributional statistics
     SOFTMAX_TEMPERATURE = 0.15

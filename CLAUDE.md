@@ -45,16 +45,6 @@ python tests/run_vali_testing_suite.py
 python tests/run_vali_testing_suite.py test_positions.py
 ```
 
-### Miner Dashboard (React/TypeScript)
-```bash
-cd miner_objects/miner_dashboard
-npm install
-npm run dev      # Development server
-npm run build    # TypeScript compilation + Vite build
-npm run lint     # ESLint
-npm run preview  # Preview production build
-```
-
 ## Architecture Overview
 
 ### Core Network Components
@@ -81,7 +71,6 @@ npm run preview  # Preview production build
   - `metagraph/` - Metagraph management and caching
   - Utilities: cache_controller, slack_notifier, error_utils
 - **`miner_objects/`** - Miner tooling
-  - `miner_dashboard/` - React/TypeScript dashboard for monitoring
   - `prop_net_order_placer.py` - Order placement utilities
   - `position_inspector.py` - Position analysis tools
 - **`entity_management/`** - Entity miners: entity registration, subaccount creation, bucket promotion, and payout calculation
@@ -93,6 +82,7 @@ npm run preview  # Preview production build
   - `base_rest_server.py` - Shared REST server base; `miner_rest_server.py`, `entity_miner_rest_server.py`, `validator_rest_server.py` - per-role REST servers for signal submission and queries
   - `websocket_server.py` / `websocket_client.py` - Real-time WebSocket communication
   - `miner_api_manager.py`, `entity_miner_api_manager.py`, `validator_api_manager.py` - API key and authentication management
+  - One-hotkey reads (`/miner/<hotkey>`, `/miner-positions/<hotkey>`, the per-hotkey ledgers, `/statistics/<hotkey>/`, `/challenge-period/<hotkey>`, `/orders/<hotkey>`, `/limit-orders/<hotkey>`, `/entity/<hotkey>`, the subaccount dashboards and limits) go through `ValidatorRestServer._authorize_hotkey_read`: an API key (an admin key, tier `ADMIN_API_TIER` 500, reads everything; below it an entity's key, recognised by its alias being a registered entity hotkey, reads only its entity and subaccounts; any other key reads at its tier) or the hotkey's (or its entity's) signature in `Vanta-Hotkey` / `Vanta-Timestamp` / `Vanta-Signature` over `{METHOD}|{path}|{timestamp}`, within 60s (`HOTKEY_READ_SIGNATURE_WINDOW_MS`); `vanta miner dashboard|positions` signs with the hotkey. Bulk endpoints are not scoped
   - `nonce_manager.py` - Request nonce handling
 - **`mining/`** - Signal processing pipeline
   - `received_signals/` - Incoming miner signals
@@ -142,7 +132,7 @@ The system uses a distributed RPC architecture for inter-process communication:
 - **Forex**: 28 tradable currency pairs (EUR/USD, GBP/USD, USD/JPY, etc.); USDMXN is blocked
   - Grouped into G1-G5 subcategories by liquidity/volume
 - **Equities**: Russell 1000 single stocks plus HL-matched additions (COIN, CRCL, MSTR, PLTR, SNDK, INTC, HOOD, SPCX) - priced via Massive Nasdaq Basic quotes (if the key has the expansion) or Business FMV, plus optional Databento
-  - Sessions (ET): regular 09:30–16:00; pre-market 04:00–09:30 and after-hours 16:00–20:00 are limit-only, filling at the limit price on round-lot Nasdaq Basic trades at or through it (`get_equity_session`); market orders, stops and brackets wait for the regular session. Open equity positions are re-valued outside the regular session as well, from the newest websocket quote of any age (`MDDChecker.get_sorted_price_sources`, `websocket_only=True`), so drawdown moves with extended-hours prices
+  - Sessions (ET): regular 09:30–16:00; night 21:00–04:00 (Nasdaq 23/5: the evening before each trading day, so Sunday–Thursday nights and none before a holiday, from `ValiConfig.NASDAQ_NIGHT_SESSION_START_MS`, 2026-12-06 21:00; 20:00–21:00 stays closed), pre-market 04:00–09:30 and after-hours 16:00–20:00 are limit-only (`EQUITY_LIMIT_ONLY_SESSIONS`), filling at the limit price on round-lot Nasdaq Basic trades at or through it (`get_equity_session`); market orders, stops and brackets wait for the regular session. Open equity positions are re-valued outside the regular session as well, from the newest websocket quote of any age (`MDDChecker.get_sorted_price_sources`, `websocket_only=True`), so drawdown moves with night and extended-hours prices
 - **Indices**: Hyperliquid index perps SP500USDC, XYZ100USDC, EWYUSDC. The 6 Vanta-native indices (SPX, DJI, NDX, VIX, FTSE, GDAXI) are blocked. There is no `indices` MinerAssetClass — index perps are reached through `hl_all`, `all_markets` or a pro account
 - **Commodities**: Hyperliquid perps GOLDUSDC, SILVERUSDC, COPPERUSDC, NATGASUSDC, PLATINUMUSDC, WTIOILUSDC. Vanta-native spot XAU/USD and XAG/USD are blocked in their favor
 
@@ -261,7 +251,7 @@ client.set_direct_server(server_instance)
 - **Data Visualization**: matplotlib 3.9.0
 - **Cloud Services**: Google Cloud Storage 2.17.0, Secret Manager 2.21.1
 - **Taoshi SDKs**:
-  - collateral_sdk@1.0.12 - Collateral management. `--collateral.chain_endpoint ws://<node>:9944` sends collateral traffic only (substrate on that URL, EVM on it over http(s)) through a self-hosted node; `ValidatorContractManager` keeps a public-endpoint SDK instance and a monitor thread switches between them every 60s on a health probe (genesis hash, EVM chain id, not syncing, within 20 blocks of the public endpoint), alerting Slack on each switch
+  - collateral_sdk@1.0.13 - Collateral management. Every transaction (deposit, withdraw, slash, burn, force deposit) runs one at a time under `ValidatorContractManager._chain_write` and is journaled to `validation/collateral_operations.jsonl`; one left without an outcome by a restart is reported to Slack at the next startup. `--collateral.chain_endpoint ws://<node>:9944` sends collateral traffic only (substrate on that URL, EVM on it over http(s)) through a self-hosted node; `ValidatorContractManager` keeps a public-endpoint SDK instance and a monitor thread switches between them every 60s on a health probe (genesis hash, EVM chain id, not syncing, within 20 blocks of the public endpoint), alerting Slack on each switch
 
 ## Production Deployment
 

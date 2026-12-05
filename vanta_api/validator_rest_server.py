@@ -441,6 +441,99 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         return None
 
+    def _authorize_hotkey_read(self, hotkey: str, tier_required: int = 0):
+        """
+        Decide whether the caller may read one hotkey's data (a miner, an entity or a subaccount).
+
+        Two credentials are accepted, both as request headers; either one is enough:
+
+        1. An API key (Authorization). An admin key (ValiConfig.ADMIN_API_TIER) reads every hotkey, live.
+           Below that, a key whose alias is a registered entity hotkey reads only that entity and its
+           subaccounts, live, whatever its tier. Any other key reads every hotkey at its tier, as
+           before: tier_required to be let in, tier 100 for the live view.
+        2. A signature: Vanta-Hotkey (the signer's ss58), Vanta-Timestamp (ms) and Vanta-Signature
+           (hex), the signer's sr25519 signature over "{METHOD}|{path}|{timestamp}", within
+           ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS of now. The signer must be the hotkey itself or the
+           entity whose subaccount it is. A signed read is live.
+
+        Returns (error_response, live_access): error_response is None when the read is allowed, else the
+        (body, status) to return; live_access says whether the caller gets live data rather than its key
+        tier's delayed file. With neither credential valid: 401; with one valid but not covering this
+        hotkey (another owner, too low a tier): 403.
+        """
+        entity_owner, _ = parse_synthetic_hotkey(hotkey)
+        owners = {hotkey, entity_owner} - {None}
+
+        key_error = None
+        api_key = self._get_api_key_safe()
+        if api_key is not None and self.is_valid_api_key(api_key):
+            # Admin keys see everything, whatever their alias
+            if self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+                return None, True
+            alias = self.api_key_to_alias.get(api_key)
+            # Entity keys are stored under the entity hotkey (/request-api-key); operator keys under
+            # names, which are not ss58, so they never reach the entity lookup.
+            alias_is_ss58 = False
+            if alias and self.can_access_tier(api_key, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER):
+                try:
+                    Keypair(ss58_address=alias)
+                    alias_is_ss58 = True
+                except Exception:
+                    pass
+            is_entity_key = False
+            if alias_is_ss58:
+                if not self._entity_client:
+                    return (jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE), False
+                try:
+                    is_entity_key = self._entity_client.get_entity_data(alias) is not None
+                except Exception as e:
+                    # Fail closed: an entity key must never fall through to the unscoped tier check
+                    logger.error(f"Error looking up entity for API key alias {alias}: {e}")
+                    return (jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE), False
+            if is_entity_key:
+                if alias in owners:
+                    return None, True
+                key_error = (jsonify({'error': 'This API key may only read its own entity and subaccounts'}),
+                             HTTPStatus.FORBIDDEN)
+            elif self.can_access_tier(api_key, tier_required):
+                return None, self.can_access_tier(api_key, 100)
+            else:
+                key_error = (jsonify({'error': f'Your API key does not have access to tier {tier_required} data'}),
+                             HTTPStatus.FORBIDDEN)
+
+        signer = request.headers.get('Vanta-Hotkey')
+        signature_hex = request.headers.get('Vanta-Signature')
+        timestamp_raw = request.headers.get('Vanta-Timestamp')
+        if not (signer or signature_hex or timestamp_raw):
+            return key_error or (jsonify({'error': 'Unauthorized access'}), HTTPStatus.UNAUTHORIZED), False
+
+        if not (signer and signature_hex and timestamp_raw):
+            signature_error = 'Vanta-Hotkey, Vanta-Timestamp and Vanta-Signature are all required'
+        else:
+            try:
+                timestamp = int(timestamp_raw)
+                signature = bytes.fromhex(signature_hex.removeprefix('0x'))
+            except ValueError:
+                timestamp, signature = None, None
+            if timestamp is None:
+                signature_error = 'Vanta-Timestamp must be an integer (ms) and Vanta-Signature hex'
+            elif abs(TimeUtil.now_in_millis() - timestamp) > ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS:
+                signature_error = 'Signature timestamp is outside the accepted window'
+            else:
+                message = f"{request.method}|{request.path}|{timestamp}".encode('utf-8')
+                try:
+                    is_valid = Keypair(ss58_address=signer).verify(message, signature)
+                except Exception:  # an invalid ss58 or a signature of the wrong length
+                    is_valid = False
+                if not is_valid:
+                    signature_error = 'Invalid signature'
+                elif signer not in owners:
+                    return key_error or (jsonify({'error': 'The signer may only read its own data'}),
+                                         HTTPStatus.FORBIDDEN), False
+                else:
+                    return None, True
+        return key_error or (jsonify({'error': signature_error}), HTTPStatus.UNAUTHORIZED), False
+
     def health_endpoint(self):
         """
         GET /api/health - Server health check.
@@ -542,22 +635,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         })
 
     def get_miner_positions_single(self, minerid):
-        api_key = self._get_api_key_safe()
+        access_error, live_access = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
-        # Check if the API key is valid
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        # Use the API key's tier for access
-        api_key_tier = self.get_api_key_tier(api_key)
-        if self.can_access_tier(api_key, 100) and self.position_manager:
+        if live_access and self.position_manager:
             existing_positions = self.position_manager.get_positions_for_one_hotkey(minerid, sort_positions=True, archived_positions=True)
             if not existing_positions:
                 return jsonify({'error': f'Miner ID {minerid} not found', 'positions':[]}), 404
             filtered_data = self._position_client.positions_to_dashboard_dict(existing_positions,
                                                                               TimeUtil.now_in_millis())
         else:
-            requested_tier = str(api_key_tier)
+            # Live callers fall back to the tier 100 file; key callers read their key tier's file
+            requested_tier = "100" if live_access else str(self.get_api_key_tier(self._get_api_key_safe()))
             f = ValiBkpUtils.get_miner_positions_output_path(suffix_dir=requested_tier)
             data = self._get_file(f)
 
@@ -602,18 +692,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         period, drawdown, elimination, account size, positions, limit orders,
         ledger, statistics), minus subaccount-specific info.
 
-        Requires tier 100 API access.
+        Requires a tier 100 API key, the entity's API key (its own hotkey and
+        subaccounts), or a signature from the hotkey or its entity
+        (see _authorize_hotkey_read).
 
         Example:
         curl -H "Authorization: Bearer YOUR_TIER_100_API_KEY" \
              http://localhost:48888/miner/YOUR_HOTKEY
         """
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        if not self.can_access_tier(api_key, 100):
-            return jsonify({'error': 'Your API key does not have access to tier 100 data'}), 403
+        access_error, _ = self._authorize_hotkey_read(hotkey, 100)
+        if access_error is not None:
+            return access_error
 
         query_args = request.args
         positions_time_ms = int(query_args.get("positions_time_ms", 0))
@@ -655,11 +744,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     # ============================================================================
 
     def get_emissions_ledger(self, minerid):
-        api_key = self._get_api_key_safe()
-
-        # Check if the API key is valid
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         # Use RPC getter to access emissions ledger via debt ledger manager
         data = self._debt_ledger_client.get_emissions_ledger(minerid)
@@ -670,11 +757,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return self._jsonify_with_custom_encoder(data)
 
     def get_miner_debt_ledger(self, minerid):
-        api_key = self._get_api_key_safe()
-
-        # Check if the API key is valid
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         data = self._debt_ledger_client.get_ledger(minerid)
 
@@ -684,11 +769,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return self._jsonify_with_custom_encoder(data)
 
     def get_perf_ledger(self, minerid):
-        api_key = self._get_api_key_safe()
-
-        # Check if the API key is valid
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         # Check if perf ledger client is available
         if not self._perf_ledger_client:
@@ -708,10 +791,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'Internal server error retrieving perf ledger data'}), 500
 
     def get_account_snapshots(self, minerid):
-        api_key = self._get_api_key_safe()
-
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         try:
             limit = int(request.args.get('limit', DEFAULT_SNAPSHOT_LIMIT))
@@ -760,11 +842,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'Internal server error retrieving debt ledger data'}), 500
 
     def get_penalty_ledger(self, minerid):
-        api_key = self._get_api_key_safe()
-
-        # Check if the API key is valid
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         # Use RPC getter to access penalty ledger via debt ledger manager
         data = self._debt_ledger_client.get_penalty_ledger(minerid)
@@ -829,9 +909,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         return jsonify({'error': 'Statistics data not found'}), 404
 
     def get_validator_checkpoint_statistics_unique(self, minerid):
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         # Grab the optional "checkpoints" query param; default it to "true"
         show_checkpoints = request.args.get("checkpoints", "true").lower()
@@ -855,9 +935,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         start_time_ms. If the miner is eliminated, the elimination reason is
         attached to that entry.
         """
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, _ = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         full_history = request.args.get('history', 'false').lower() == 'true'
 
@@ -912,10 +992,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     # ============================================================================
 
     def get_limit_orders_unique(self, minerid):
-        api_key = self._get_api_key_safe()
-
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
+        access_error, live_access = self._authorize_hotkey_read(minerid)
+        if access_error is not None:
+            return access_error
 
         # Parse status filter from query param
         status_param = request.args.get('status')
@@ -927,8 +1006,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if invalid:
                 return jsonify({'error': f'Invalid status values: {invalid}. Valid values are: unfilled, filled, cancelled'}), 400
 
-        api_key_tier = self.get_api_key_tier(api_key)
-        if self.can_access_tier(api_key, 100) and self._limit_order_client:
+        if live_access and self._limit_order_client:
             orders_data = self._limit_order_client.to_dashboard_dict(minerid, status_filter)
             if not orders_data:
                 return jsonify({'error': f'No limit orders found for miner {minerid}'}), 404
@@ -953,12 +1031,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Returns:
             {"unfilled": [...], "filled": [...], "cancelled": [...]}
         """
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        if not self.can_access_tier(api_key, 100):
-            return jsonify({'error': 'Your API key does not have access to tier 100 data'}), 403
+        access_error, _ = self._authorize_hotkey_read(minerid, 100)
+        if access_error is not None:
+            return access_error
 
         # Parse status filter
         status_param = request.args.get('status')
@@ -1354,7 +1429,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             # Process the withdrawal using verified data
             result = self.contract_manager.process_withdrawal_request(
-                amount=data['amount'],
+                amount=amount,
                 miner_coldkey=data['miner_coldkey'],
                 miner_hotkey=data['miner_hotkey'],
                 close_account=close_account,
@@ -3047,14 +3122,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Example:
         curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:48888/entity/5GhDr...
         """
-        # Check API key authentication
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        # Check if API key has tier 200 access
-        if not self.can_access_tier(api_key, 200):
-            return jsonify({'error': 'Your API key does not have access to tier 200 data'}), 403
+        access_error, _ = self._authorize_hotkey_read(entity_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+        if access_error is not None:
+            return access_error
 
         # Check if entity client is available
         if not self._entity_client:
@@ -3731,14 +3801,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         curl -H "Authorization: Bearer YOUR_API_KEY" \
              http://localhost:48888/entity/subaccount/entity_alpha_0
         """
-        # Check API key authentication
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        # Check if API key has tier 200 access
-        if not self.can_access_tier(api_key, 200):
-            return jsonify({'error': 'Your API key does not have access to tier 200 data'}), 403
+        access_error, _ = self._authorize_hotkey_read(synthetic_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+        if access_error is not None:
+            return access_error
 
         # Check if entity client is available
         if not self._entity_client:
@@ -3838,9 +3903,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         })
 
     def v2_get_subaccount_dashboard(self, synthetic_hotkey: str):
-        access_error_response = self._get_access_error_response()
-        if access_error_response is not None:
-            return access_error_response
+        access_error, _ = self._authorize_hotkey_read(synthetic_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+        if access_error is not None:
+            return access_error
+
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE
 
         try:
             subaccount_dashboard = self._entity_client.get_subaccount_dashboard(synthetic_hotkey)
@@ -3979,9 +4047,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         curl -H "Authorization: Bearer YOUR_API_KEY" \
              http://localhost:48888/subaccounts/5GhDr3xy...abc_0/limits
         """
-        access_error_response = self._get_access_error_response()
-        if access_error_response is not None:
-            return access_error_response
+        access_error, _ = self._authorize_hotkey_read(synthetic_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+        if access_error is not None:
+            return access_error
 
         if not self._entity_client:
             return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE

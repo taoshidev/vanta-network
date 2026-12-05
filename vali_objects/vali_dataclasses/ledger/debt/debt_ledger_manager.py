@@ -1116,6 +1116,13 @@ class DebtLedgerManager():
                     current_collateral = None
 
                 entity_collateral_penalty = 1.0 if required_collateral <= 0 else min(1.0, (current_collateral or 0.0) / required_collateral)
+                if entity_collateral_penalty < 1.0:
+                    current_str = "unavailable" if current_collateral is None else f"{current_collateral:.4f} theta"
+                    logger.info(
+                        f"[ENTITY_COLLATERAL_PENALTY] Entity {entity_hotkey}: penalty {entity_collateral_penalty:.4f} "
+                        f"(collateral {current_str} / required {required_collateral:.4f} theta, "
+                        f"shortfall {required_collateral - (current_collateral or 0.0):.4f} theta)"
+                    )
 
                 # Track per-subaccount HWM state for realized PnL across checkpoints, plus the
                 # escrow holding payouts withheld by a soft breach until a clean week releases them

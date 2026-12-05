@@ -8,7 +8,6 @@ class MinerConfig:
     STAKE_MIN = 1000  # Do not change from int
     AXON_NO_IP = "0.0.0.0"
 
-    DASHBOARD_API_PORT = 41511
     BASE_DIR = base_directory = BASE_DIR
 
     # Miner API Server configuration

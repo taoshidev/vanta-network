@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo  # Make sure to use Python 3.9 or later
 
 import pandas as pd
 
-from vali_objects.vali_config import TradePair, TradePairSource
+from vali_objects.vali_config import TradePair, TradePairSource, ValiConfig
 
 pd.set_option('future.no_silent_downcasting', True)
 from pandas.tseries.holiday import USFederalHolidayCalendar  # noqa: E402
@@ -25,6 +25,8 @@ MS_IN_24_HOURS = 86400000
 EASTERN_TZ = ZoneInfo('America/New_York')
 MS_IN_WEEK = 604_800_000
 S_IN_24_HOURS = 86400
+# Equities sessions outside the regular session where only LIMIT orders fill, against Nasdaq Basic trades
+EQUITY_LIMIT_ONLY_SESSIONS = ('pre', 'post', 'night')
 
 
 class ForexHolidayCalendar(USFederalHolidayCalendar):
@@ -244,9 +246,14 @@ class IndicesMarketCalendar:
 
     def get_equity_session_bounds(self, ticker, timestamp_ms) -> Tuple[str, int, int]:
         """
-        ('pre' | 'regular' | 'post' | 'closed', start_ms, end_ms): the equities session at timestamp_ms and the
-        [start_ms, end_ms) span it holds for. Uses the Eastern date, since after-hours (to 20:00 ET) runs past
-        midnight UTC in winter.
+        ('pre' | 'regular' | 'post' | 'night' | 'closed', start_ms, end_ms): the equities session at timestamp_ms
+        and the [start_ms, end_ms) span it holds for. Uses the Eastern date, since after-hours (to 20:00 ET) runs
+        past midnight UTC in winter.
+
+        The night session (Nasdaq 23/5) runs 21:00-04:00 ET on the evening before each trading day: Sunday to
+        Thursday nights, none before a holiday, and none starting before ValiConfig.NASDAQ_NIGHT_SESSION_START_MS.
+        Each Eastern date is split at midnight, so a night is two spans: 21:00-24:00 and 00:00-pre-market.
+        20:00-21:00 (the nightly pause) stays closed.
         """
         market_calendar = self.get_market_calendar(ticker)
         et_date = datetime.fromtimestamp(timestamp_ms / 1000, tz=EASTERN_TZ).date()
@@ -254,11 +261,26 @@ class IndicesMarketCalendar:
         next_day = et_date + timedelta(days=1)
         day_end_ms = int(datetime(next_day.year, next_day.month, next_day.day, tzinfo=EASTERN_TZ).timestamp() * 1000)
 
+        # Tonight's night session belongs to tomorrow's trading date, so it runs only if tomorrow trades
+        night_start_ms = ValiConfig.NASDAQ_NIGHT_SESSION_START_MS
+        tonight_ms = int(datetime(et_date.year, et_date.month, et_date.day, 21, tzinfo=EASTERN_TZ).timestamp() * 1000)
+        night_tonight = (night_start_ms is not None and tonight_ms >= night_start_ms
+                         and self.extended_session_times_ms(next_day, market_calendar.name) is not None)
+
         times = self.extended_session_times_ms(et_date, market_calendar.name)
         if times is None:
-            return 'closed', day_start_ms, day_end_ms
+            if not night_tonight:
+                return 'closed', day_start_ms, day_end_ms
+            if timestamp_ms < tonight_ms:
+                return 'closed', day_start_ms, tonight_ms
+            return 'night', tonight_ms, day_end_ms
         pre_ms, open_ms, close_ms, post_ms = times
         if timestamp_ms < pre_ms:
+            # Today trades, so last night's session ran if it started on or after the night session start
+            prev_day = et_date - timedelta(days=1)
+            last_night_ms = int(datetime(prev_day.year, prev_day.month, prev_day.day, 21, tzinfo=EASTERN_TZ).timestamp() * 1000)
+            if night_start_ms is not None and last_night_ms >= night_start_ms:
+                return 'night', day_start_ms, pre_ms
             return 'closed', day_start_ms, pre_ms
         if timestamp_ms < open_ms:
             return 'pre', pre_ms, open_ms
@@ -266,7 +288,11 @@ class IndicesMarketCalendar:
             return 'regular', open_ms, close_ms
         if timestamp_ms < post_ms:
             return 'post', close_ms, post_ms
-        return 'closed', max(post_ms, close_ms), day_end_ms
+        if not night_tonight:
+            return 'closed', max(post_ms, close_ms), day_end_ms
+        if timestamp_ms < tonight_ms:
+            return 'closed', max(post_ms, close_ms), tonight_ms
+        return 'night', tonight_ms, day_end_ms
 
 """
 Make a decorator called "timeme" which prints the function name and the time it took to complete.
@@ -323,13 +349,13 @@ class UnifiedMarketCalendar:
             raise ValueError("Unsupported trade pair category")
 
     def get_equity_session_bounds(self, trade_pair, timestamp_ms: int) -> Tuple[str, int, int] | None:
-        """('pre' | 'regular' | 'post' | 'closed', start_ms, end_ms) for Vanta equities, None for anything else."""
+        """('pre' | 'regular' | 'post' | 'night' | 'closed', start_ms, end_ms) for Vanta equities, None for anything else."""
         if not trade_pair.is_equities or trade_pair.src != TradePairSource.VANTA:
             return None
         return self.indices_calendar.get_equity_session_bounds(trade_pair.trade_pair_id, timestamp_ms)
 
     def get_equity_session(self, trade_pair, timestamp_ms: int) -> str | None:
-        """'pre', 'regular', 'post' or 'closed' for Vanta equities, None for anything else."""
+        """'pre', 'regular', 'post', 'night' or 'closed' for Vanta equities, None for anything else."""
         bounds = self.get_equity_session_bounds(trade_pair, timestamp_ms)
         return bounds[0] if bounds else None
 

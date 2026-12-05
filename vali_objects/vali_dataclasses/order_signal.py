@@ -232,6 +232,24 @@ class Signal(BaseModel):
 
         return values
 
+    # Defined last so it runs first among the mode='before' validators (reverse definition order). Keep it last.
+    @model_validator(mode='before')
+    @classmethod
+    def normalize_order_type(cls, values):
+        """Convert a string order_type to OrderType before the other validators compare it with the members.
+
+        These validators run before field parsing, so order_type is the raw input: an OrderType, or its string value
+        when the signal comes from JSON (a miner's signal validated again on the validator). OrderType is a plain
+        Enum, so the string never equals the member and the LONG/SHORT/FLAT rules would be skipped. A string that is
+        not an OrderType value is left as is for field parsing to refuse.
+        """
+        if isinstance(values, dict) and isinstance(values.get('order_type'), str):
+            try:
+                values['order_type'] = OrderType(values['order_type'])
+            except ValueError:
+                pass
+        return values
+
     @staticmethod
     def parse_trade_pair_from_signal(signal) -> TradePair | None:
         if not signal or not isinstance(signal, dict):

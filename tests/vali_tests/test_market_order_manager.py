@@ -767,7 +767,7 @@ class TestMarketOrderManager(TestBase):
         self.assertEqual(order.price_sources[0].source, 'Polygon_ws')
 
     # ============================================================================
-    # Test: pre-market / after-hours
+    # Test: pre-market / after-hours / night session
     # ============================================================================
 
     def set_session(self, session):
@@ -775,7 +775,7 @@ class TestMarketOrderManager(TestBase):
         self.live_price_fetcher_client.set_test_equity_session(session)
 
     def test_market_order_rejected_in_extended_hours(self):
-        for session in ('pre', 'post'):
+        for session in ('pre', 'post', 'night'):
             self.set_session(session)
             with self.assertRaises(SignalException) as ctx:
                 self.execute_live_equity(f"aapl_{session}", OrderType.LONG, TimeUtil.now_in_millis(), value=500.0)
@@ -794,6 +794,19 @@ class TestMarketOrderManager(TestBase):
                             start_ms=now_ms, websocket=True, bid=99.5, ask=99.5)
         order, position = self.market_order_manager.execute_order(
             self.DEFAULT_MINER_HOTKEY, "aapl_limit_post", TradePair.AAPL, ExecutionType.LIMIT, OrderType.LONG,
+            OrderSize(value=500.0), fill_price=100.0, trigger_price=100.0, price_sources=[trade], slippage=0,
+            order_src=OrderSource.LIMIT_FILLED, now_ms=now_ms, enforce_cooldown=False,
+        )
+        self.assertEqual(order.price, 100.0)
+        self.assertFalse(position.is_closed_position)
+
+    def test_limit_fill_allowed_in_night_session_at_fill_price(self):
+        self.set_session('night')
+        now_ms = TimeUtil.now_in_millis()
+        trade = PriceSource(source=NASDAQ_BASIC_TRADE_SOURCE, open=99.5, close=99.5, high=99.5, low=99.5, vwap=99.5,
+                            start_ms=now_ms, websocket=True, bid=99.5, ask=99.5)
+        order, position = self.market_order_manager.execute_order(
+            self.DEFAULT_MINER_HOTKEY, "aapl_limit_night", TradePair.AAPL, ExecutionType.LIMIT, OrderType.LONG,
             OrderSize(value=500.0), fill_price=100.0, trigger_price=100.0, price_sources=[trade], slippage=0,
             order_src=OrderSource.LIMIT_FILLED, now_ms=now_ms, enforce_cooldown=False,
         )

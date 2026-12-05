@@ -35,7 +35,7 @@ Your validator:
   - [Massive API](https://massive.com/) (formerly Polygon.io) with:
     - "Currencies Starter" — forex
     - "Stocks Business" — required. Provides the real-time equities fair market value (FMV) feed.
-    - "Nasdaq Basic" expansion to Stocks Business — optional, recommended. Real-time Nasdaq quotes and trades. When present it supersedes FMV for equities pricing and is required to fill equity limit orders in pre-market and after-hours (see [Price Data Sources](#price-data-sources)).
+    - "Nasdaq Basic" expansion to Stocks Business — optional, recommended. Real-time Nasdaq quotes and trades. When present it supersedes FMV for equities pricing and is required to fill equity limit orders in the night session, pre-market and after-hours (see [Price Data Sources](#price-data-sources)).
   - [Databento API](https://databento.com/) (optional) — supplementary equities quote source. If `databento_apikey` is omitted from `secrets.json`, equities are priced from Massive alone.
 
 > **IMPORTANT**: After subscribing to Massive, complete the KYC questionnaire to enable realtime US equities prices. Message a Taoshi team member ASAP if you need guidance with this step!
@@ -49,7 +49,7 @@ The validator picks the price source for each asset class automatically. All Mas
 | Crypto, commodities, indices, equity perps (Hyperliquid USDC pairs) | Hyperliquid order book websocket (best bid/ask) | Hyperliquid REST |
 | Forex | Massive forex quotes and Tiingo websockets | Massive and Tiingo REST |
 | Equities, regular session (09:30–16:00 ET) | **With Nasdaq Basic:** Massive Nasdaq Basic quotes, racing Databento quotes (if configured) on timestamp. **Without Nasdaq Basic:** Massive Business FMV, racing Databento quotes (if configured) | Massive REST per-second bars |
-| Equities, pre-market (04:00–09:30 ET) and after-hours (16:00–20:00 ET) | Massive Nasdaq Basic round-lot trades fill limit orders. Open positions are re-valued from the newest websocket quote of any age (Nasdaq Basic over FMV, no Databento or REST; `get_tp_to_sorted_price_sources(..., websocket_only=True)`), which also holds overnight and on closed days | None. Without Nasdaq Basic, no orders fill in these sessions |
+| Equities, night session (21:00–04:00 ET, Sunday to Thursday nights before a trading day, from 2026-12-06; `ValiConfig.NASDAQ_NIGHT_SESSION_START_MS`), pre-market (04:00–09:30 ET) and after-hours (16:00–20:00 ET) | Massive Nasdaq Basic round-lot trades fill limit orders. Open positions are re-valued from the newest websocket quote of any age (Nasdaq Basic over FMV, no Databento or REST; `get_tp_to_sorted_price_sources(..., websocket_only=True)`), which also holds through the 20:00–21:00 pause and on closed days | None. Without Nasdaq Basic, no orders fill in these sessions |
 
 ### Nasdaq Basic (equities)
 

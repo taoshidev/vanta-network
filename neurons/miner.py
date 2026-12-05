@@ -9,10 +9,8 @@ import threading
 import traceback
 import time
 import bittensor as bt
-import subprocess
 
 from miner_config import MinerConfig
-from miner_objects.dashboard import Dashboard
 from miner_objects.prop_net_order_placer import PropNetOrderPlacer
 from miner_objects.position_inspector import PositionInspector
 from shared_objects.slack_notifier import SlackNotifier
@@ -202,28 +200,6 @@ class Miner:
             level="info"
         )
 
-        # Dashboard
-        # Start the miner data api in its own thread
-        if not running_unit_tests:
-            try:
-                self.dashboard = Dashboard(self.wallet, self.metagraph_client, self.config, self.is_testnet)
-                self.dashboard_api_thread = threading.Thread(target=self.dashboard.run, daemon=True)
-                self.dashboard_api_thread.start()
-            except OSError as e:
-                logger.info(
-                    f"Unable to start miner dashboard with error {e}. Restart miner and specify a new port if desired.")
-                self.slack_notifier.send_message(
-                    f"⚠️ Failed to start dashboard: {str(e)}",
-                    level="warning"
-                )
-        else:
-            # In tests, skip dashboard initialization
-            self.dashboard = None
-            self.dashboard_api_thread = None
-
-        # Initialize the dashboard process variable for the frontend
-        self.dashboard_frontend_process = None
-
     def setup_logging_directory(self):
         if not os.path.exists(self.config.full_path):
             os.makedirs(self.config.full_path, exist_ok=True)
@@ -305,11 +281,6 @@ class Miner:
                             help="Whether to write logs for failed signals. Default is True unless --subtensor.network is 'test'.")
         # Add argument so we can check if run_position_inspector is set which tells us to start the PI thread. Default false
         parser.add_argument("--run-position-inspector", action="store_true", help="Run the position inspector thread.")
-        parser.add_argument(
-            '--start-dashboard',
-            action='store_true',
-            help='Start the miner-dashboard along with the miner.'
-        )
         # Add Slack configuration argument
         parser.add_argument(
             '--slack-webhook-url',
@@ -372,45 +343,8 @@ class Miner:
         )
         return config
 
-    def start_dashboard_frontend(self):
-        """
-        starts the miner dashboard. Allows the use of npm, yarn, or pnpm
-        """
-        try:
-            dashboard_dir = "miner_objects/miner_dashboard"
-            # Determine which package manager is available
-            package_manager = None
-            for pm in ['pnpm', 'yarn', 'npm']:
-                if subprocess.run(['which', pm], stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode == 0:
-                    package_manager = pm
-                    break
-
-            if not package_manager:
-                logger.error("No package manager found. Please install npm, yarn, or pnpm.")
-                return
-
-            # Run 'install' command for the identified package manager
-            subprocess.run([package_manager, "install"], cwd=dashboard_dir, check=True)
-            logger.info(f"Install completed using {package_manager}.")
-
-            # Start the dashboard process
-            if package_manager == 'npm':
-                self.dashboard_frontend_process = subprocess.Popen(['npm', 'run', 'dev'], cwd=dashboard_dir)
-            else:
-                self.dashboard_frontend_process = subprocess.Popen([package_manager, 'dev'], cwd=dashboard_dir)
-            logger.info("Dashboard started.")
-        except subprocess.CalledProcessError as e:
-            logger.error(f"Command '{e.cmd}' failed with return code {e.returncode}.")
-        except Exception as e:
-            logger.error(f"Failed to start dashboard: {e}")
-
     def run(self):
         logger.info("Starting miner loop.")
-
-        # Start the dashboard if the flag is set
-        if self.config.start_dashboard:
-            logger.info("Starting miner dashboard.")
-            self.start_dashboard_frontend()
 
         logger.info("Waiting for signals...")
         while True:
@@ -447,17 +381,10 @@ class Miner:
                         self.entity_api_thread.join(timeout=5.0)
                     logger.info("Entity Miner Gateway shutdown complete.")
 
-                if self.dashboard_frontend_process:
-                    self.dashboard_frontend_process.terminate()
-                    self.dashboard_frontend_process.wait()
-                    logger.info("Dashboard terminated.")
                 # SubtensorOpsServer shuts down automatically via orchestrator
                 self.position_inspector.stop_update_loop()
                 if self.position_inspector_thread:
                     self.position_inspector_thread.join()
-                # dashboard api server
-                if self.dashboard_api_thread is not None and self.dashboard_api_thread.is_alive():
-                    self.dashboard_api_thread.join()
                 break
             # In case of unforeseen errors, the miner will log the error and continue operations.
             except Exception as e:
