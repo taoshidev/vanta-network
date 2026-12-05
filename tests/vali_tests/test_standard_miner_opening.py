@@ -190,6 +190,39 @@ class TestOpening(TestBase):
         self.assertIsNone(record_dict)
         return message
 
+    def test_an_opening_records_its_referral_once_checked(self):
+        referral, entity_miner = "pem_referral", "entity_miner_only"
+        self.assertTrue(self.entity_client.register_entity(entity_hotkey=referral, role="permissionless_entity_miner",
+                                                           pem_take=0.2)[0])
+        self.assertTrue(self.entity_client.register_entity(entity_hotkey=entity_miner, role="entity_miner")[0])
+        for bad, refusal in ((NEW, "its own referral"), ("unknown_hotkey", "not a registered permissionless"),
+                             (entity_miner, "not a registered permissionless")):
+            with self.subTest(referral=bad):
+                opened, message, record_dict = self.contract_client.open_standard_miner_account(NEW, TIER, False, None,
+                                                                                                bad)
+                self.assertFalse(opened)
+                self.assertIn(refusal, message)
+                self.assertIn("nothing was taken", message)
+                self.assertIsNone(self.account_client.get_standard_account(NEW))
+        self.elimination_client.append_elimination_row(referral, EliminationReason.MAX_TOTAL_DRAWDOWN)
+        opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, referral)
+        self.assertFalse(opened)
+        self.assertIn("has been eliminated", message)
+        self.elimination_client.clear_eliminations()
+        opened, message, record_dict = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, referral)
+        self.assertTrue(opened, message)
+        self.assertEqual(record_dict["referral_hotkey"], referral)
+        self.assertEqual(self.account_client.get_standard_account(NEW).referral_hotkey, referral)
+        # An open account keeps the referral it opened with: a repeated request naming another changes nothing
+        opened, message, again = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, "unknown_hotkey")
+        self.assertTrue(opened, message)
+        self.assertEqual(again["referral_hotkey"], referral)
+
+    def test_an_opening_without_a_referral_records_none(self):
+        opened, message, record_dict = self._open()
+        self.assertTrue(opened, message)
+        self.assertIsNone(record_dict["referral_hotkey"])
+
     def test_opening_fixes_the_size_and_starts_the_challenge(self):
         opened, message, record_dict = self._open()
         self.assertTrue(opened, message)

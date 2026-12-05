@@ -48,6 +48,9 @@ class StandardMinerAccount:
     # counts toward the refund; and when the mothership saw it fully paid, after which it is never paid again
     refund_from_ms: Optional[int] = None
     refund_done_ms: Optional[int] = None
+    # The permissionless entity miner the miner signed as its referral at opening: paid its referral share of the
+    # account's payouts while it is active, whichever relay the miner's orders come through. Fixed for good
+    referral_hotkey: Optional[str] = None
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -83,6 +86,8 @@ class StandardMinerAccount:
             object.__setattr__(self, name, value)
         if self.closed_reason is not None and not isinstance(self.closed_reason, str):
             raise ValueError(f"closed_reason must be a string, not {self.closed_reason!r}")
+        if self.referral_hotkey is not None and (not isinstance(self.referral_hotkey, str) or not self.referral_hotkey):
+            raise ValueError(f"referral_hotkey must be a hotkey, not {self.referral_hotkey!r}")
         if None in (self.opened_at_ms, self.opening_leverage_tier, self.asset_class, self.account_size,
                     self.locked_theta, self.opening_price_usd):
             raise ValueError("a required field of the record is None")
