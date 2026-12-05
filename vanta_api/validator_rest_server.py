@@ -3981,14 +3981,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not isinstance(reason, str) or len(reason) > 256:
                 return jsonify({'error': 'reason must be a string of at most 256 characters'}), 400
 
-            # Only an admin key or the owning entity's key eliminates a subaccount
+            # Only the entity's own key (issued under its hotkey by /request-api-key) or an admin key: any tier-200
+            # key would otherwise eliminate any entity's subaccounts
             if (not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER)
                     and self.api_key_to_alias.get(api_key) != entity_hotkey):
-                return jsonify({'error': 'This API key may only eliminate its own entity\'s subaccounts'}), 403
+                return jsonify({'error': "This API key can only eliminate its own entity's subaccounts"}), 403
 
-            # Validate subaccount_id is a non-negative integer
-            if isinstance(subaccount_id, bool) or not isinstance(subaccount_id, int) or subaccount_id < 0:
-                return jsonify({'error': 'subaccount_id must be a non-negative integer'}), 400
+            # Validate subaccount_id is an integer
+            try:
+                subaccount_id = int(subaccount_id)
+            except (ValueError, TypeError):
+                return jsonify({'error': 'subaccount_id must be an integer'}), 400
 
             # Eliminate subaccount via RPC
             success, message = self._entity_client.eliminate_subaccount(
@@ -4815,6 +4818,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 start_time_ms,
                 end_time_ms
             )
+
+            # Only the entity's own key or an admin key reads a subaccount's payout
+            if payout_data and not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+                payout_entity, _ = parse_synthetic_hotkey(payout_data.get('hotkey') or '')
+                if payout_entity is None or self.api_key_to_alias.get(api_key) != payout_entity:
+                    return jsonify({'error': "This API key can only read its own entity's subaccounts"}), 403
 
             if payout_data:
                 # An entity key reads only its own subaccounts; admin and other keys as before

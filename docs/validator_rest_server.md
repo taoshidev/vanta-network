@@ -2736,7 +2736,7 @@ This section is only included if the subaccount is eliminated.
 
 Manually eliminate a subaccount. This permanently disables trading for the subaccount.
 
-**Authentication:** An admin API key (tier 500, `ValiConfig.ADMIN_API_TIER`) or the API key of the entity that owns the subaccount (tier 200, its alias the entity hotkey, as issued by [`POST /request-api-key`](#request-entity-api-key)). Any other tier 200 key gets `403`.
+Requires the entity's own API key (the one `/request-api-key` or `/entity/register` returns, stored under the entity hotkey) or an admin key (tier 500); any other key, including another entity's, gets 403.
 
 **Request Body:**
 ```json
@@ -2784,7 +2784,7 @@ curl -X POST http://localhost:48888/entity/subaccount/eliminate \
 
 Calculate payout for a subaccount based on debt ledger checkpoints within a specified time range. This endpoint aggregates performance data from the debt ledger to determine earnings over a period.
 
-**Authentication:** Tier 200 API key. An entity's key gets a result only for its own subaccounts and `403` for any other, checked as a [one-hotkey read](#reading-one-hotkeys-data) of the subaccount's synthetic hotkey; admin and other tier 200 keys read any subaccount.
+Requires the API key of the entity that owns the subaccount, or an admin key (tier 500); any other key gets 403.
 
 **Request Body:**
 ```json
@@ -2827,7 +2827,7 @@ Calculate payout for a subaccount based on debt ledger checkpoints within a spec
 **Example:**
 ```bash
 curl -X POST http://localhost:48888/entity/subaccount/payout \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
+  -H "Authorization: Bearer YOUR_ENTITY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "subaccount_uuid": "550e8400-e29b-41d4-a716-446655440000",
