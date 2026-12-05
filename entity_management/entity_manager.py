@@ -435,6 +435,24 @@ class EntityManager(ValidatorBroadcastBase):
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Entity registration is only processed by the mothership validator"
 
+        # Validators refuse the orders an eliminated relay sends (an elimination leaves the role in place), so the
+        # role is not sold to one. Refused when the eliminations can't be read, before any fee is taken. An entity
+        # that already holds the role skips it, so a retry of a registration that went through gets the "already
+        # registered" refusal below rather than a lookup failure. Read without the master lock, as
+        # is_permissionless_entity_miner does: roles are only ever added, so a stale read changes only which refusal
+        # comes back, never whether a fee is taken
+        known_entity = self.entities.get(entity_hotkey)
+        if is_pem and not (known_entity is not None and known_entity.has_role(EntityRole.PERMISSIONLESS_ENTITY_MINER)):
+            try:
+                elimination = self._elimination_client.get_elimination(entity_hotkey)
+            except Exception as e:
+                logger.error(f"[ENTITY_MANAGER] Could not check whether {entity_hotkey} is eliminated: {e}")
+                return False, "Unable to check whether the hotkey has been eliminated. Please try again shortly."
+            if elimination is not None:
+                return False, (f"{entity_hotkey} has been eliminated ({elimination['reason']}), so validators would "
+                               f"refuse the orders it relays as a {role}. Register the role with a hotkey that has not "
+                               f"been eliminated, or contact the team if you believe the elimination is in error.")
+
         # 1. Under the master lock: check, and reserve the hotkey so a concurrent registration of it is refused. The
         # chain slash below then runs with no lock held: holding the master lock across it stalled every entity
         # operation, and taking an entity lock inside it inverted the order eliminate_subaccount uses (entity, then
