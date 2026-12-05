@@ -95,7 +95,7 @@ class TestEntityRegistrationConcurrency(TestBase):
     def test_adding_a_role_while_a_subaccount_is_eliminated_does_not_deadlock(self):
         self._add_entity_with_subaccount()
         registered, eliminated = self._run(
-            lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1),
+            lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2),
             lambda: self.manager.eliminate_subaccount(ENTITY, 0, reason="test"))
         self.assertTrue(registered[0], registered)
         self.assertTrue(eliminated[0], eliminated)
@@ -114,13 +114,13 @@ class TestEntityRegistrationConcurrency(TestBase):
             started.append(time.time() - t0)
             return True
 
-        self._run(lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1), read_during_slash)
+        self._run(lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2), read_during_slash)
         self.assertLess(started[0], SLASH_SECONDS / 2, "a read waited for the chain slash")
 
     def test_a_concurrent_registration_of_the_same_hotkey_is_refused_and_slashes_once(self):
         first, second = self._run(
-            lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1),
-            lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1))
+            lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2),
+            lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2))
         self.assertTrue(first[0], first)
         self.assertFalse(second[0])
         self.assertIn("already in progress", second[1])
@@ -131,7 +131,7 @@ class TestEntityRegistrationConcurrency(TestBase):
     def test_the_cap_counts_registrations_in_progress(self):
         with patch.object(ValiConfig, "MAX_REGISTERED_ENTITIES", 1):
             first, second = self._run(
-                lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1),
+                lambda: self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2),
                 lambda: self.manager.register_entity("entity_other", role=EM))
         self.assertTrue(first[0], first)
         self.assertFalse(second[0])
@@ -141,7 +141,7 @@ class TestEntityRegistrationConcurrency(TestBase):
     def test_a_failed_slash_records_nothing_and_releases_the_hotkey(self):
         self.manager._contract_client.slash_miner_collateral.side_effect = None
         self.manager._contract_client.slash_miner_collateral.return_value = False
-        success, message = self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("Failed to slash", message)
         self.assertNotIn(ENTITY, self.manager.entities)
@@ -149,13 +149,13 @@ class TestEntityRegistrationConcurrency(TestBase):
         self.manager.broadcast_entity_registration.assert_not_called()
 
         self.manager._contract_client.slash_miner_collateral.return_value = True
-        self.assertTrue(self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1)[0])
+        self.assertTrue(self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2)[0])
 
     def test_a_registration_and_a_role_added_are_broadcast(self):
         self.manager._contract_client.slash_miner_collateral.side_effect = None
         self.manager._contract_client.slash_miner_collateral.return_value = True
         self.assertTrue(self.manager.register_entity(ENTITY, role=EM)[0])
-        self.assertTrue(self.manager.register_entity(ENTITY, role=PEM, pem_take=0.1)[0])
+        self.assertTrue(self.manager.register_entity(ENTITY, role=PEM, pem_take=0.2)[0])
         self.assertEqual([c.args[0] for c in self.manager.broadcast_entity_registration.call_args_list], [ENTITY, ENTITY])
         # The ENTITY bucket is set once, for the new entity
         self.manager._challenge_period_client.set_miner_bucket.assert_called_once()
@@ -188,14 +188,14 @@ class TestEntityRegistrationBroadcast(TestBase):
             synapse.entity_data, sender_hotkey=sender or ValiConfig.MOTHERSHIP_HOTKEY_TESTNET)
 
     def test_a_peer_learns_the_entity_and_its_roles(self):
-        self.assertTrue(self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.15)[0])
+        self.assertTrue(self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.25)[0])
         self.assertEqual(self.sent[-1].entity_data["roles"], [PEM])
         self.assertNotIn("subaccounts", self.sent[-1].entity_data)
 
         self.assertTrue(self._deliver())
         self.assertTrue(self.peer.is_permissionless_entity_miner(ENTITY))
         entity = self.peer.get_entity_data(ENTITY)
-        self.assertEqual(entity.pem_take, 0.15)
+        self.assertEqual(entity.pem_take, 0.25)
         self.peer._challenge_period_client.set_miner_bucket.assert_called_once()
         self.assertEqual(self.peer._challenge_period_client.set_miner_bucket.call_args.args[1], MinerBucket.ENTITY)
 
@@ -203,20 +203,20 @@ class TestEntityRegistrationBroadcast(TestBase):
         self.mothership.register_entity(ENTITY, role=EM)
         self._deliver()
         self.assertFalse(self.peer.is_permissionless_entity_miner(ENTITY))
-        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.2)
+        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.3)
         self.assertTrue(self._deliver())
         self.assertEqual(self.peer.get_entity_data(ENTITY).roles, [EM, PEM])
         self.assertTrue(self.peer.is_permissionless_entity_miner(ENTITY))
 
     def test_a_repeated_broadcast_changes_nothing(self):
-        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self._deliver()
         self.assertTrue(self._deliver())
         self.assertEqual(self.peer.get_entity_data(ENTITY).roles, [PEM])
         self.peer._challenge_period_client.set_miner_bucket.assert_called_once()
 
     def test_a_broadcast_never_removes_a_role_or_keeps_subaccounts_out(self):
-        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self._deliver()
         now_ms = TimeUtil.now_in_millis()
         self.peer.entities[ENTITY].subaccounts[0] = SubaccountInfo(
@@ -229,7 +229,7 @@ class TestEntityRegistrationBroadcast(TestBase):
         self.assertIn(0, entity.subaccounts)
 
     def test_only_the_mothership_is_heard(self):
-        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        self.mothership.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(self._deliver(sender=self.PEER_HOTKEY))
         self.assertIsNone(self.peer.get_entity_data(ENTITY))
 

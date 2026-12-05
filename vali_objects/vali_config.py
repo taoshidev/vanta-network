@@ -516,7 +516,7 @@ class ValiConfig:
 
     # Entity Miners Configuration
     ENTITY_ELIMINATION_CHECK_INTERVAL = 300  # 5 minutes (in seconds) - for challenge period + elimination checks
-    MAX_REGISTERED_ENTITIES = 10  # Maximum number of entities that can register
+    MAX_REGISTERED_ENTITIES = 100  # Maximum number of entities that can register
     ENTITY_MAX_SUBACCOUNTS = 10_000  # Default maximum subaccounts per entity (Phase 1)
     ENTITY_DATA_DIR = "validation/entities/"  # Entity data persistence directory
     FIXED_SUBACCOUNT_SIZE = 10000.0  # Fixed account size for subaccounts (USD) - placeholder
@@ -917,7 +917,7 @@ class ValiConfig:
     # Entity Miner Collateral
     ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity (the entity_miner role)
     PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE = 1000  # Theta required to add the permissionless_entity_miner role
-    PEM_MIN_TAKE = 0.10  # Smallest profit share a permissionless entity miner may set at registration
+    PEM_MIN_TAKE = 0.20  # Smallest profit share a permissionless entity miner may set at registration
     # Freshness window for a trader-signed order relayed by a permissionless entity miner (docs/pem_envelope.md):
     # its timestamp_ms may be at most this far behind or ahead of the validator's clock
     PEM_ENVELOPE_MAX_AGE_MS = 60_000

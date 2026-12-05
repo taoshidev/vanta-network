@@ -99,7 +99,7 @@ class TestEntityWhitelist(TestBase):
 
     def test_a_whitelisted_hotkey_registers_the_role_without_the_fee(self):
         self.entity_client.set_entity_whitelist_entry(self.AFFILIATE, [PEM])
-        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.1)
+        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.assertIn("waived", message)
         data = self.entity_client.get_entity_data(self.AFFILIATE)
@@ -108,7 +108,7 @@ class TestEntityWhitelist(TestBase):
 
     def test_a_hotkey_not_on_the_whitelist_pays(self):
         self.entity_client.set_entity_whitelist_entry(self.OTHER, [PEM])
-        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.1)
+        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.assertIn("theta registration fee slashed", message)
         self.assertEqual(self.entity_client.get_entity_data(self.AFFILIATE)["fee_waived_roles"], [])
@@ -121,7 +121,7 @@ class TestEntityWhitelist(TestBase):
         self.assertEqual(self.entity_client.get_entity_data(self.AFFILIATE)["fee_waived_roles"], [])
 
         # The listed role, added to the registered entity, is waived
-        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)
+        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.3)
         self.assertTrue(success, message)
         self.assertIn("waived", message)
         data = self.entity_client.get_entity_data(self.AFFILIATE)
@@ -130,7 +130,7 @@ class TestEntityWhitelist(TestBase):
 
     def test_removing_the_entry_keeps_the_registered_role(self):
         self.entity_client.set_entity_whitelist_entry(self.AFFILIATE, [PEM])
-        self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.1)
+        self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)
         self.entity_client.remove_entity_whitelist_entry(self.AFFILIATE)
         data = self.entity_client.get_entity_data(self.AFFILIATE)
         self.assertEqual(data["roles"], [PEM])
@@ -142,14 +142,14 @@ class TestEntityWhitelist(TestBase):
         success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.05)
         self.assertFalse(success)
         self.assertIn("pem_take", message)
-        self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.1)[0])
-        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.1)
+        self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)[0])
+        success, message = self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("already registered", message)
 
     def test_the_waiver_is_synced_with_the_entity(self):
         self.entity_client.set_entity_whitelist_entry(self.AFFILIATE, [PEM])
-        self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.1)
+        self.entity_client.register_entity(entity_hotkey=self.AFFILIATE, role=PEM, pem_take=0.2)
         checkpoint = self.entity_client.to_checkpoint_dict()
         self.assertEqual(checkpoint[self.AFFILIATE]["fee_waived_roles"], [PEM])
 

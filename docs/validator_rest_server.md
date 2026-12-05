@@ -1257,7 +1257,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
   "role": "permissionless_entity_miner",
-  "pem_take": 0.1,
+  "pem_take": 0.2,
   "network": "finney",
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
@@ -1270,7 +1270,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 - `entity_coldkey` (string, required): The coldkey that owns `entity_hotkey` on chain
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
 - `role` (string, required): `entity_miner` or `permissionless_entity_miner`
-- `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.1) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
+- `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.2) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
 - `network` (string, required): the network the request is for, `finney` (mainnet) or `test` (testnet). It must be the validator's own, so a body signed for one network can't be used on the other (400 otherwise). vanta-cli signs its `--network`
 - `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed. A request signed before the server last started is refused (401), since the nonces used before a restart are not kept
 - `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
@@ -1291,7 +1291,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 
 `api_key` is the entity's tier 200 validator API key, the same one [Request Entity API Key](#request-entity-api-key) returns: issued on the first registration and returned again by every later one. If it could not be issued, `api_key` is `null` and `api_key_error` says to request it; the registration stands either way. If the response is lost, do not resend the same request: its nonce is spent, so it is refused with 401 "Nonce already used" whether or not the registration went through. Read the entity with `GET /entity/<entity_hotkey>` to see whether the role was recorded, and get the key with `POST /request-api-key`. A freshly signed retry of a registration that went through answers "already registered as <role>".
 
-A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (10) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, the `permissionless_entity_miner` role for a hotkey that has been eliminated (validators refuse the orders it relays) or when the eliminations could not be read, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
+A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (100) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, the `permissionless_entity_miner` role for a hotkey that has been eliminated (validators refuse the orders it relays) or when the eliminations could not be read, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
 
 The registration's roles appear in `GET /entity/<entity_hotkey>` as `roles`, with `pem_take` and `pem_registered_at_ms` for a permissionless entity miner, and `fee_waived_roles` for the roles registered without the fee.
 

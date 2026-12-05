@@ -2860,7 +2860,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "entity_hotkey": "5GhDr...",
             "entity_coldkey": "5FxY...",
             "role": "permissionless_entity_miner",
-            "pem_take": 0.1,
+            "pem_take": 0.2,
             "network": "finney",
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,

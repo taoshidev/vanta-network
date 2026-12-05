@@ -64,7 +64,7 @@ class TestEntityRegistrationFees(TestBase):
     # ==================== The fee each role slashes ====================
 
     def test_each_role_slashes_its_own_fee(self):
-        for role, take, fee in ((EM, None, EM_FEE), (PEM, 0.1, PEM_FEE)):
+        for role, take, fee in ((EM, None, EM_FEE), (PEM, 0.2, PEM_FEE)):
             with self.subTest(role=role):
                 self.m.entities.clear()
                 self.contract.reset_mock()
@@ -80,7 +80,7 @@ class TestEntityRegistrationFees(TestBase):
 
     def test_too_little_on_chain_collateral_is_refused_without_a_slash(self):
         self.contract.get_miner_collateral_balance.return_value = PEM_FEE - 1
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("Insufficient collateral", message)
         self.contract.slash_miner_collateral.assert_not_called()
@@ -88,7 +88,7 @@ class TestEntityRegistrationFees(TestBase):
 
     def test_an_unreadable_balance_is_refused_without_a_slash(self):
         self.contract.get_miner_collateral_balance.return_value = None
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("Unable to verify", message)
         self.contract.slash_miner_collateral.assert_not_called()
@@ -98,7 +98,7 @@ class TestEntityRegistrationFees(TestBase):
     def test_a_whitelisted_role_reads_no_balance_and_slashes_nothing(self):
         self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
         self.contract.get_miner_collateral_balance.return_value = 0.0
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.assertIn("waived", message)
         self.contract.get_miner_collateral_balance.assert_not_called()
@@ -118,7 +118,7 @@ class TestEntityRegistrationFees(TestBase):
     def test_adding_a_role_is_paid_from_collateral_the_subaccounts_do_not_require(self):
         self._registered_entity()
         self.collateral.get_entity_collateral_headroom.return_value = PEM_FEE
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.collateral.get_entity_collateral_headroom.assert_called_once_with(ENTITY)
         self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE)
@@ -129,7 +129,7 @@ class TestEntityRegistrationFees(TestBase):
         # 5,000 theta on chain, but only 400 beyond what the subaccounts require
         self._registered_entity()
         self.collateral.get_entity_collateral_headroom.return_value = 400.0
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("beyond what your subaccounts require", message)
         self.contract.slash_miner_collateral.assert_not_called()
@@ -142,20 +142,20 @@ class TestEntityRegistrationFees(TestBase):
         self._registered_entity()
         self.collateral.get_entity_collateral_headroom.return_value = None
         self.collateral.compute_entity_required_collateral.return_value = 5_000.0 - PEM_FEE + 1
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("beyond what your subaccounts require", message)
         self.contract.slash_miner_collateral.assert_not_called()
 
         self.collateral.compute_entity_required_collateral.return_value = 5_000.0 - PEM_FEE
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
 
     def test_the_fee_is_reserved_before_the_slash(self):
         calls = []
         self.collateral.offset_collateral_cache.side_effect = lambda *a, **k: calls.append(("reserve", a, k))
         self.contract.slash_miner_collateral.side_effect = lambda *a: calls.append(("slash", a)) or True
-        self.assertTrue(self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)[0])
+        self.assertTrue(self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)[0])
         self.assertEqual([c[0] for c in calls], ["reserve", "slash"])
 
     def test_a_failed_slash_refunds_the_reservation(self):
@@ -168,7 +168,7 @@ class TestEntityRegistrationFees(TestBase):
                 else:
                     self.contract.slash_miner_collateral.side_effect = None
                     self.contract.slash_miner_collateral.return_value = failure
-                success, _ = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+                success, _ = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
                 self.assertFalse(success)
                 self.assertEqual(self.collateral.offset_collateral_cache.call_args_list[-1].args, (ENTITY, PEM_FEE))
                 self.assertNotIn(ENTITY, self.m.entities)
@@ -176,14 +176,14 @@ class TestEntityRegistrationFees(TestBase):
     def test_a_whitelisted_role_added_to_a_registered_entity_reads_no_headroom(self):
         self._registered_entity()
         self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.collateral.get_entity_collateral_headroom.assert_not_called()
         self.contract.slash_miner_collateral.assert_not_called()
 
     def test_a_failed_reservation_does_not_fail_a_paid_registration(self):
         self.collateral.offset_collateral_cache.side_effect = ConnectionError("collateral server down")
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.contract.slash_miner_collateral.assert_called_once()
         self.assertEqual(self.m.entities[ENTITY].roles, [PEM])
@@ -212,7 +212,7 @@ class TestEntityRegistrationFees(TestBase):
                 if name == "whitelisted":
                     self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
                 self._eliminated({"hotkey": ENTITY, "reason": reason})
-                success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+                success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
                 self.assertFalse(success)
                 # Names the reason and the remedies that exist: another hotkey, or the team for a revert
                 self.assertIn(f"{ENTITY} has been eliminated ({reason})", message)
@@ -234,7 +234,7 @@ class TestEntityRegistrationFees(TestBase):
                 self.contract.reset_mock()
                 self.collateral.reset_mock()
                 self._eliminated(error=error)
-                success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+                success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
                 self.assertFalse(success)
                 self.assertIn("Unable to check whether the hotkey has been eliminated", message)
                 self.contract.get_miner_collateral_balance.assert_not_called()
@@ -253,7 +253,7 @@ class TestEntityRegistrationFees(TestBase):
             return None
 
         self.m._elimination_client.get_elimination.side_effect = not_eliminated
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
         self.assertEqual(reserved_during_lookup, [False])
@@ -263,7 +263,7 @@ class TestEntityRegistrationFees(TestBase):
         # Even with the eliminations unreadable: the entity already holds the role, so they are not read
         self._registered_entity(PEM)
         self._eliminated(error=ConnectionRefusedError("elimination server down"))
-        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn(f"already registered as {PEM}", message)
         self.m._elimination_client.get_elimination.assert_not_called()
