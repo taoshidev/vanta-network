@@ -364,15 +364,17 @@ class ValidatorContractManager(ValidatorBroadcastBase):
     CHAIN_WRITE_MONITOR_INTERVAL_S = 30.0
 
     @contextmanager
-    def _chain_write(self, operation: str, hotkey: Optional[str] = None):
+    def _chain_write(self, operation: str, hotkey: Optional[str] = None, timeout_s: Optional[float] = None):
         """Hold the signing lock for one collateral transaction. Raises CollateralBusyError, before
-        anything is sent, when the transaction ahead does not finish in CHAIN_WRITE_LOCK_TIMEOUT_S."""
+        anything is sent, when the transaction ahead does not finish in timeout_s (default
+        CHAIN_WRITE_LOCK_TIMEOUT_S; shorter for a caller inside a tighter RPC timeout)."""
         cls = ValidatorContractManager
-        if not cls._CHAIN_WRITE_LOCK.acquire(timeout=self.CHAIN_WRITE_LOCK_TIMEOUT_S):
+        wait_s = self.CHAIN_WRITE_LOCK_TIMEOUT_S if timeout_s is None else timeout_s
+        if not cls._CHAIN_WRITE_LOCK.acquire(timeout=wait_s):
             active = cls._chain_write_active or {}
             raise CollateralBusyError(
                 f"Another collateral transaction ({active.get('operation')} for {active.get('hotkey')}) is still "
-                f"in progress after {self.CHAIN_WRITE_LOCK_TIMEOUT_S:.0f}s; nothing was sent, try again shortly")
+                f"in progress after {wait_s:.0f}s; nothing was sent, try again shortly")
         previous = cls._chain_write_active
         cls._chain_write_active = {"operation": operation, "hotkey": hotkey, "started_s": time.time(),
                                    "alerted": False}
@@ -838,12 +840,15 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
     BURN_TOLERANCE_THETA = 1e-6
     # How long an opening waits for its burn to settle before answering the miner to send the request again; with the
-    # lock wait, signing and the last poll it stays well inside ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S
+    # lock waits, signing and the last poll it stays well inside ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S
     BURN_WAIT_S = 90.0
     BURN_POLL_S = 6.0
     # How long an opening waits for the hotkey's account lock (a withdrawal, or an earlier request still waiting for its
     # burn) before answering the miner to try again
     OPENING_LOCK_WAIT_S = 15.0
+    # How long the opening burn (signing to first send) and the vault's share of it wait for the collateral signing lock
+    # (_chain_write), shorter than CHAIN_WRITE_LOCK_TIMEOUT_S so the opening stays inside its RPC timeout
+    OPENING_CHAIN_WRITE_WAIT_S = 30.0
 
     def _burn_intents_file(self) -> str:
         return ValiBkpUtils.get_vali_dir(running_unit_tests=self.running_unit_tests) + "standard_miner_burn_intents.json"
@@ -936,26 +941,30 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         intent = self._burn_intents.get(hotkey)
         if intent is None or intent.get("alpha_burn_sent"):
             return
-        self._update_burn_intent(hotkey, alpha_burn_sent=True)
         burn_amount_rao = int(amount_rao * ValiConfig.SLASH_BURN_PROPORTION)
+        burn_amount = burn_amount_rao / 10 ** 9
+        op_id = self._new_op_id()
         vault_password = ValiUtils.get_secret("gcp_vali_pw_name")
         try:
-            self.collateral_manager.burn(amount=burn_amount_rao, vault_stake=self.wallet.hotkey.ss58_address,
-                                         vault_wallet=self.wallet, wallet_password=vault_password)
-            logger.info(f"Burned {burn_amount_rao} rao of the opening burn for {hotkey}")
+            # Sent over the SDK's one substrate websocket with the vault coldkey, as every other collateral transaction
+            with self._chain_write("burn", hotkey, timeout_s=self.OPENING_CHAIN_WRITE_WAIT_S):
+                self._update_burn_intent(hotkey, alpha_burn_sent=True)
+                self._journal(op_id, "burn", "started", hotkey, amount_theta=burn_amount,
+                              opening_burn=intent["burn"]["tx_hash"])
+                self.collateral_manager.burn(amount=burn_amount_rao, vault_stake=self.wallet.hotkey.ss58_address,
+                                             vault_wallet=self.wallet, wallet_password=vault_password)
+                ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
+                self._journal(op_id, "burn", "succeeded", hotkey, amount_theta=burn_amount)
+                logger.info(f"Burned {burn_amount_rao} rao of the opening burn for {hotkey}")
+        except CollateralBusyError as e:
+            logger.critical(f"The opening burn for {hotkey} landed but burning {burn_amount_rao} rao of it was not sent "
+                            f"(collateral signing lock busy); it remains in the slashedCollateral pool: {e}")
         except Exception as e:
+            self._record_failure(op_id, "burn", hotkey, e)
             logger.critical(f"The opening burn for {hotkey} landed but burning {burn_amount_rao} rao of it failed; it "
                             f"remains in the slashedCollateral pool: {e}")
         finally:
             del vault_password
-
-    def _alert(self, message: str) -> None:
-        logger.critical(message)
-        if self._slack_notifier:
-            try:
-                self._slack_notifier.send_message(f"🚨 {message}", level="error", bypass_cooldown=True)
-            except Exception as e:
-                logger.error(f"Slack alert failed: {e}")
 
     BURN_ALERT_REPEAT_MS = 60 * 60 * 1000
 
@@ -974,21 +983,29 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             except Exception as e:
                 logger.error(f"Could not note the alert for {hotkey}'s opening burn: {e}")
 
-    def _await_opening_burn(self, hotkey: str, wait_s: float) -> str:
+    def _await_opening_burn(self, hotkey: str, wait_s: float, just_sent: bool = False) -> str:
         """Sends the intent's signed burn (again) and reads its outcome until it settles or wait_s passes: LANDED (the
         intent marked, the vault's share burned), NEVER (proven never to be mined: reverted, or its nonce taken by
-        another transaction; the intent dropped) or PENDING."""
+        another transaction; the intent dropped) or PENDING. just_sent: the caller sent it a moment ago, so the first
+        pass only reads."""
         burn = self._burn_intents[hotkey]["burn"]
         deadline = time.monotonic() + wait_s
         while True:
-            self._send_opening_burn(burn)
+            if just_sent:
+                just_sent = False
+            else:
+                self._send_opening_burn(burn)
             result = self._opening_burn_outcome(burn)
+            op_id = self._burn_intents[hotkey].get("op_id") or self._new_op_id()
             if result == opening_burn.LANDED:
                 self._update_burn_intent(hotkey, landed=True)
+                ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
+                self._journal(op_id, "opening_burn", "succeeded", hotkey, tx_hash=burn["tx_hash"])
                 self._burn_slashed_alpha(hotkey, burn["amount_rao"])
                 return opening_burn.LANDED
             if result in (opening_burn.REVERTED, opening_burn.REPLACED):
                 logger.warning(f"The opening burn {burn['tx_hash']} for {hotkey} can never land ({result}); dropping it")
+                self._journal(op_id, "opening_burn", "failed", hotkey, tx_hash=burn["tx_hash"], error=result)
                 self._drop_burn_intent(hotkey)
                 return opening_burn.NEVER
             if time.monotonic() >= deadline:
@@ -1025,24 +1042,36 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             raise OpeningRejected(f"The collateral balance ({balance:.4f} theta) is below the {record.locked_theta:.4f} "
                                   f"theta this opening burns; nothing was taken. Deposit more or open a smaller account")
         record = replace(record, burned_theta=record.locked_theta)
+        op_id = self._new_op_id()
         try:
-            burn = self._sign_opening_burn(hotkey, opening_burn.theta_to_rao(record.locked_theta))
-        except Exception as e:
-            logger.error(f"Could not sign the opening burn for {hotkey}: {e}")
-            raise OpeningRejected("The burn of the collateral could not be prepared; nothing was taken. Try again "
-                                  "shortly")
-        with self._burn_intents_lock:
-            self._burn_intents[hotkey] = {"record": record.to_dict(), "burn": burn,
-                                          "created_ms": TimeUtil.now_in_millis(), "landed": False}
-            try:
-                self._save_burn_intents()
-            except Exception as e:
-                self._burn_intents.pop(hotkey, None)
-                logger.error(f"Could not write the opening burn for {hotkey}; not sending it: {e}")
-                raise OpeningRejected("The burn of the collateral could not be recorded; nothing was taken. Try again "
-                                      "shortly")
-        logger.info(f"Sending the opening burn {burn['tx_hash']} of {record.locked_theta} theta for {hotkey}")
-        result = self._await_opening_burn(hotkey, self.BURN_WAIT_S)
+            # Signed with the owner's next ("pending") nonce, so the lock is held from signing until the first send: a
+            # slash or withdrawal signed in between would take the same nonce and one of the two would never be mined.
+            # Later sends of the same signed transaction take no nonce and are made outside it
+            with self._chain_write("opening_burn", hotkey, timeout_s=self.OPENING_CHAIN_WRITE_WAIT_S):
+                try:
+                    burn = self._sign_opening_burn(hotkey, opening_burn.theta_to_rao(record.locked_theta))
+                except Exception as e:
+                    logger.error(f"Could not sign the opening burn for {hotkey}: {e}")
+                    raise OpeningRejected("The burn of the collateral could not be prepared; nothing was taken. Try "
+                                          "again shortly")
+                with self._burn_intents_lock:
+                    self._burn_intents[hotkey] = {"record": record.to_dict(), "burn": burn, "op_id": op_id,
+                                                  "created_ms": TimeUtil.now_in_millis(), "landed": False}
+                    try:
+                        self._save_burn_intents()
+                    except Exception as e:
+                        self._burn_intents.pop(hotkey, None)
+                        logger.error(f"Could not write the opening burn for {hotkey}; not sending it: {e}")
+                        raise OpeningRejected("The burn of the collateral could not be recorded; nothing was taken. "
+                                              "Try again shortly")
+                self._journal(op_id, "opening_burn", "started", hotkey, amount_theta=record.locked_theta,
+                              tx_hash=burn["tx_hash"], nonce=burn["nonce"])
+                logger.info(f"Sending the opening burn {burn['tx_hash']} of {record.locked_theta} theta for {hotkey}")
+                self._send_opening_burn(burn)
+        except CollateralBusyError as e:
+            logger.warning(f"Opening burn for {hotkey} not signed: {e}")
+            raise OpeningRejected("Another collateral transaction is in progress; nothing was taken. Try again shortly")
+        result = self._await_opening_burn(hotkey, self.BURN_WAIT_S, just_sent=True)
         if result == opening_burn.LANDED:
             return record
         if result == opening_burn.NEVER:
