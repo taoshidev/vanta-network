@@ -773,11 +773,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return self._set_miner_account_size(hotkey, TimeUtil.now_in_millis())
 
     def open_standard_miner_account(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
-                                    netuid: Optional[int] = None) -> tuple[bool, str, Optional[dict]]:
+                                    netuid: Optional[int] = None,
+                                    referral_hotkey: Optional[str] = None) -> tuple[bool, str, Optional[dict]]:
         """Mothership only: open a hotkey's account, sized from its collateral at today's price, and broadcast it.
         From the burn start on, the opening burns the collateral it is sized on, and only with the miner's signed
-        consent (burn_consent) for this subnet (netuid). Returns (opened, message for the miner, record dict); an opened
-        account comes back, a missing step redone."""
+        consent (burn_consent) for this subnet (netuid). referral_hotkey: the permissionless entity miner the miner
+        signed as its referral, recorded on the account for good (an account already open keeps its own). Returns
+        (opened, message for the miner, record dict); an opened account comes back, a missing step redone."""
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Account openings are only processed by the mothership validator", None
         # A request sent again while the first still waits for its burn is answered at once instead of queueing behind
@@ -793,7 +795,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     # The burn landed: the account opens on the record it paid for, if the hotkey still may open one
                     record, already_opened = self._landed_burn_opening(hotkey, record)
                 else:
-                    record, already_opened = self._standard_miner_opening(hotkey, leverage_tier)
+                    record, already_opened = self._standard_miner_opening(hotkey, leverage_tier,
+                                                                          referral_hotkey=referral_hotkey)
                     if not already_opened:
                         record = self._burn_opening_collateral(hotkey, record, burn_consent, netuid)
                         if record.burns_collateral:
@@ -1273,12 +1276,22 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account")
         return None
 
-    def _standard_miner_opening(self, hotkey: str, leverage_tier: int) -> tuple[StandardMinerAccount, bool]:
+    def _standard_miner_opening(self, hotkey: str, leverage_tier: int,
+                                referral_hotkey: Optional[str] = None) -> tuple[StandardMinerAccount, bool]:
         """The record an opening earns and whether it existed, or OpeningRejected (_opening_checks): sized from the
-        collateral at today's price (an open account stays)."""
+        collateral at today's price, with its referral (an open account stays as it is). Checked before anything is
+        burned: the referral must be a permissionless entity miner that is not eliminated, and not the hotkey itself."""
         existing = self._opening_checks(hotkey)
         if existing is not None:
             return existing, True
+        if referral_hotkey is not None:
+            if referral_hotkey == hotkey:
+                raise OpeningRejected("An account cannot be its own referral; nothing was taken")
+            if not self._entity_client.is_permissionless_entity_miner(referral_hotkey):
+                raise OpeningRejected(f"The referral {referral_hotkey} is not a registered permissionless entity "
+                                      f"miner; nothing was taken")
+            if self._elimination_client.is_hotkey_eliminated(referral_hotkey):
+                raise OpeningRejected(f"The referral {referral_hotkey} has been eliminated; nothing was taken")
         collateral_theta = self.get_miner_collateral_balance(hotkey)
         if collateral_theta is None:
             raise OpeningRejected("The collateral balance could not be read; try again shortly")
@@ -1290,6 +1303,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             price_usd = 0.0
         record = open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value,
                               TimeUtil.now_in_millis())
+        if referral_hotkey is not None:
+            record = replace(record, referral_hotkey=referral_hotkey)
         return record, False
 
     def apply_standard_miner_opening(self, hotkey: str, record: StandardMinerAccount) -> StandardMinerAccount:

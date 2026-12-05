@@ -933,7 +933,8 @@ A miner whose hotkey registered after the standard account cutoff block opens it
     "pro_account_size": null,
     "payout_scale": null,
     "closed_at_ms": null,
-    "reopened_at_ms": null
+    "reopened_at_ms": null,
+    "referral_hotkey": null
   }
 }
 ```
@@ -943,7 +944,8 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `miner_hotkey` (string): Miner's hotkey SS58 address
 - `leverage_tier` (int): 1 Base, 2 Boost I or 3 Boost II (`ValiConfig.STANDARD_LEVERAGE_TIERS`); the miner cannot change it afterwards, and passing the challenge moves the account to tier 3
 - `nonce` (string) and `timestamp` (int, ms): single use, so every request is freshly signed
-- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`
+- `referral_hotkey` (string, optional): The SS58 hotkey of the permissionless entity miner that referred the miner. Signed with the other fields when sent. It must hold the `permissionless_entity_miner` role, not be eliminated, and not be `miner_hotkey`; otherwise the opening is refused before anything is burned or locked. It is recorded on the account (`referral_hotkey`) and never changes; a repeated request for an account already open keeps the referral it opened with
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`, plus `burn_collateral`, `netuid` and `referral_hotkey` when sent
 - `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by the coldkey signature, whoever posts it
 
 The account size is the collateral's USD value at the opening theta price divided by the tier's collateral percentage (0.7% / 1.1% / 1.5%), capped at $100,000, and the theta that backs it at that price is locked.
@@ -1262,7 +1264,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
-  "version": "3.4.0"
+  "version": "3.3.0"
 }
 ```
 
