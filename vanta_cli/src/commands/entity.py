@@ -1,6 +1,8 @@
 """`vanta entity`: Entity management commands."""
 import getpass
 import json
+import secrets
+from datetime import datetime, timezone
 from typing import Annotated, Optional
 
 import typer
@@ -13,8 +15,37 @@ from vanta_cli.src.options import EPILOG, Network, PromptFlag, WalletHotkey, Wal
 from vanta_cli.src.utils.api import make_api_request
 from vanta_cli.src.utils.console import console
 
+ENTITY_MINER_ROLE = "entity_miner"
+PERMISSIONLESS_ENTITY_MINER_ROLE = "permissionless_entity_miner"
+PEM_MIN_TAKE = 0.2  # mirrors ValiConfig.PEM_MIN_TAKE
+
 app = typer.Typer(no_args_is_help=True, help="Vanta Network - Entity management commands", epilog=EPILOG,
                   pretty_exceptions_show_locals=False)
+
+
+def signed_network(network: str) -> str:
+    """The network a coldkey-signed entity request names, so it can't be used on the other one: test, or finney
+    for anything else, as the base URL is chosen."""
+    return "test" if network == "test" else "finney"
+
+
+def registration_request(coldkey, hotkey_ss58: str, network: str, role: str = ENTITY_MINER_ROLE,
+                         take: Optional[float] = None) -> dict:
+    """The signed request the validator verifies; its nonce and timestamp make it single use, and network binds it
+    to one network."""
+    registration_data = {
+        "entity_coldkey": coldkey.ss58_address,
+        "entity_hotkey": hotkey_ss58,
+        "role": role,
+        "network": signed_network(network),
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+    }
+    if role != ENTITY_MINER_ROLE:
+        registration_data["pem_take"] = take
+    message = json.dumps(registration_data, sort_keys=True)
+    signature = coldkey.sign(message.encode('utf-8')).hex()
+    return {**registration_data, "signature": signature}
 
 
 @app.command("register", rich_help_panel="Entity Management")
@@ -23,14 +54,37 @@ def register(
     wallet_path: WalletPath = None,
     wallet_hotkey: WalletHotkey = None,
     network: Network = "finney",
+    role: Annotated[str, typer.Option(
+        "--role", help="Role to register: entity_miner or permissionless_entity_miner. "
+                       "A registered entity adds the role, paying its own fee"
+    )] = ENTITY_MINER_ROLE,
+    take: Annotated[Optional[float], typer.Option(
+        "--take", help="Profit share of a permissionless entity miner, e.g. 0.1 for 10% (at least 0.1, below 1)"
+    )] = None,
     prompt: PromptFlag = True,
 ):
     """
-    Register a new entity on the Vanta Network
+    Register a new entity on the Vanta Network, or add a role to a registered entity
     """
+    if role not in (ENTITY_MINER_ROLE, PERMISSIONLESS_ENTITY_MINER_ROLE):
+        console.print(f"[red]--role must be {ENTITY_MINER_ROLE} or {PERMISSIONLESS_ENTITY_MINER_ROLE}[/red]")
+        return False
+    is_pem = role == PERMISSIONLESS_ENTITY_MINER_ROLE
+    if is_pem and take is None:
+        if not prompt:
+            console.print(f"[red]--take is required for the {PERMISSIONLESS_ENTITY_MINER_ROLE} role[/red]")
+            return False
+        take = FloatPrompt.ask("Profit share (e.g. 0.1 for 10%)")
+    if not is_pem and take is not None:
+        console.print(f"[red]--take only applies to the {PERMISSIONLESS_ENTITY_MINER_ROLE} role[/red]")
+        return False
+    if is_pem and not PEM_MIN_TAKE <= take < 1:
+        console.print(f"[red]--take must be at least {PEM_MIN_TAKE} and below 1[/red]")
+        return False
+
     wallet = wallet_ask(wallet_name, wallet_path, wallet_hotkey)
 
-    console.print("[blue]Registering entity on Vanta Network[/blue]")
+    console.print(f"[blue]Registering entity as {role} on Vanta Network[/blue]")
 
     # Determine base URL
     base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
@@ -43,6 +97,9 @@ def register(
     config_table.add_column("Value", style="green")
 
     config_table.add_row("Network", "Testnet" if network == "test" else "Mainnet")
+    config_table.add_row("Role", role)
+    if is_pem:
+        config_table.add_row("Profit Share", f"{take:.0%}")
     config_table.add_row("Registration Fee", f"{registration_fee} Theta")
 
     console.print(config_table)
@@ -60,7 +117,7 @@ def register(
     # Step 3: Confirm registration
     if prompt:
         confirm = typer.confirm(
-            f"Register entity {hotkey.ss58_address} "
+            f"Register entity {hotkey.ss58_address} as {role} "
             f"(costs {registration_fee} Theta)?"
         )
         if not confirm:
@@ -69,9 +126,9 @@ def register(
 
     # Step 4: Ensure sufficient collateral
     response = make_api_request(f"/collateral/balance/{hotkey.ss58_address}", method="GET", base_url=base_url)
-    if not response or response.get("balance_theta") < registration_fee:
-        console.print(f"[red]Insufficient collateral for entity registration: {response.get('balance_theta')}[/red]")
-        return False
+    balance = response.get("balance_theta") if response else None
+    if balance is None or balance < registration_fee:
+        console.print(f"[yellow]Insufficient collateral for entity registration: {response.get('balance_theta')}[/yellow]")
 
 
     # collateral_success, collateral_msg = ensure_sufficient_collateral(
@@ -90,23 +147,7 @@ def register(
     # Step 5: Prepare and sign registration request
     console.print("\n[cyan]Signing entity registration request...[/cyan]")
 
-    registration_data = {
-        "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address
-    }
-
-    # Create message to sign (sorted JSON)
-    message = json.dumps(registration_data, sort_keys=True)
-
-    # Sign the message with coldkey
-    signature = coldkey.sign(message.encode('utf-8')).hex()
-
-    # Prepare payload
-    payload = {
-        "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address,
-        "signature": signature
-    }
+    payload = registration_request(coldkey, hotkey.ss58_address, network, role, take)
 
     # Step 6: Send registration request
     console.print("\n[cyan]Sending entity registration request...[/cyan]")
@@ -128,12 +169,24 @@ def register(
             success_table.add_column("Value", style="green")
 
             success_table.add_row("Entity Hotkey", response.get('entity_hotkey'))
-            success_table.add_row("Fee Charged", f"{registration_fee} Theta")
+            success_table.add_row("Role", role)
+            fee_waived = "fee waived" in (response.get("message") or "")
+            success_table.add_row("Fee Charged", "0 Theta" if fee_waived else f"{registration_fee} Theta")
+            if response.get("api_key"):
+                success_table.add_row("API Key", response["api_key"])
 
             console.print(success_table)
 
+            if is_pem:
+                next_steps = "You can now relay orders signed by your traders"
+            else:
+                next_steps = "You can now create subaccounts using 'vanta entity create-subaccount'"
             success_panel = Panel.fit(
-                f"🎉 Entity registration completed!\nYou can now create subaccounts using 'vanta entity create-subaccount'\nCreate your API key using 'vanta entity apikey'",
+                f"🎉 Entity registration completed!\n{next_steps}\n"
+                + ("Store the API key above as 'validator_api_key' in mining/miner_secrets.json.\n"
+                   "'vanta entity apikey' shows it again" if response.get("api_key")
+                   else "Create your API key using 'vanta entity apikey' and store it as 'validator_api_key'\n"
+                        "in mining/miner_secrets.json"),
                 style="bold green",
                 border_style="green"
             )
@@ -376,13 +429,15 @@ def apikey(
     request_data = {
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
+        "network": signed_network(network),
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
     message = json.dumps(request_data, sort_keys=True)
     signature = coldkey.sign(message.encode("utf-8")).hex()
 
     payload = {
-        "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address,
+        **request_data,
         "signature": signature,
     }
 
@@ -403,7 +458,7 @@ def apikey(
             console.print(result_table)
 
             console.print(Panel.fit(
-                "Store this API key as 'validator_api_key' in your entity miner secrets file.\n"
+                "Store this API key as 'validator_api_key' in mining/miner_secrets.json.\n"
                 "It grants tier-200 WebSocket access to your subaccount dashboards.",
                 style="bold green",
                 border_style="green"
@@ -416,4 +471,67 @@ def apikey(
 
     except Exception as e:
         console.print(f"[red]Error requesting API key: {e}[/red]")
+        return False
+
+
+def close_request(coldkey, hotkey_ss58: str, network: str) -> dict:
+    """The signed request that closes a permissionless entity miner. close_pem is signed but not sent, so the
+    signature verifies on no other endpoint; network, nonce and timestamp make it single use on one network."""
+    close_data = {
+        "close_pem": True,
+        "entity_coldkey": coldkey.ss58_address,
+        "entity_hotkey": hotkey_ss58,
+        "network": signed_network(network),
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+    }
+    signature = coldkey.sign(json.dumps(close_data, sort_keys=True).encode("utf-8")).hex()
+    payload = {key: value for key, value in close_data.items() if key != "close_pem"}
+    return {**payload, "signature": signature}
+
+
+@app.command("close", rich_help_panel="Entity Management")
+def close(
+    wallet_name: WalletName = None,
+    wallet_path: WalletPath = None,
+    wallet_hotkey: WalletHotkey = None,
+    network: Network = "finney",
+    prompt: PromptFlag = True,
+):
+    """
+    Close your permissionless entity miner for good: it stops relaying orders, takes no new referrals and is paid no
+    further referral or terminal shares
+    """
+    wallet = wallet_ask(wallet_name, wallet_path, wallet_hotkey)
+    base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
+
+    console.print("[yellow]Closing is permanent. Validators will refuse the orders this entity relays, traders can no "
+                  "longer name it as their referral, and its referral and terminal shares stay with its traders from "
+                  "the next payout week on. The entity miner role, if it holds one, and its subaccounts are not "
+                  "affected.[/yellow]")
+    password = getpass.getpass(prompt="Enter your wallet password: ")
+    try:
+        coldkey = wallet.get_coldkey(password=password)
+        hotkey = wallet.hotkey
+    except Exception as e:
+        console.print(f"[red]Failed to unlock wallet: {e}[/red]")
+        return False
+
+    if prompt and not typer.confirm(f"Close the permissionless entity miner {hotkey.ss58_address} for good?"):
+        console.print("[yellow]Close cancelled[/yellow]")
+        return False
+
+    try:
+        response = make_api_request("/entity/close", close_request(coldkey, hotkey.ss58_address, network),
+                                    base_url=base_url)
+        if response is None:
+            console.print("[red]Close failed - no response from validator[/red]")
+            return False
+        if response.get("status") == "success":
+            console.print(f"[green]✅ {response.get('message')}[/green]")
+            return True
+        console.print(f"[red]Close failed: {response.get('error') or 'Unknown error occurred'}[/red]")
+        return False
+    except Exception as e:
+        console.print(f"[red]Error closing the permissionless entity miner: {e}[/red]")
         return False

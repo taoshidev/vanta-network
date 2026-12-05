@@ -92,6 +92,9 @@ class ContractServer(RPCServerBase):
             start_server=start_server,
             start_daemon=False,  # Contract server doesn't need a daemon loop
         )
+        if not running_unit_tests and not is_backtesting:
+            # Only this process settles opening burns: others that build the manager must not send them
+            self._manager.start_burn_settler()
 
     # ==================== RPCServerBase Abstract Methods ====================
 
@@ -153,9 +156,18 @@ class ContractServer(RPCServerBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._manager.refresh_miner_account_size(hotkey)
 
-    def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int) -> tuple:
+    def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
+                                        netuid: Optional[int] = None, referral_hotkey: Optional[str] = None) -> tuple:
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
-        return self._manager.open_standard_miner_account(hotkey, leverage_tier)
+        return self._manager.open_standard_miner_account(hotkey, leverage_tier, burn_consent, netuid, referral_hotkey)
+
+    def has_pending_burn_rpc(self, hotkey: str) -> bool:
+        """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""
+        return self._manager.has_pending_burn(hotkey)
+
+    def close_standard_miner_account_rpc(self, hotkey: str, netuid: Optional[int] = None) -> tuple:
+        """Close, at its miner's request, an account that burned its collateral."""
+        return self._manager.close_standard_miner_account(hotkey, netuid)
 
     def receive_standard_miner_opening_rpc(
         self, synapse: template.protocol.StandardMinerOpening

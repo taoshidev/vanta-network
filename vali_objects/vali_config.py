@@ -516,7 +516,7 @@ class ValiConfig:
 
     # Entity Miners Configuration
     ENTITY_ELIMINATION_CHECK_INTERVAL = 300  # 5 minutes (in seconds) - for challenge period + elimination checks
-    MAX_REGISTERED_ENTITIES = 10  # Maximum number of entities that can register
+    MAX_REGISTERED_ENTITIES = 100  # Maximum number of entities that can register
     ENTITY_MAX_SUBACCOUNTS = 10_000  # Default maximum subaccounts per entity (Phase 1)
     ENTITY_DATA_DIR = "validation/entities/"  # Entity data persistence directory
     FIXED_SUBACCOUNT_SIZE = 10000.0  # Fixed account size for subaccounts (USD) - placeholder
@@ -630,6 +630,38 @@ class ValiConfig:
         if is_testnet:
             return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS_TESTNET
         return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS
+
+    # Opening time (ms) from which a standard account burns the collateral it opens on, and its miner is refunded that
+    # cost in dollars on closing (or going inactive) with net PnL since funded above it; an eliminated account gets
+    # nothing. Accounts opened before keep the collateral in the contract. None = off; set it after every validator runs
+    # the release that reads it, and never move it back
+    STANDARD_MINER_BURN_START_MS = None
+    STANDARD_MINER_BURN_START_MS_TESTNET = 1796490000000  # 2026-12-05 17:00:00 UTC
+    # A refund is paid over this many days: a day pays at most this share of it
+    STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
+    # An opening burn settles from its own signed transaction, on the finalized block only, and is never given up while
+    # it can still be mined; one still unsettled this long after it was signed alerts the operator (again every hour)
+    STANDARD_MINER_BURN_ALERT_MS = 30 * 60 * 1000
+    # Another transaction taking a burn's nonce is looked for only this many blocks after it was signed (about 40
+    # minutes): within a pruned node's state (256 blocks by default). The mothership settles every pending burn every
+    # 30 seconds, well inside it
+    STANDARD_MINER_BURN_PROOF_WINDOW_BLOCKS = 200
+    # An opening burn's fee cap, in multiples of the base fee at signing (plus the tip): it is never re-priced, so the
+    # base fee may rise this far before it stops being mined. Only the base fee and the tip are paid
+    STANDARD_MINER_BURN_BASE_FEE_HEADROOM = 10
+    # The RPC timeout of an account opening: above its lock waits, signing and burn wait
+    # (ValidatorContractManager.OPENING_LOCK_WAIT_S + OPENING_CHAIN_WRITE_WAIT_S + BURN_WAIT_S), so the miner gets the
+    # opening's own answer
+    STANDARD_MINER_OPENING_RPC_TIMEOUT_S = 180.0
+    # Refunds pay nothing while the emissions ledger's newest chunk ended longer ago than this (what is owed waits)
+    STANDARD_MINER_REFUND_LEDGER_MAX_AGE_MS = 36 * 60 * 60 * 1000
+
+    @staticmethod
+    def standard_miner_burn_start_ms(is_testnet: bool = False) -> int | None:
+        """This network's STANDARD_MINER_BURN_START_MS; None while it is off."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_BURN_START_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_BURN_START_MS
 
     @staticmethod
     def grow_payout_multiplier(auto_promotion_multiple: int | None = None) -> float:
@@ -883,7 +915,20 @@ class ValiConfig:
     SLASH_BURN_PROPORTION = 1.0  # Share of slashed theta that is burned
 
     # Entity Miner Collateral
-    ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity
+    ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity (the entity_miner role)
+    PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE = 1000  # Theta required to add the permissionless_entity_miner role
+    PEM_MIN_TAKE = 0.20  # Smallest profit share a permissionless entity miner may set at registration
+    # Share of a standard account's weekly payout paid to the permissionless entity miners that relayed its orders (the
+    # terminal share), split by the profit each relay's orders realized that week; a referral PEM is paid its pem_take
+    # less this, whoever relays
+    PEM_TERMINAL_SHARE = 0.01
+    # Freshness window for a trader-signed order relayed by a permissionless entity miner (docs/pem_envelope.md):
+    # its timestamp_ms may be at most this far behind or ahead of the validator's clock
+    PEM_ENVELOPE_MAX_AGE_MS = 60_000
+    PEM_ENVELOPE_MAX_FUTURE_MS = 5_000
+    # Orders a sender may relay per minute, counted before the envelope is verified, so a flood of envelopes
+    # costs it rate limit rather than signature checks and entity-server lookups
+    PEM_RELAY_RATE_LIMIT_PER_MINUTE = 600
     MAX_SUBACCOUNT_ACCOUNT_SIZE = 100_000  # Maximum account size in USD for entity subaccounts
     # Largest pro account size in USD. There is no network default: the entity picks the size when it
     # promotes onto the pro track (POST /entity/subaccount/promote), and the network enforces only that

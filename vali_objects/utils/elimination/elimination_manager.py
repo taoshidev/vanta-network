@@ -45,8 +45,9 @@ from shared_objects.rpc.common_data_client import CommonDataClient
 from entity_management.entity_utils import is_synthetic_hotkey
 from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
-from vali_objects.miner_account.standard_miner import (LIVE_DRAWDOWN_REASONS, StandardMinerAccount,
-                                                       elimination_slash_proportion)
+from vali_objects.miner_account.standard_miner import (LIVE_DRAWDOWN_REASONS, REFUND_KEEPING_REASONS,
+                                                       StandardMinerAccount, elimination_slash_proportion,
+                                                       funded_since_ms, net_pnl_since_usd, refund_earned_usd)
 from vali_objects.position_management.position_utils.position_utils import PositionUtils
 from vali_objects.vali_dataclasses.ledger.ledger_utils import LedgerUtils
 from shared_objects.log import logger
@@ -552,6 +553,10 @@ class EliminationManager(CacheController):
                     # Closed by an attempt cut short after its slash, which a restart forgot: never slashed twice
                     slash_amount = 0.0
                     logger.warning(f"[ELIM_DEBUG] {hotkey} was closed by an earlier attempt; not slashing again")
+                elif standard_record.burns_collateral:
+                    # Its collateral was burned at opening: what the contract holds is free, and what an ended account
+                    # forfeits is its refund (decided below, once its positions are closed)
+                    slash_amount = 0.0
                 elif reason == EliminationReason.ACCOUNT_CLOSED:
                     slash_amount = slash_theta or 0.0
                 else:
@@ -602,7 +607,7 @@ class EliminationManager(CacheController):
             if standard_record is not None:
                 # Closed right after its slash so nothing trades while the rest is retried; the record reaches peers by
                 # its broadcast, and the account bucket is this validator's own view, which the order gate reads
-                self._miner_account_client.close_standard_account(hotkey, elimination_time_ms)
+                self._miner_account_client.close_standard_account(hotkey, elimination_time_ms, reason=reason.value)
                 self._miner_account_client.set_miner_bucket(hotkey, MinerBucket.ELIMINATED)
             elif closed_lock is not None:
                 # Closed right after its slash, so a retry after a restart never slashes it again
@@ -622,6 +627,14 @@ class EliminationManager(CacheController):
             if closed:
                 positions = self._position_client.get_positions_for_one_hotkey(hotkey)
                 self._miner_account_client.rebuild_account_state_from_positions(hotkey, positions)
+
+            if standard_record is not None and standard_record.burns_collateral:
+                # Decided once every position is closed; a decision that fails never holds up the elimination, the
+                # next pass over the eliminated miners makes it (a decision made stands)
+                try:
+                    self._decide_standard_refund(hotkey, reason)
+                except Exception as e:
+                    logger.error(f"[REFUND] The refund of {hotkey} is decided on a later pass: {e}")
 
             elimination_row = EliminationRow(
                     hotkey=hotkey,
@@ -648,6 +661,28 @@ class EliminationManager(CacheController):
         finally:
             with self.eliminations_lock:
                 self._eliminations_in_progress.discard(hotkey)
+
+    def _decide_standard_refund(self, hotkey: str, reason: EliminationReason) -> None:
+        """Decide what an ended account that burned its collateral is refunded: its cost in dollars when it closed or
+        went inactive with net PnL since funded above it, else nothing. Every validator computes it; the mothership's
+        decision is recorded (once) and broadcast."""
+        record = self._miner_account_client.get_standard_account(hotkey)
+        if not isinstance(record, StandardMinerAccount) or not record.burns_collateral or record.refund_usd is not None:
+            return
+        if record.closed_reason is not None:
+            # The reason the account was closed for stands, whichever attempt decides
+            reason = EliminationReason(record.closed_reason)
+        net_pnl_usd = None
+        if reason in REFUND_KEEPING_REASONS:
+            funded_ms = funded_since_ms(self._challenge_period_client.get_bucket_history(hotkey))
+            if funded_ms is not None:
+                positions = self._position_client.get_positions_for_one_hotkey(hotkey, archived_positions=True)
+                net_pnl_usd = net_pnl_since_usd(positions, funded_ms, record.closed_at_ms)
+        refund_usd = refund_earned_usd(record, reason, net_pnl_usd)
+        logger.info(f"[REFUND] {hotkey} ended ({reason.value}): net PnL since funded "
+                    f"{'never funded' if net_pnl_usd is None else f'${net_pnl_usd:,.2f}'} against a cost of "
+                    f"${record.cost_usd:,.2f}; refund ${refund_usd:,.2f}")
+        self._miner_account_client.set_standard_refund(hotkey, refund_usd)
 
     def _slash_for_elimination(self, hotkey: str, slash, what: str) -> bool:
         """Run one slash call for an elimination and report whether the collateral is to be taken as slashed."""
@@ -822,8 +857,31 @@ class EliminationManager(CacheController):
         """post-elimination cleanup: close open positions and delete unfilled limit orders"""
         now_ms = TimeUtil.now_in_millis()
 
+        try:
+            self._decide_pending_refunds()
+        except Exception as e:
+            logger.error(f"[REFUND] Could not decide the pending refunds: {e}")
+
         for elimination_data in list(self.eliminations.values()):
             self._purge_expired_elimination(elimination_data, now_ms)
+
+    def _decide_pending_refunds(self) -> None:
+        """Decide the refund of every ended account that burned its collateral whose decision failed when it ended: its
+        elimination row is written once its positions are closed, so the decision can be made from it. The mothership
+        alone: only its decision is recorded, and a peer takes it from its broadcast instead of recomputing it from every
+        position on each pass."""
+        if not self._miner_account_client.is_mothership():
+            return
+        for hotkey, record in self._miner_account_client.get_standard_accounts().items():
+            if not record.burns_collateral or not record.is_closed or record.refund_usd is not None:
+                continue
+            elimination = self.eliminations.get(hotkey)
+            if elimination is None:
+                continue
+            try:
+                self._decide_standard_refund(hotkey, EliminationReason(record.closed_reason or elimination.reason))
+            except Exception as e:
+                logger.error(f"[REFUND] The refund of {hotkey} is still undecided: {e}")
 
     def _purge_expired_elimination(self, elimination_data, now_ms):
         """Delete position files and miner directory after the retention window expires.

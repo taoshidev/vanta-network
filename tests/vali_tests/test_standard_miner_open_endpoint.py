@@ -73,14 +73,59 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertTrue(reply["successfully_processed"])
         self.assertEqual(reply["success_message"], OPENED[1])
         self.assertEqual(reply["account"], RECORD)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False, None, None)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, 8), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"burn_collateral", "netuid", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True, 8, None)
+
+    def test_the_burn_consent_and_the_subnet_are_signed(self):
+        # Sent but not signed, or signed differently: the signature does not verify
+        for tampered in ({"burn_collateral": True}, {"netuid": 8}):
+            with self.subTest(tampered=tampered):
+                status, _ = self._post(self._body(**tampered))
+                self.assertEqual(status, 401)
+        status, _ = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}, netuid=8))
+        self.assertEqual(status, 401)
+        for netuid in ("8", True, 8.0):
+            with self.subTest(netuid=netuid):
+                status, reply = self._post(self._body(signed={"netuid": netuid}))
+                self.assertEqual(status, 400)
+                self.assertIn("netuid", reply["error"])
+        self.opening.assert_not_called()
+        status, reply = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}))
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, True, 116, None)
+
+    def test_the_referral_is_signed_and_passed_on(self):
+        referral = Keypair.create_from_uri("//Charlie").ss58_address
+        # Sent but not signed, or signed as another hotkey: the signature does not verify
+        for body in (self._body(referral_hotkey=referral),
+                     self._body(signed={"referral_hotkey": Keypair.create_from_uri("//Dave").ss58_address},
+                                referral_hotkey=referral)):
+            with self.subTest(body=body):
+                self.assertEqual(self._post(body)[0], 401)
+        for bad in ("not an address", 42, None):
+            with self.subTest(referral=bad):
+                status, reply = self._post(self._body(signed={"referral_hotkey": bad}))
+                self.assertEqual(status, 400)
+                self.assertIn("referral_hotkey", reply["error"])
+        self.opening.assert_not_called()
+        status, reply = self._post(self._body(signed={"referral_hotkey": referral}))
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False, None, referral)
+
+    def test_the_request_the_cli_signs_with_a_referral_is_accepted(self):
+        referral = Keypair.create_from_uri("//Charlie").ss58_address
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, 8, referral),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(payload["referral_hotkey"], referral)
+        status, reply = self._post(payload)
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True, 8, referral)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):

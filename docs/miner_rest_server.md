@@ -207,6 +207,8 @@ Validation Error (400):
 }
 ```
 
+Unconfirmed (503): the response carries `"retryable": true` when the order could not be confirmed (the mothership was unreachable or kept asking for a retry, or sending failed). The order may or may not be live, so check `/api/order-status/<order_uuid>`, which reports `unconfirmed` for it, and the network's own record of the order before sending a new one. Responses carry `error_code` (see [pem_envelope.md](pem_envelope.md#refusal-codes)).
+
 Processing Error (400):
 ```json
 {
