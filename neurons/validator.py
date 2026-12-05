@@ -700,18 +700,31 @@ class Validator(ValidatorBase):
                         error_message = f"The trader {envelope.origin_hotkey} is not registered on netuid {self.config.netuid}"
                         error_code = OrderErrorCode.TRADER_NOT_REGISTERED.value
             if error_message is None:
+                check_failure = check_retry = None
                 try:
                     is_relay = self.entity_client.is_permissionless_entity_miner(miner_hotkey)
+                    # An elimination leaves the entity's role in place, so it is checked on its own, in the elimination
+                    # client's local cache (refreshed every 5 seconds, no RPC per order). The cache is None until its
+                    # first refresh lands, which is refused for a retry rather than read as "not eliminated"
+                    eliminations = self.elimination_client.get_from_local_cache("eliminations") if is_relay else {}
+                    if eliminations is None:
+                        check_failure, check_retry = "the elimination cache has not loaded yet", True
                 except Exception as e:
+                    check_failure, check_retry = e, ErrorUtils.is_transient_rpc_error(e)
+                if check_failure is not None:
                     synapse.successfully_processed = False
-                    synapse.should_retry = ErrorUtils.is_transient_rpc_error(e)
+                    synapse.should_retry = check_retry
                     synapse.error_code = OrderErrorCode.RELAY_CHECK_UNAVAILABLE.value
                     synapse.error_message = f"Could not check the relay {miner_hotkey}. Please try again shortly."
-                    logger.error(f"Relay check failed for {miner_hotkey}: {e}")
+                    logger.error(f"Relay check failed for {miner_hotkey}: {check_failure}")
                     return synapse
                 if not is_relay:
                     error_message = f"{miner_hotkey} is not registered as a permissionless_entity_miner"
                     error_code = OrderErrorCode.NOT_PERMISSIONLESS_ENTITY_MINER.value
+                elif miner_hotkey in eliminations:
+                    reason = eliminations[miner_hotkey]["reason"]
+                    error_message = f"The relay {miner_hotkey} has been eliminated ({reason})"
+                    error_code = OrderErrorCode.RELAY_ELIMINATED.value
             if error_message is not None:
                 synapse.successfully_processed = False
                 synapse.should_retry = False

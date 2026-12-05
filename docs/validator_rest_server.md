@@ -732,7 +732,8 @@ Process a collateral deposit with encoded extrinsic data.
 **Request Body:**
 ```json
 {
-  "extrinsic": "0x1234567890abcdef..."
+  "extrinsic": "1234567890abcdef...",
+  "version": "3.2.0"
 }
 ```
 
@@ -745,7 +746,8 @@ Process a collateral deposit with encoded extrinsic data.
 ```
 
 **Parameters:**
-- `extrinsic_data` (string): Hex-encoded signed extrinsic for stake transfer
+- `extrinsic` (string, required): The signed stake-transfer extrinsic, hex-encoded without a `0x` prefix: an even number of hex digits (anything else, a `0x` prefix included, is a 400), at most 200,000 characters (a longer one is a 413)
+- `version` (string, required): The vanta-cli version (`ptncli_version` is accepted in its place). It is checked before `extrinsic`: a missing or outdated one is a 400. A client other than vanta-cli, such as a permissionless entity miner's backend posting a deposit its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`. The deposit is authorized by the extrinsic's signature, whoever posts it
 
 ### Query Withdrawal
 
@@ -762,7 +764,7 @@ What a withdrawal would do, without doing it: the slash, the net amount and, for
 }
 ```
 
-`version` is the vanta-cli version; an outdated one is rejected with a 400. A client other than vanta-cli, such as a permissionless entity miner's backend posting a deposit its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`. The deposit is authorized by the extrinsic's signature, whoever posts it.
+`version` is the vanta-cli version; an outdated one is rejected with a 400.
 
 **Response (existing rules):**
 ```json
@@ -1252,7 +1254,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 
 `api_key` is the entity's tier 200 validator API key, the same one [Request Entity API Key](#request-entity-api-key) returns: issued on the first registration and returned again by every later one. If it could not be issued, `api_key` is `null` and `api_key_error` says to request it; the registration stands either way. If the response is lost, do not resend the same request: its nonce is spent, so it is refused with 401 "Nonce already used" whether or not the registration went through. Read the entity with `GET /entity/<entity_hotkey>` to see whether the role was recorded, and get the key with `POST /request-api-key`. A freshly signed retry of a registration that went through answers "already registered as <role>".
 
-A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (10) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
+A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (10) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, the `permissionless_entity_miner` role for a hotkey that has been eliminated (validators refuse the orders it relays) or when the eliminations could not be read, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
 
 The registration's roles appear in `GET /entity/<entity_hotkey>` as `roles`, with `pem_take` and `pem_registered_at_ms` for a permissionless entity miner, and `fee_waived_roles` for the roles registered without the fee.
 
