@@ -7,6 +7,7 @@ The real handlers and the real key tier logic run; only the RPC clients behind t
 """
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from bittensor_wallet import Keypair
@@ -28,6 +29,7 @@ OTHER_ENTITY_SUB = f"{OTHER_ENTITY.ss58_address}_0"
 # key -> (alias, tier)
 KEYS = {
     "entity-key": (ENTITY.ss58_address, 200),
+    "other-entity-key": (OTHER_ENTITY.ss58_address, 200),
     "admin-entity-alias": (ENTITY.ss58_address, 500),
     "admin": ("taoshi-admin", 500),
     "operator-200": ("taoshi-dashboard", 200),
@@ -50,6 +52,7 @@ def _server():
     server._entity_client = MagicMock()
     server._entity_client.get_entity_data.side_effect = registered.get
     server._entity_client.get_subaccount_dashboard.return_value = {"account_type": "standard"}
+    server._entity_client.is_permissionless_entity_miner.return_value = False
 
     server._position_client = MagicMock()
     server._position_client.get_positions_for_one_hotkey.return_value = ["position"]
@@ -65,6 +68,7 @@ def _server():
     for name in ("_challenge_period_client", "_elimination_client", "_miner_account_client",
                  "_limit_order_client", "_statistics_client"):
         setattr(server, name, MagicMock())
+    server._miner_account_client.get_standard_account.return_value = None
     return server
 
 
@@ -226,6 +230,56 @@ class TestHotkeyReadAuth(unittest.TestCase):
         path = f"/miner/{MINER.ss58_address}"
         status, _ = self._get(path, key="entity-key", headers=self._signed(MINER, path))
         self.assertEqual(status, 200)
+
+    # ---------------------------------------------------------------- permissionless entity miners
+
+    def _as_pem_of_miner(self, referral=None, live_relay=None, archived_relay=None):
+        """ENTITY holds the PEM role; MINER's account names `referral` and its positions hold orders relayed by
+        `live_relay` (live) and `archived_relay` (archived)."""
+        self.server._entity_client.is_permissionless_entity_miner.side_effect = (
+            lambda hotkey, active_only=False: hotkey in (ENTITY.ss58_address, OTHER_ENTITY.ss58_address))
+        self.server._miner_account_client.get_standard_account.side_effect = lambda hotkey: (
+            SimpleNamespace(referral_hotkey=referral) if hotkey == MINER.ss58_address else None)
+        self.server._position_client.get_positions_for_one_hotkey.side_effect = (
+            lambda hotkey, archived_positions=False, **kwargs: [SimpleNamespace(orders=[
+                SimpleNamespace(relay_hotkey=archived_relay if archived_positions else live_relay),
+                SimpleNamespace(relay_hotkey=None)])])
+
+    def test_a_pem_reads_the_traders_that_named_it_as_their_referral(self):
+        self._as_pem_of_miner(referral=ENTITY.ss58_address)
+        for path in (f"/miner/{MINER.ss58_address}", f"/miner-positions/{MINER.ss58_address}",
+                     f"/perf-ledger/{MINER.ss58_address}"):
+            with self.subTest(path=path):
+                self.assertEqual(self._get(path, key="entity-key")[0], 200)
+                self.assertEqual(self._get(path, headers=self._signed(ENTITY, path))[0], 200)
+                # Another PEM, by key or signature, does not
+                self.assertEqual(self._get(path, key="other-entity-key")[0], 403)
+                self.assertEqual(self._get(path, headers=self._signed(OTHER_ENTITY, path))[0], 403)
+
+    def test_a_pem_reads_the_traders_whose_orders_it_relayed_live_or_archived(self):
+        path = f"/miner/{MINER.ss58_address}"
+        self._as_pem_of_miner(live_relay=ENTITY.ss58_address)
+        self.assertEqual(self._get(path, key="entity-key")[0], 200)
+        self._as_pem_of_miner(archived_relay=ENTITY.ss58_address)
+        self.assertEqual(self._get(path, key="entity-key")[0], 200)
+        self._as_pem_of_miner(live_relay=OTHER_ENTITY.ss58_address)
+        self.assertEqual(self._get(path, key="entity-key")[0], 403)
+        self.assertEqual(self._get(path, key="other-entity-key")[0], 200)
+
+    def test_only_a_pem_reads_its_traders_and_never_a_subaccount(self):
+        self._as_pem_of_miner(referral=ENTITY.ss58_address, live_relay=ENTITY.ss58_address)
+        self.server._entity_client.is_permissionless_entity_miner.side_effect = None
+        self.server._entity_client.is_permissionless_entity_miner.return_value = False
+        self.assertEqual(self._get(f"/miner/{MINER.ss58_address}", key="entity-key")[0], 403)
+        self._as_pem_of_miner(referral=ENTITY.ss58_address, live_relay=ENTITY.ss58_address)
+        self.assertEqual(self._get(f"/v2/entity/subaccount/{OTHER_ENTITY_SUB}", key="entity-key")[0], 403)
+
+    def test_the_trader_check_fails_closed(self):
+        self._as_pem_of_miner()
+        self.server._miner_account_client.get_standard_account.side_effect = ConnectionError("down")
+        path = f"/miner/{MINER.ss58_address}"
+        self.assertEqual(self._get(path, key="entity-key")[0], 403)
+        self.assertEqual(self._get(path, headers=self._signed(ENTITY, path))[0], 403)
 
     # ---------------------------------------------------------------- admin keys
 
