@@ -36,6 +36,8 @@ class TestPemOrderRouting(unittest.TestCase):
     def setUp(self):
         self.registered = {TRADER.ss58_address, OTHER_TRADER.ss58_address, PEM.ss58_address, OTHER_PEM.ss58_address}
         self.pems = {PEM.ss58_address}
+        # The elimination client's local cache, {hotkey: elimination row}: None until its first refresh lands
+        self.eliminations = {}
 
         v = object.__new__(Validator)
         v.wallet = SimpleNamespace(hotkey=SimpleNamespace(ss58_address="validator_hotkey"))
@@ -44,6 +46,8 @@ class TestPemOrderRouting(unittest.TestCase):
         v.subtensor_ops_manager.is_hotkey_registered_cached.side_effect = lambda hk: hk in self.registered
         v.entity_client = Mock()
         v.entity_client.is_permissionless_entity_miner.side_effect = lambda hk: hk in self.pems
+        v.elimination_client = Mock()
+        v.elimination_client.get_from_local_cache.side_effect = self._from_elimination_cache
         v.order_rate_limiter = RateLimiter()
         v.position_inspector_rate_limiter = RateLimiter()
         v.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
@@ -58,6 +62,14 @@ class TestPemOrderRouting(unittest.TestCase):
             get_response_json=Mock(return_value="{}"), should_track_uuid=True, order_for_logging=None)
         self.validator = v
         self.process = v.order_processor.process_vanta_signal
+
+    def _from_elimination_cache(self, key, default=None):
+        # As RPCClientBase.get_from_local_cache: the cache is {} until its first refresh lands
+        cache = {} if self.eliminations is None else {"eliminations": self.eliminations}
+        return cache.get(key, default)
+
+    def _eliminate(self, hotkey, reason="MAX_TOTAL_DRAWDOWN"):
+        self.eliminations[hotkey] = {"hotkey": hotkey, "reason": reason, "elimination_initiated_time_ms": 1}
 
     def _envelope(self, signal=MARKET, trader=TRADER, relay=PEM, netuid=NETUID, order_uuid=None, timestamp_ms=None):
         payload = build_payload(trader.ss58_address, relay.ss58_address, signal, netuid, order_uuid, timestamp_ms)
@@ -149,6 +161,91 @@ class TestPemOrderRouting(unittest.TestCase):
     def test_the_relay_must_be_a_permissionless_entity_miner(self):
         payload, signature = self._envelope(relay=OTHER_PEM)
         self.assertRejected(self._send(payload, signature, sender=OTHER_PEM), "not registered as a permissionless_entity_miner")
+
+    def test_an_eliminated_relay_is_refused(self):
+        # An elimination leaves the entity's role in place, so the role check alone would let it keep relaying
+        self._eliminate(PEM.ss58_address, "DEREGISTERED")
+        payload, signature = self._envelope()
+        synapse = self._send(payload, signature)
+        # The refusal names the elimination's reason, so the relay's operator can tell what to ask about
+        self.assertRejected(synapse, f"The relay {PEM.ss58_address} has been eliminated (DEREGISTERED)")
+        self.assertEqual(synapse.error_code, "relay_eliminated")
+        self.validator.order_processor.validate.assert_not_called()
+        # Refused before the payload is claimed, so the same payload goes through once the elimination is reverted
+        del self.eliminations[PEM.ss58_address]
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+
+    def test_an_eliminated_relay_is_refused_before_the_traders_limit_and_the_replay_checks(self):
+        used_payload, used_signature = self._envelope(order_uuid="used")
+        self.assertTrue(self._send(used_payload, used_signature).successfully_processed)
+        traders_count = self.validator.order_rate_limiter.requests_history[TRADER.ss58_address][1]
+
+        self._eliminate(PEM.ss58_address)
+        self.validator.uuid_tracker.exists = Mock(wraps=self.validator.uuid_tracker.exists)
+        # More refusals than the trader's limit allows orders
+        for i in range(self.validator.order_rate_limiter.max_requests_per_window + 5):
+            payload, signature = self._envelope(order_uuid=f"refused-{i}")
+            self.assertEqual(self._send(payload, signature).error_code, "relay_eliminated")
+        # A used payload is refused as the relay's, not as a duplicate
+        self.assertEqual(self._send(used_payload, used_signature).error_code, "relay_eliminated")
+
+        self.validator.uuid_tracker.exists.assert_not_called()
+        self.assertEqual(self.validator.order_rate_limiter.requests_history[TRADER.ss58_address][1], traders_count)
+        self.validator.order_processor.validate.assert_called_once()
+
+    def test_a_relay_that_is_not_eliminated_is_accepted(self):
+        self._eliminate(OTHER_PEM.ss58_address)
+        synapse = self._send(*self._envelope())
+        self.assertTrue(synapse.successfully_processed, synapse.error_message)
+        self.validator.elimination_client.get_from_local_cache.assert_called_once_with("eliminations")
+
+    def test_an_eliminated_trader_is_still_left_to_the_account_rules(self):
+        # The relay check reads the relay only. The trader's elimination is refused when the order is validated
+        self._eliminate(TRADER.ss58_address)
+        self.validator.order_processor.validate.return_value = (False, "Miner has been eliminated", None)
+        synapse = self._send(*self._envelope())
+        self.assertFalse(synapse.successfully_processed)
+        self.assertEqual(synapse.error_code, "rejected")
+        self.assertEqual(self.validator.order_processor.validate.call_args.kwargs["hotkey"], TRADER.ss58_address)
+        self.validator.elimination_client.get_from_local_cache.assert_called_once_with("eliminations")
+        # A direct order does not read it at all
+        self.validator.elimination_client.get_from_local_cache.reset_mock()
+        direct = self._send(signal=MARKET, sender=TRADER, miner_order_uuid="direct-eliminated")
+        self.assertEqual(direct.error_code, "rejected")
+        self.validator.elimination_client.get_from_local_cache.assert_not_called()
+
+    def test_a_relay_is_refused_for_a_retry_until_the_elimination_cache_has_loaded(self):
+        # Before the cache's first refresh lands (just after a restart, or while the elimination server is down),
+        # nothing says whether the relay is eliminated, so it is not let through
+        self.eliminations = None
+        payload, signature = self._envelope()
+        synapse = self._send(payload, signature)
+        self.assertFalse(synapse.successfully_processed)
+        self.assertEqual(synapse.error_code, "relay_check_unavailable")
+        self.assertTrue(synapse.should_retry)
+        self.assertIn("try again shortly", synapse.error_message)
+        self.validator.order_processor.validate.assert_not_called()
+        self.process.assert_not_called()
+        # A sender without the role is still refused for good
+        other_payload, other_signature = self._envelope(relay=OTHER_PEM)
+        refused = self._send(other_payload, other_signature, sender=OTHER_PEM)
+        self.assertRejected(refused, "not registered as a permissionless_entity_miner")
+        self.assertEqual(refused.error_code, "not_permissionless_entity_miner")
+        # Nothing was claimed, so the same payload goes through once the cache has loaded
+        self.eliminations = {}
+        self.assertTrue(self._send(payload, signature).successfully_processed)
+
+    def test_a_failed_elimination_lookup_is_a_clean_refusal(self):
+        # Refused like a failed role check: retried only for a transient failure, and never an unhandled exception
+        for error, retry in ((ConnectionRefusedError("elimination cache"), True), (RuntimeError("bad cache"), False)):
+            with self.subTest(error=type(error).__name__):
+                self.validator.elimination_client.get_from_local_cache.side_effect = error
+                synapse = self._send(*self._envelope())
+                self.assertFalse(synapse.successfully_processed)
+                self.assertEqual(synapse.error_code, "relay_check_unavailable")
+                self.assertEqual(synapse.should_retry, retry)
+                self.validator.order_processor.validate.assert_not_called()
+                self.process.assert_not_called()
 
     def test_the_trader_must_be_registered(self):
         self.registered.discard(TRADER.ss58_address)

@@ -36,6 +36,7 @@ vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --role per
 ```
 
 - The role costs **1,000 Theta** (`ValiConfig.PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE`), slashed from the entity's collateral, whether the hotkey is new or already registered as an entity miner. An entity miner registers the role with the same command; a PEM adds the entity miner role with `--role entity_miner` (the default), for its own fee. An entity that is already registered pays the fee from the collateral its subaccounts do not require (its balance less their cross-margin requirement); with less than the fee there, registration is refused.
+- A hotkey with an elimination on record, for any reason, cannot register the role, since validators refuse the orders an eliminated relay sends. That includes a hotkey that was deregistered and registered again, whose `DEREGISTERED` elimination stays until it is reverted. It is refused before any fee is taken, and the refusal names the elimination's reason. Register the role with a hotkey that has not been eliminated, or contact the team if you believe the elimination is in error.
 - Vanta Partner affiliates can register the role **without the 1000 theta fee**. Reach out to the team if you are interested in becoming a Vanta Partner.
 - A successful registration returns the entity's validator API key (`api_key`), the same one `vanta entity apikey` / `POST /request-api-key` returns.
 - `--take` is the PEM's profit share of the PnL its traders make through it: at least **10%** (`ValiConfig.PEM_MIN_TAKE`) and below 100%. It is set at registration and cannot be changed yet.
@@ -58,7 +59,7 @@ These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_
 
 1. The trader's device builds the order payload, which names the trader, the PEM's hotkey as `relay_hotkey`, the netuid and the time, and signs it with the trader's hotkey. The format is in [pem_envelope.md](pem_envelope.md).
 2. The PEM posts the payload and signature unchanged to its entity miner's `POST /api/pem/submit-order` ([entity_miner_rest_server.md](entity_miner_rest_server.md#relay-a-traders-order)), which sends them to the validators in `SendSignal`.
-3. The validator checks the trader's signature, that the sender is the PEM the payload names and holds the role, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
+3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
 
 Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The profit share is meant to apply only to a position opened and closed through the same PEM.
 
