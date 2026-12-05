@@ -376,6 +376,10 @@ class EntityClient(RPCClientBase):
         has neither closed nor been blacklisted."""
         return self._server.is_permissionless_entity_miner_rpc(hotkey, active_only)
 
+    def get_active_pem_takes(self) -> Dict[str, float]:
+        """The take of each active permissionless entity miner (neither closed nor blacklisted): {hotkey: pem_take}."""
+        return self._server.get_active_pem_takes_rpc()
+
     def get_pem_blacklist(self) -> Dict[str, dict]:
         """Blacklisted permissionless entity miners: {hotkey: {"blacklisted_at_ms": int}}."""
         return self._server.get_pem_blacklist_rpc()

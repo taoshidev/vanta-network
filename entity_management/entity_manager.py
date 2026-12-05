@@ -685,6 +685,13 @@ class EntityManager(ValidatorBroadcastBase):
 
     # ==================== Permissionless entity miner status ====================
 
+    def get_active_pem_takes(self) -> Dict[str, float]:
+        """The take of each active permissionless entity miner (neither closed nor blacklisted): {hotkey: pem_take}.
+        The weights pay referral and terminal shares to these only."""
+        with self._entities_lock:
+            return {hotkey: entity.pem_take for hotkey, entity in self.entities.items()
+                    if entity.pem_active and entity.pem_take is not None}
+
     def get_pem_blacklist(self) -> Dict[str, dict]:
         """Blacklisted permissionless entity miners: {hotkey: {"blacklisted_at_ms": int}}."""
         with self._entities_lock:

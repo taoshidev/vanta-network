@@ -989,6 +989,10 @@ class ValiConfig:
     ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity (the entity_miner role)
     PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE = 1000  # Theta required to add the permissionless_entity_miner role
     PEM_MIN_TAKE = 0.20  # Smallest profit share a permissionless entity miner may set at registration
+    # Share of a standard account's weekly payout paid to the permissionless entity miners that relayed its orders (the
+    # terminal share), split by the profit each relay's orders realized that week; a referral PEM is paid its pem_take
+    # less this, whoever relays
+    PEM_TERMINAL_SHARE = 0.01
     # Freshness window for a trader-signed order relayed by a permissionless entity miner (docs/pem_envelope.md):
     # its timestamp_ms may be at most this far behind or ahead of the validator's clock
     PEM_ENVELOPE_MAX_AGE_MS = 60_000
