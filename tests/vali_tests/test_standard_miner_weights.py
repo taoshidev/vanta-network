@@ -4,7 +4,7 @@ owed when emissions cover everyone (paid out over the week, whatever the project
 pro rata cut as everyone when they do not, no dust anywhere, and a miner share weighting the miner on the share it is
 paid, so the rest goes to the other miners as any weight it is not owed does.
 """
-import dataclasses
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -171,6 +171,7 @@ class TestAWeekOfWeights(TestBase):
         c = object.__new__(WeightCalculatorManager)
         c.is_mainnet = True
         c._last_verbose_ms = 0
+        c._results_lock = threading.Lock()
         c._debt_ledger_client = MagicMock()
         c._position_client = MagicMock()
         c._perf_ledger_client = MagicMock()

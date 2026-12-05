@@ -5,6 +5,7 @@ week's orders by the profit each one's orders realized, the part of direct order
 keeps the rest. Only active PEMs are paid. In the weights each PEM's shares are owed emission, capped as a standard
 miner's, and a hotkey with payouts of its own as well counts what it received against both pro rata.
 """
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -109,6 +110,21 @@ class TestTheSplit(TestBase):
         self.assertAlmostEqual(shares[REFERRAL][WEEK + MS_IN_WEEK], 380.0)
         self.assertAlmostEqual(settlements[OTHER_TRADER][0].payout_penalized, 99.0)
 
+    def test_the_breakdown_names_each_shares_trader_and_source(self):
+        breakdown = {}
+        DebtBasedScoring.split_pem_shares(
+            {TRADER: [week(1000.0, [order(100.0, REFERRAL), order(100.0, TERMINAL)])],
+             OTHER_TRADER: [week(100.0, [order(5.0, REFERRAL)])]},
+            {TRADER: REFERRAL}, {REFERRAL: 0.2, TERMINAL: 0.3}, breakdown=breakdown)
+        self.assertEqual(set(breakdown), {REFERRAL, TERMINAL})
+        self.assertEqual(set(breakdown[REFERRAL][WEEK]), {TRADER, OTHER_TRADER})
+        trader = breakdown[REFERRAL][WEEK][TRADER]
+        self.assertEqual((trader["gross_usd"], round(trader["referral_usd"], 9), round(trader["terminal_usd"], 9)),
+                         (1000.0, 190.0, 5.0))
+        other = breakdown[REFERRAL][WEEK][OTHER_TRADER]
+        self.assertEqual((other["referral_usd"], round(other["terminal_usd"], 9)), (0.0, 1.0))
+        self.assertAlmostEqual(breakdown[TERMINAL][WEEK][TRADER]["terminal_usd"], 5.0)
+
 
 class TestPemSharesInTheWeights(TestBase):
     """_compute_miner_weights with a trader owed 700 for the week that closed: its referral (also the relay of half its
@@ -122,6 +138,7 @@ class TestPemSharesInTheWeights(TestBase):
         c = object.__new__(WeightCalculatorManager)
         c.is_mainnet = True
         c._last_verbose_ms = 0
+        c.pem_splits, c.pem_splits_computed_ms, c._results_lock = {}, None, threading.Lock()
         for client in ("_debt_ledger_client", "_position_client", "_perf_ledger_client", "_challengeperiod_client",
                        "_miner_account_client", "_metagraph_client", "_entity_client"):
             setattr(c, client, MagicMock())
@@ -186,6 +203,25 @@ class TestPemSharesInTheWeights(TestBase):
         paid = self._paid_over_the_week()
         self.assertLess(paid[REFERRAL], 7 * self.E_DAILY * 5 * DUST)  # its entity floor only
         self.assertAlmostEqual(paid[TRADER], 0.0, places=6)
+
+    def test_the_latest_run_is_kept_for_the_splits_read(self):
+        self.assertEqual(self.calculator.get_pem_splits(REFERRAL), {"computed_ms": None, "weeks": []})
+        self._weights_on(0)
+        splits = self.calculator.get_pem_splits(REFERRAL)
+        self.assertIsNotNone(splits["computed_ms"])
+        [only_week] = splits["weeks"]
+        self.assertEqual(only_week["week_start_ms"], WEEK - MS_IN_WEEK)
+        self.assertAlmostEqual(only_week["referral_usd"], (0.2 - TERMINAL_SHARE) * 700.0)
+        self.assertAlmostEqual(only_week["terminal_usd"], TERMINAL_SHARE * 700.0 / 2)
+        self.assertAlmostEqual(only_week["total_usd"], self.PEM_OWED)
+        self.assertEqual([trader["hotkey"] for trader in only_week["traders"]], [TRADER])
+        self.assertEqual(self.calculator.get_pem_splits(REFERRAL, from_week_ms=WEEK)["weeks"], [])
+        self.assertEqual(self.calculator.get_pem_splits(REFERRAL, to_week_ms=WEEK - 2 * MS_IN_WEEK)["weeks"], [])
+        self.assertEqual(self.calculator.get_pem_splits("someone_else")["weeks"], [])
+        # Blacklisted: the next run computes no shares for it
+        self.active_takes = {}
+        self._weights_on(0)
+        self.assertEqual(self.calculator.get_pem_splits(REFERRAL)["weeks"], [])
 
     def test_an_inactive_pem_is_paid_nothing_and_the_trader_keeps_it(self):
         self.active_takes = {}
