@@ -1270,18 +1270,18 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             logger.error(f"Invalid collateral slash amount: {slash_amount}")
             return False
 
-        current_balance_theta = self.get_miner_collateral_balance(miner_hotkey)
-        if current_balance_theta is None or current_balance_theta <= 0:
-            logger.info(f"No slashing available for {miner_hotkey}, balance is {current_balance_theta}")
-            return False
-
-        # Ensure we don't slash more than the current balance or max theta
-        slash_amount = min(slash_amount, current_balance_theta, self.max_theta)
-        if slash_amount <= 0:
-            logger.info(f"No slashing required for {miner_hotkey} (calculated amount: {slash_amount})")
-            return True
-
         if not self.is_mothership:
+            current_balance_theta = self.get_miner_collateral_balance(miner_hotkey)
+            if current_balance_theta is None or current_balance_theta <= 0:
+                logger.info(f"No slashing available for {miner_hotkey}, balance is {current_balance_theta}")
+                return False
+
+            # Ensure we don't slash more than the current balance or max theta
+            slash_amount = min(slash_amount, current_balance_theta, self.max_theta)
+            if slash_amount <= 0:
+                logger.info(f"No slashing required for {miner_hotkey} (calculated amount: {slash_amount})")
+                return True
+
             logger.info(
                 f"[DRY RUN] Non-mothership: would slash {slash_amount} Theta and burn "
                 f"{slash_amount * ValiConfig.SLASH_BURN_PROPORTION} Theta from {miner_hotkey}"
@@ -1290,8 +1290,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
         # Call collateral SDK slash method
         op_id = self._new_op_id()
-        logger.info(f"Processing slash of {slash_amount} Theta from {miner_hotkey} (op {op_id})")
-        slash_amount_rao = int(slash_amount * 10 ** 9)
         owner_address = ValiUtils.get_secret("collateral_owner_address")
         owner_private_key = ValiUtils.get_secret("collateral_owner_private_key")
         vault_password = ValiUtils.get_secret("gcp_vali_pw_name")
@@ -1299,6 +1297,23 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             # The lock is held through the confirmation and the burn: a slash whose receipt is still
             # unknown must not share its nonce window with the next owner transaction.
             with self._chain_write("slash", miner_hotkey):
+                # The balance is read under the lock: every collateral write holds it, so nothing but this
+                # slash can move the balance between this read and the _slash_landed check below. Read
+                # before the lock, a deposit or withdrawal landing during the wait would make a failed
+                # slash look landed (never charged) or a landed one look failed (charged again).
+                current_balance_theta = self.get_miner_collateral_balance(miner_hotkey)
+                if current_balance_theta is None or current_balance_theta <= 0:
+                    logger.info(f"No slashing available for {miner_hotkey}, balance is {current_balance_theta}")
+                    return False
+
+                # Ensure we don't slash more than the current balance or max theta
+                slash_amount = min(slash_amount, current_balance_theta, self.max_theta)
+                if slash_amount <= 0:
+                    logger.info(f"No slashing required for {miner_hotkey} (calculated amount: {slash_amount})")
+                    return True
+
+                logger.info(f"Processing slash of {slash_amount} Theta from {miner_hotkey} (op {op_id})")
+                slash_amount_rao = int(slash_amount * 10 ** 9)
                 self._journal(op_id, "slash", "started", miner_hotkey, amount_theta=slash_amount)
                 try:
                     self.collateral_manager.slash(

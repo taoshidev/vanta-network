@@ -882,8 +882,103 @@ class TestCollateralTransactionSafety(TestBase):
             holder.join(timeout=5)
         m.collateral_manager.slash.assert_not_called()
         m.collateral_manager.deposit.assert_not_called()
+        m.get_miner_collateral_balance.assert_not_called()
         self.assertEqual(self._journal_events(m), [])
         self.assertIsNone(ValidatorContractManager._chain_write_active)
+
+    def test_slash_reads_balance_under_the_signing_lock(self):
+        """Every balance read of a mothership slash, the one it caps against and the ones confirming it, happens
+        while it holds the signing lock."""
+        from unittest.mock import MagicMock, patch
+        from vali_objects.contract.validator_contract_manager import ValidatorContractManager
+
+        m = self._make_manager()
+        m.SLASH_CONFIRM_INTERVAL_S = 0
+        under_lock = []
+
+        def balance(_hotkey):
+            under_lock.append(ValidatorContractManager._chain_write_active is not None)
+            return 500.0
+
+        m.get_miner_collateral_balance = MagicMock(side_effect=balance)
+        m.collateral_manager.slash.side_effect = RuntimeError("execution reverted")
+        with patch.object(ValiUtils, "get_secret", return_value="secret"):
+            self.assertFalse(m.slash_miner_collateral(self.HOTKEY, 10.0))
+        self.assertEqual(len(under_lock), 1 + m.SLASH_CONFIRM_ATTEMPTS)
+        self.assertTrue(all(under_lock))
+
+    def _slash_behind_held_lock(self, m, balance, change_while_waiting, slash_amount):
+        """Run a slash while another transaction holds the signing lock, apply change_while_waiting to the
+        balance once the slash is waiting, then release the lock. Returns the slash's result."""
+        import threading
+        from unittest.mock import patch
+
+        holding, release, result = threading.Event(), threading.Event(), []
+
+        def hold():
+            with m._chain_write("withdraw", "5OTHER"):
+                holding.set()
+                release.wait(timeout=10)
+
+        holder = threading.Thread(target=hold)
+        holder.start()
+        self.assertTrue(holding.wait(timeout=5))
+        with patch.object(ValiUtils, "get_secret", return_value="secret"):
+            slasher = threading.Thread(
+                target=lambda: result.append(m.slash_miner_collateral(self.HOTKEY, slash_amount)))
+            slasher.start()
+            time.sleep(0.2)  # the slash is now waiting for the lock
+            change_while_waiting(balance)
+            release.set()
+            holder.join(timeout=5)
+            slasher.join(timeout=10)
+        self.assertEqual(len(result), 1)
+        return result[0]
+
+    def test_withdrawal_during_lock_wait_does_not_make_a_failed_slash_look_landed(self):
+        """A withdrawal that lands while the slash waits drops the balance; a slash that then fails must report
+        failure (and be retried), not read the withdrawal as the slash having landed."""
+        from unittest.mock import MagicMock
+
+        m = self._make_manager()
+        m.SLASH_CONFIRM_INTERVAL_S = 0
+        balance = [100.0]
+        m.get_miner_collateral_balance = MagicMock(side_effect=lambda _hk: balance[0])
+        m.collateral_manager.slash.side_effect = RuntimeError("execution reverted")
+
+        def withdrawal_lands(b):
+            b[0] = 50.0
+
+        self.assertFalse(self._slash_behind_held_lock(m, balance, withdrawal_lands, 30.0))
+        self.assertEqual(m.collateral_manager.slash.call_args.kwargs["amount"], int(30.0 * 10 ** 9))
+        m.collateral_manager.burn.assert_not_called()
+        self.assertEqual([e["event"] for e in self._journal_events(m)], ["started", "failed"])
+
+    def test_deposit_during_lock_wait_does_not_make_a_landed_slash_look_failed(self):
+        """A deposit that lands while the slash waits raises the balance; a slash that is mined but whose receipt
+        fails must still report success, so it is not charged a second time."""
+        from unittest.mock import MagicMock
+
+        m = self._make_manager()
+        m.SLASH_CONFIRM_INTERVAL_S = 0
+        balance = [100.0]
+        m.get_miner_collateral_balance = MagicMock(side_effect=lambda _hk: balance[0])
+
+        def slash_mined_receipt_lost(**kwargs):
+            balance[0] -= kwargs["amount"] / 10 ** 9
+            raise RuntimeError("429 Too Many Requests")
+
+        m.collateral_manager.slash.side_effect = slash_mined_receipt_lost
+
+        def deposit_lands(b):
+            b[0] = 150.0
+
+        self.assertTrue(self._slash_behind_held_lock(m, balance, deposit_lands, 30.0))
+        self.assertAlmostEqual(balance[0], 120.0)
+        m.collateral_manager.slash.assert_called_once()
+        m.collateral_manager.burn.assert_called_once()
+        self.assertEqual([e["event"] for e in self._journal_events(m)],
+                         ["started", "succeeded", "started", "succeeded"])
 
     def test_deposit_on_chain_is_a_success_when_bookkeeping_fails(self):
         """The account size refresh and the entity cache run after the deposit landed: their failure is logged,
