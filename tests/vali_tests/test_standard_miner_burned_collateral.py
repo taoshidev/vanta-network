@@ -1215,6 +1215,7 @@ class TestRefundWeights(TestBase):
         c = object.__new__(WeightCalculatorManager)
         c.is_mainnet = True
         c._last_verbose_ms = 0
+        c._results_lock = threading.Lock()
         c._debt_ledger_client = MagicMock()
         c._position_client = MagicMock()
         c._perf_ledger_client = MagicMock()

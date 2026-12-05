@@ -107,7 +107,7 @@ headers = {
 print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=headers).json())
 ```
 
-**Endpoints:** `/miner-positions/<hotkey>`, `/miner/<hotkey>`, `/orders/<hotkey>`, `/limit-orders/<hotkey>`, `/perf-ledger/<hotkey>`, `/debt-ledger/<hotkey>`, `/emissions-ledger/<hotkey>`, `/penalty-ledger/<hotkey>`, `/account-snapshots/<hotkey>`, `/statistics/<hotkey>/`, `/challenge-period/<hotkey>`, `/entity/<entity_hotkey>`, `/entity/subaccount/<synthetic_hotkey>`, `/v2/entity/subaccount/<synthetic_hotkey>` and `/subaccounts/<synthetic_hotkey>/limits`.
+**Endpoints:** `/miner-positions/<hotkey>`, `/miner/<hotkey>`, `/orders/<hotkey>`, `/limit-orders/<hotkey>`, `/perf-ledger/<hotkey>`, `/debt-ledger/<hotkey>`, `/emissions-ledger/<hotkey>`, `/penalty-ledger/<hotkey>`, `/account-snapshots/<hotkey>`, `/statistics/<hotkey>/`, `/challenge-period/<hotkey>`, `/entity/<entity_hotkey>`, `/entity/<entity_hotkey>/traders`, `/entity/<entity_hotkey>/splits`, `/entity/subaccount/<synthetic_hotkey>`, `/v2/entity/subaccount/<synthetic_hotkey>` and `/subaccounts/<synthetic_hotkey>/limits`.
 
 **Errors:** `401` when no credential is valid (no key or an unknown one, a missing signature header, a malformed value, a timestamp outside the window, a bad signature); `403` when a valid credential does not cover the hotkey (an entity key or a signer reading another hotkey, a key below the endpoint's tier); `503` when an entity key can't be checked because entity management is unavailable.
 
@@ -1876,6 +1876,67 @@ Retrieve comprehensive data for a specific entity, including all subaccounts and
 ```bash
 curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
      http://localhost:48888/entity/5GhDr3xy...abc
+```
+
+### Get a PEM's Traders
+
+`GET /entity/<entity_hotkey>/traders`
+
+The standard accounts that named this permissionless entity miner as their referral when they opened, closed ones included, newest first. Read as [Get Entity Data](#get-entity-data) is: the PEM's own API key or hotkey signature, or an admin key. 404 for a hotkey that does not hold the `permissionless_entity_miner` role (a closed or blacklisted PEM still holds it).
+
+**Response:**
+```json
+{
+  "status": "success",
+  "entity_hotkey": "5GhDr3xy...abc",
+  "traders": [
+    {
+      "hotkey": "5FTrader...xyz",
+      "opened_at_ms": 1764547200000,
+      "account_size": 10000.0,
+      "bucket": "SUBACCOUNT_FUNDED",
+      "closed_at_ms": null,
+      "closed_reason": null
+    }
+  ]
+}
+```
+
+`bucket` is the account's stage now (`null` once it has left the challenge period records); `closed_at_ms` and `closed_reason` are set once the account has closed or been eliminated.
+
+### Get a PEM's Shares
+
+`GET /entity/<entity_hotkey>/splits?from_week=<ms>&to_week=<ms>`
+
+This permissionless entity miner's referral and terminal shares, by week and trader, as the latest weight setting computed them (see [Profit share](entity_miner.md#profit-share)). Weeks are named by their start in ms (Monday 00:00 UTC); `from_week` and `to_week` are optional and inclusive, and weeks come newest first. The figures are recomputed at every weight setting from the traders' payouts, so a week's can change while those do; while the PEM is closed or blacklisted it has none (they stay with its traders), and a lifted blacklist brings them back. `computed_ms` is when they were computed, `null` before this validator's first weight setting. The shares are what the PEM is owed, not what it has received. Read as [Get a PEM's Traders](#get-a-pems-traders); 400 for a bound that is not an integer.
+
+**Response:**
+```json
+{
+  "status": "success",
+  "entity_hotkey": "5GhDr3xy...abc",
+  "computed_ms": 1765000000000,
+  "weeks": [
+    {
+      "week_start_ms": 1764547200000,
+      "week_end_ms": 1765152000000,
+      "referral_usd": 190.0,
+      "terminal_usd": 4.0,
+      "total_usd": 194.0,
+      "traders": [
+        {"hotkey": "5FTrader...xyz", "gross_usd": 1000.0, "referral_usd": 190.0, "terminal_usd": 4.0}
+      ]
+    }
+  ]
+}
+```
+
+`gross_usd` is the trader's payout for the week before the split.
+
+**Example:**
+```bash
+curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
+     "http://localhost:48888/entity/5GhDr3xy...abc/splits?from_week=1764547200000"
 ```
 
 ### Get All Entities

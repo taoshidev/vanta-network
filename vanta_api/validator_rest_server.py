@@ -419,6 +419,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/entity/create-subaccount", methods=["POST"])(self.create_subaccount)
         self.app.route("/entity/create-hl-subaccount", methods=["POST"])(self.create_subaccount)
         self.app.route("/entity/<entity_hotkey>", methods=["GET"])(self.get_entity)
+        self.app.route("/entity/<entity_hotkey>/traders", methods=["GET"])(self.get_pem_traders)
+        self.app.route("/entity/<entity_hotkey>/splits", methods=["GET"])(self.get_pem_splits)
         self.app.route("/entities", methods=["GET"])(self.get_all_entities)
         self.app.route("/entity/subaccount/eliminate", methods=["POST"])(self.eliminate_subaccount)
         self.app.route("/entity/subaccount/leverage-tier", methods=["POST"])(self.update_subaccount_leverage_tier)
@@ -3630,6 +3632,74 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error retrieving entity {entity_hotkey}: {e}")
             return jsonify({'error': 'Internal server error retrieving entity'}), 500
+
+    def get_pem_traders(self, entity_hotkey):
+        """
+        GET /entity/<entity_hotkey>/traders - The standard accounts that named this permissionless entity miner as
+        their referral at opening, closed ones included, newest first. Read as /entity/<entity_hotkey>.
+
+        Example:
+        curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:48888/entity/5GhDr.../traders
+        """
+        try:
+            access_error, _ = self._authorize_hotkey_read(entity_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+            if access_error is not None:
+                return access_error
+            if not self._entity_client:
+                return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE
+            if not self._entity_client.is_permissionless_entity_miner(entity_hotkey):
+                return jsonify({'error': f'{entity_hotkey} is not a permissionless entity miner'}), HTTPStatus.NOT_FOUND
+            traders = []
+            for hotkey, record in self._miner_account_client.get_standard_accounts().items():
+                if record.referral_hotkey != entity_hotkey:
+                    continue
+                bucket = self._challenge_period_client.get_miner_bucket(hotkey)
+                traders.append({
+                    'hotkey': hotkey,
+                    'opened_at_ms': record.opened_at_ms,
+                    'account_size': record.account_size,
+                    'bucket': bucket.value if bucket is not None else None,
+                    'closed_at_ms': record.closed_at_ms if record.is_closed else None,
+                    'closed_reason': record.closed_reason if record.is_closed else None,
+                })
+            traders.sort(key=lambda trader: trader['opened_at_ms'], reverse=True)
+            return jsonify({'status': 'success', 'entity_hotkey': entity_hotkey, 'traders': traders}), HTTPStatus.OK
+        except Exception as e:
+            logger.error(f"Error retrieving the traders of {entity_hotkey}: {e}")
+            return jsonify({'error': 'Internal server error retrieving traders'}), HTTPStatus.INTERNAL_SERVER_ERROR
+
+    def get_pem_splits(self, entity_hotkey):
+        """
+        GET /entity/<entity_hotkey>/splits?from_week=<ms>&to_week=<ms> - This permissionless entity miner's referral
+        and terminal shares by week (week start in ms, Monday 00:00 UTC; both bounds optional and inclusive) and
+        trader, as the latest weight setting computed them. Read as /entity/<entity_hotkey>.
+
+        Example:
+        curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:48888/entity/5GhDr.../splits?from_week=1764547200000
+        """
+        try:
+            bounds = {}
+            for name in ('from_week', 'to_week'):
+                raw = request.args.get(name)
+                if raw is None:
+                    bounds[name] = None
+                    continue
+                try:
+                    bounds[name] = int(raw)
+                except ValueError:
+                    return jsonify({'error': f'{name} must be a week start in ms'}), HTTPStatus.BAD_REQUEST
+            access_error, _ = self._authorize_hotkey_read(entity_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+            if access_error is not None:
+                return access_error
+            if not self._entity_client:
+                return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE
+            if not self._entity_client.is_permissionless_entity_miner(entity_hotkey):
+                return jsonify({'error': f'{entity_hotkey} is not a permissionless entity miner'}), HTTPStatus.NOT_FOUND
+            splits = self._weight_calculator_client.get_pem_splits(entity_hotkey, bounds['from_week'], bounds['to_week'])
+            return jsonify({'status': 'success', 'entity_hotkey': entity_hotkey, **splits}), HTTPStatus.OK
+        except Exception as e:
+            logger.error(f"Error retrieving the shares of {entity_hotkey}: {e}")
+            return jsonify({'error': 'Internal server error retrieving shares'}), HTTPStatus.INTERNAL_SERVER_ERROR
 
     def get_all_entities(self):
         """

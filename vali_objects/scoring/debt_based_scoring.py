@@ -531,6 +531,7 @@ class DebtBasedScoring:
         settlements: dict[str, list[PayoutSettlement]],
         referrals: dict[str, str],
         active_pem_takes: dict[str, float],
+        breakdown: dict | None = None,
     ) -> tuple[dict[str, list[PayoutSettlement]], dict[str, dict[int, float]]]:
         """Split each standard account's weekly payout G with the permissionless entity miners it owes. The referral
         named at opening is paid (pem_take - PEM_TERMINAL_SHARE) x G, whoever relays; PEM_TERMINAL_SHARE x G goes to
@@ -539,7 +540,9 @@ class DebtBasedScoring:
         with the trader, as does all of it when no group made a profit (a payout of settled weeks carries no orders).
         Only active PEMs (active_pem_takes: neither closed nor blacklisted, as of now) are paid; an inactive one's share
         stays with the trader. Returns the settlements with each week's payout_penalized cut to the trader's part (new
-        objects; those given are not changed) and each PEM's shares, {pem: {week_start_ms: usd}}."""
+        objects; those given are not changed) and each PEM's shares, {pem: {week_start_ms: usd}}. A breakdown dict
+        given is filled with each share's source: {pem: {week_start_ms: {trader: {"gross_usd", "referral_usd",
+        "terminal_usd"}}}}."""
         terminal_share = ValiConfig.PEM_TERMINAL_SHARE
         split_settlements, pem_shares = {}, {}
         for hotkey, weeks in settlements.items():
@@ -551,9 +554,10 @@ class DebtBasedScoring:
                 if gross <= 0:
                     split_weeks.append(week)
                     continue
-                shares = {}
+                shares, referral_usd = {}, 0.0
                 if referral_take is not None:
-                    shares[referral] = max(0.0, referral_take - terminal_share) * gross
+                    referral_usd = max(0.0, referral_take - terminal_share) * gross
+                    shares[referral] = referral_usd
                 realized = {}
                 for order in week.orders:
                     relay = order.relay_hotkey if order.relay_hotkey != hotkey else None
@@ -565,6 +569,10 @@ class DebtBasedScoring:
                 for pem, usd in shares.items():
                     pem_weeks = pem_shares.setdefault(pem, {})
                     pem_weeks[week.start_ms] = pem_weeks.get(week.start_ms, 0.0) + usd
+                    if breakdown is not None:
+                        from_referral = referral_usd if pem == referral else 0.0
+                        breakdown.setdefault(pem, {}).setdefault(week.start_ms, {})[hotkey] = {
+                            "gross_usd": gross, "referral_usd": from_referral, "terminal_usd": usd - from_referral}
                 split_weeks.append(replace(week, payout_penalized=gross - sum(shares.values())) if shares else week)
             split_settlements[hotkey] = split_weeks
         return split_settlements, pem_shares
