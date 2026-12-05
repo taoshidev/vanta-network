@@ -86,7 +86,7 @@ As with any order, the PEM sends it to the mothership and to the other validator
 
 The envelope module checks the payload's structure and the trader's signature (`verify_envelope`). The validator then also checks, against live state:
 
-1. The sending hotkey is a registered entity with the `permissionless_entity_miner` role, and `relay_hotkey` equals it.
+1. The sending hotkey is a registered entity with the `permissionless_entity_miner` role, is not eliminated, and `relay_hotkey` equals it. An elimination does not remove the role, so it is checked on its own.
 2. `netuid` is the validator's netuid.
 3. `timestamp_ms` is within the freshness window.
 4. `signal`, if the synapse carries one, equals the payload's.
@@ -116,7 +116,8 @@ A refused `SendSignal` carries `error_code` alongside `error_message`, one of th
 | `signal_mismatch` | The synapse's `signal` differs from the payload's | No |
 | `trader_not_registered` | `origin_hotkey` is not registered on the subnet | No |
 | `not_permissionless_entity_miner` | The sender does not hold the role on this validator | No |
-| `relay_check_unavailable` | The role could not be checked | Yes, when `should_retry` |
+| `relay_eliminated` | The sender holds the role but has been eliminated on this validator. The message names the elimination's reason | No |
+| `relay_check_unavailable` | The role or the relay's elimination could not be checked, for example while the validator's elimination cache has not loaded after a restart | Yes, when `should_retry` |
 | `duplicate` | This payload, or the order uuid, has already been received | No: check the order's outcome |
 | `signed_before_restart` | Signed before the validator's claim store started; whether it was used before the restart is unknown | No: check the order's outcome, then sign again |
 | `claim_unavailable` | The claim store could not be reached | Yes |
