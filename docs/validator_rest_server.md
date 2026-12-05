@@ -75,6 +75,8 @@ The endpoints that return one hotkey's data take one of two credentials, both se
 - **An entity's key** (the one [`POST /request-api-key`](#request-entity-api-key) issues, stored under the entity hotkey) reads only its own entity hotkey and its subaccounts (`{entity_hotkey}_{N}`), always with live data, on these endpoints. Reading any other hotkey answers `403`. The bulk endpoints (`/miner-positions`, `/debt-ledger`, `/statistics`, ...) are unchanged for now.
 - **Any other key** reads every hotkey at its tier, as before: the endpoint's tier to be let in, tier 100 for live data where an endpoint has a delayed view.
 
+A **permissionless entity miner**, by its key or its hotkey's signature, also reads its traders, live: a hotkey (not a subaccount) that named it as its referral at opening, or that has an order it relayed among its positions, open, closed or archived. A closed or blacklisted PEM keeps this access. The check runs only when nothing else lets the caller in, and an error in it answers `403`.
+
 **2. A hotkey signature**, for miners and entities that have no API key:
 
 | Header | Value |
@@ -85,7 +87,7 @@ The endpoints that return one hotkey's data take one of two credentials, both se
 
 - `path` is the request path without the query string, e.g. `GET|/miner/5GhDr3xy...abc|1733300000000`. Query parameters are not signed.
 - The timestamp must be within 60 seconds of the validator's clock (`ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS`), so a captured request can't be replayed later.
-- The signer must be the hotkey being read, or the entity hotkey that owns the subaccount being read. A signed read always gets live data.
+- The signer must be the hotkey being read, the entity hotkey that owns the subaccount being read, or a permissionless entity miner the hotkey is a trader of (above). A signed read always gets live data.
 - Only the hotkey signs; the coldkey is not needed.
 
 The [`vanta miner`](vanta_cli.md#miner-data) commands sign for you. To sign yourself:
@@ -1235,7 +1237,7 @@ The entity management endpoints enable entity miners to register, create subacco
 **Access Requirements:**
 - All entity management endpoints require **tier 200 API access**
 - Standard API keys (tier 0-100) will receive a 403 Forbidden response
-- An entity's own key reads only its entity and subaccounts on the read endpoints (`GET /entity/<entity_hotkey>`, the subaccount dashboards and `/subaccounts/<synthetic_hotkey>/limits`, as on every [one-hotkey endpoint](#reading-one-hotkeys-data)); the entity hotkey's signature is accepted there too
+- An entity's own key reads only its entity and subaccounts on the read endpoints (`GET /entity/<entity_hotkey>`, the subaccount dashboards and `/subaccounts/<synthetic_hotkey>/limits`, as on every [one-hotkey endpoint](#reading-one-hotkeys-data)), and a permissionless entity miner's its traders too; the entity hotkey's signature is accepted there too
 
 ### Key Concepts
 

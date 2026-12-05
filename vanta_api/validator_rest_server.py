@@ -469,12 +469,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         1. An API key (Authorization). An admin key (ValiConfig.ADMIN_API_TIER) reads every hotkey, live.
            Below that, a key whose alias is a registered entity hotkey reads only that entity and its
-           subaccounts, live, whatever its tier. Any other key reads every hotkey at its tier, as
+           subaccounts, live, whatever its tier (and, for a permissionless entity miner, its traders: below). Any other key reads every hotkey at its tier, as
            before: tier_required to be let in, tier 100 for the live view.
         2. A signature: Vanta-Hotkey (the signer's ss58), Vanta-Timestamp (ms) and Vanta-Signature
            (hex), the signer's sr25519 signature over "{METHOD}|{path}|{timestamp}", within
            ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS of now. The signer must be the hotkey itself or the
            entity whose subaccount it is. A signed read is live.
+
+        A permissionless entity miner (its key or its signature) also reads its traders: a hotkey (not a subaccount)
+        that named it as its referral at opening, or has an order it relayed among its positions, live or archived.
+        Checked only when nothing else lets the caller in; an error in the check refuses.
 
         Returns (error_response, live_access): error_response is None when the read is allowed, else the
         (body, status) to return; live_access says whether the caller gets live data rather than its key
@@ -483,6 +487,24 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         """
         entity_owner, _ = parse_synthetic_hotkey(hotkey)
         owners = {hotkey, entity_owner} - {None}
+
+        def is_pem_of_trader(candidate):
+            # The candidate holds the PEM role and the hotkey is its trader: its referral, or the relay of an order
+            if entity_owner is not None:
+                return False
+            try:
+                if not self._entity_client or not self._entity_client.is_permissionless_entity_miner(candidate):
+                    return False
+                record = self._miner_account_client.get_standard_account(hotkey)
+                if record is not None and record.referral_hotkey == candidate:
+                    return True
+                for archived in (False, True):
+                    positions = self._position_client.get_positions_for_one_hotkey(hotkey, archived_positions=archived)
+                    if any(order.relay_hotkey == candidate for position in positions for order in position.orders):
+                        return True
+            except Exception as e:
+                logger.error(f"Error checking whether {candidate} is the PEM of {hotkey}: {e}")
+            return False
 
         key_error = None
         api_key = self._get_api_key_safe()
@@ -511,7 +533,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     logger.error(f"Error looking up entity for API key alias {alias}: {e}")
                     return (jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE), False
             if is_entity_key:
-                if alias in owners:
+                if alias in owners or is_pem_of_trader(alias):
                     return None, True
                 key_error = (jsonify({'error': 'This API key may only read its own entity and subaccounts'}),
                              HTTPStatus.FORBIDDEN)
@@ -547,7 +569,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     is_valid = False
                 if not is_valid:
                     signature_error = 'Invalid signature'
-                elif signer not in owners:
+                elif signer not in owners and not is_pem_of_trader(signer):
                     return key_error or (jsonify({'error': 'The signer may only read its own data'}),
                                          HTTPStatus.FORBIDDEN), False
                 else:
