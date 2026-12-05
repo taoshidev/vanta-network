@@ -39,16 +39,23 @@ AccountSize = Annotated[Optional[int], typer.Option(
     help="Account size in dollars once the drawdown tiers start: 25000, 50000 or 100000",
 )]
 
+Referral = Annotated[Optional[str], typer.Option(
+    "--referral",
+    help="Hotkey of the permissionless entity miner that referred you; it earns its referral share of your account's "
+         "payouts for as long as the account is open, and cannot be changed later",
+)]
+
 
 def network_netuid(network: str) -> int:
     """The subnet a request is signed for, so it is never accepted on the other network."""
     return 116 if network == "test" else 8
 
 
-def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, netuid: int) -> dict:
+def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, netuid: int, referral_hotkey: Optional[str] = None) -> dict:
     """The signed request the validator verifies; its nonce and timestamp make it single use. burn_collateral is the
     miner's consent to an opening that burns its collateral, and netuid the subnet it is given for, both of which an
-    opening under the burn rules requires."""
+    opening under the burn rules requires. referral_hotkey, when given, is signed too: the permissionless entity miner
+    recorded on the account as its referral."""
     opening_data = {
         "burn_collateral": True,
         "leverage_tier": leverage_tier,
@@ -58,11 +65,9 @@ def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, netuid: int) 
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
-    for field, value in (("drawdown_tier", drawdown_tier), ("confirmed_collateral_pct", confirmed_collateral_pct),
-                         ("account_size", account_size)):
-        if value is not None:
-            opening_data[field] = value
-    message = json.dumps({**opening_data, "action": "account_open"}, sort_keys=True)
+    if referral_hotkey:
+        opening_data["referral_hotkey"] = referral_hotkey
+    message = json.dumps(opening_data, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
     return {**opening_data, "signature": signature}
 
@@ -91,8 +96,7 @@ def open_account(
     wallet_hotkey: WalletHotkey = None,
     network: Network = "finney",
     leverage_tier: LeverageTier = None,
-    drawdown_tier: DrawdownTier = None,
-    account_size: AccountSize = None,
+    referral: Referral = None,
     prompt: PromptFlag = True,
 ):
     """
@@ -232,6 +236,10 @@ def open_account(
 
     console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey.ss58_address}")
     console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
+    if referral:
+        console.print(f"[cyan]Referral:[/cyan] {referral}")
+        console.print("[yellow]The referral earns its share of this account's payouts for as long as the account is "
+                      "open, whichever terminal your orders go through, and cannot be changed or removed later.[/yellow]")
     console.print("[yellow]The account size is set from your collateral at today's theta price and never changes "
                   "afterwards, and the tier you choose is fixed until the challenge is passed, which moves the account "
                   "to tier 3. A higher tier allows more leverage but opens a smaller account from the same "
@@ -262,7 +270,7 @@ def open_account(
                           "leverage tier is fixed until the challenge is passed, which moves the account to tier "
                           "3.[/yellow]")
 
-    payload = opening_request(coldkey, hotkey.ss58_address, leverage_tier, network_netuid(network))
+    payload = opening_request(coldkey, hotkey.ss58_address, leverage_tier, network_netuid(network), referral)
     base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
 
     console.print("\n[cyan]Sending account opening request...[/cyan]")
@@ -291,6 +299,8 @@ def open_account(
             if (account.get('miner_share') or 1) < 1:
                 table.add_row("Paid to you", f"{account['miner_share']:.0%} of every payout")
             table.add_row("Asset class", str(account.get('asset_class')))
+            if account.get('referral_hotkey'):
+                table.add_row("Referral", account['referral_hotkey'])
             price = account.get('opening_price_usd') or 0
             if account.get('burned_theta') is not None:
                 table.add_row("Burned collateral", f"{account['burned_theta']:.4f} Theta")

@@ -107,13 +107,14 @@ class ContractClient(RPCClientBase):
         return self._server.refresh_miner_account_size_rpc(hotkey)
 
     def open_standard_miner_account(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
-                                    netuid: Optional[int] = None) -> tuple:
+                                    netuid: Optional[int] = None, referral_hotkey: Optional[str] = None) -> tuple:
         """Open a standard miner's account: (opened, message for the miner, record dict). burn_consent: the miner signed
-        that the opening burns its collateral; netuid: the subnet the request was signed for. Not retried: a transport
-        error goes back to the miner, who sends a fresh request."""
+        that the opening burns its collateral; netuid: the subnet the request was signed for; referral_hotkey: the
+        permissionless entity miner the miner signed as its referral. Not retried: a transport error goes back to the
+        miner, who sends a fresh request."""
         # The opening can wait up to a minute and a half for its burn: the default call timeout would answer the
         # miner "no answer" while it is still running
-        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier, burn_consent, netuid),
+        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier, burn_consent, netuid, referral_hotkey),
                                 retry=False, timeout_s=ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
 
     def has_pending_burn(self, hotkey: str) -> bool:

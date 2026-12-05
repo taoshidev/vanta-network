@@ -276,7 +276,7 @@ class TestTheOpeningBurn(TestBase):
         super().setUp()
         m = bare_contract_manager()
         m.get_miner_collateral_balance = MagicMock(return_value=10.0)
-        m._standard_miner_opening = MagicMock(side_effect=lambda hotkey, tier: (record(), False))
+        m._standard_miner_opening = MagicMock(side_effect=lambda hotkey, tier, referral_hotkey=None: (record(), False))
         m._opening_checks = MagicMock(return_value=None)
         m._challenge_period_client = MagicMock()
         m._challenge_period_client.has_miner.return_value = False
@@ -413,9 +413,9 @@ class TestTheOpeningBurn(TestBase):
 
     def test_what_is_refused_before_anything_is_signed(self):
         self._start(mainnet=NOW_MS)
-        self.m._standard_miner_opening.side_effect = lambda hotkey, tier: (record(locked_theta=1_500.0), False)
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, referral_hotkey=None: (record(locked_theta=1_500.0), False)
         self.assertIn("one burn takes", self._open()[1])
-        self.m._standard_miner_opening.side_effect = lambda hotkey, tier: (record(), False)
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, referral_hotkey=None: (record(), False)
         self.m.get_miner_collateral_balance.return_value = LOCKED - 0.01  # withdrawn since the sizing read
         message = self._open()[1]
         self.assertIn("is below the", message)
@@ -594,7 +594,7 @@ class TestTheOpeningBurn(TestBase):
 
     def test_an_account_already_opened_is_not_burned_again(self):
         self._start(mainnet=NOW_MS)
-        self.m._standard_miner_opening.side_effect = lambda hotkey, tier: (burned(), True)
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, referral_hotkey=None: (burned(), True)
         self.m._challenge_period_client.has_miner.return_value = True
         opened, message, _ = self._open()
         self.assertTrue(opened)

@@ -52,10 +52,12 @@ The PEM's interface creates the trader's keys **on the trader's device** and pre
 |------|----------------|--------------|
 | Register the hotkey on the subnet | The trader's coldkey (`burned_register`) | The chain |
 | Deposit collateral | The trader's coldkey signs the stake transfer extrinsic | `POST /collateral/deposit` |
-| Open the standard account | The trader's coldkey signs the opening request | `POST /account/open` |
+| Open the standard account | The trader's coldkey signs the opening request, naming the PEM as `referral_hotkey` | `POST /account/open` |
 | Withdraw collateral | The trader's coldkey signs the withdrawal request | `POST /collateral/withdraw` |
 
 These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_VERSION`, so a PEM's client sends a version at or above it. See [validator_rest_server.md](validator_rest_server.md).
+
+**Referral.** The PEM that brings a trader in is recorded on the trader's account when it opens: the trader's coldkey signs the PEM's hotkey as `referral_hotkey` in the opening request (`vanta account open --referral <pem_hotkey>`). The mothership checks that it holds this role, is not eliminated and is not the trader's own hotkey, and refuses the opening otherwise, before anything is burned or locked. The referral never changes: it stays the PEM's for as long as the account is open, whichever terminal the trader's orders go through, and a trader who wants another PEM opens a new account. Accounts opened without one, including every account opened before referrals existed, have no referral.
 
 ### Relaying orders
 

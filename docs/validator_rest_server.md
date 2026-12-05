@@ -998,10 +998,7 @@ A miner whose hotkey registered after the standard account cutoff block opens it
     "payout_scale": null,
     "closed_at_ms": null,
     "reopened_at_ms": null,
-    "drawdown_tier": "medium",
-    "miner_share": 0.8,
-    "opening_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
-    "promo_discount": 0.0
+    "referral_hotkey": null
   }
 }
 ```
@@ -1014,7 +1011,8 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `account_size` (int): `25000`, `50000` or `100000` (`ValiConfig.STANDARD_MINER_ACCOUNT_SIZES`). Required from 2026-12-12 00:00 UTC; refused before then, when the size follows the collateral.
 - `confirmed_collateral_pct` (number): the collateral percentage the miner confirmed from the [quote](#quote-account-opening), as a fraction (`0.014` = 1.4%), above 0 and at most the highest percentage an opening can be quoted (`0.019`). Whenever it is sent, the opening is refused if the percentage is higher when the mothership processes it. Required from 2026-12-12 00:00 UTC.
 - `nonce` (string) and `timestamp` (int, ms): single use, so every request is freshly signed
-- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`
+- `referral_hotkey` (string, optional): The SS58 hotkey of the permissionless entity miner that referred the miner. Signed with the other fields when sent. It must hold the `permissionless_entity_miner` role, not be eliminated, and not be `miner_hotkey`; otherwise the opening is refused before anything is burned or locked. It is recorded on the account (`referral_hotkey`) and never changes; a repeated request for an account already open keeps the referral it opened with
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`, plus `burn_collateral`, `netuid` and `referral_hotkey` when sent
 - `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by the coldkey signature, whoever posts it
 
 From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
@@ -1336,7 +1334,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
-  "version": "3.4.0"
+  "version": "3.3.0"
 }
 ```
 

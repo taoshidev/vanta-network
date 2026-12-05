@@ -157,9 +157,9 @@ class ContractServer(RPCServerBase):
         return self._manager.refresh_miner_account_size(hotkey)
 
     def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
-                                        netuid: Optional[int] = None) -> tuple:
+                                        netuid: Optional[int] = None, referral_hotkey: Optional[str] = None) -> tuple:
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
-        return self._manager.open_standard_miner_account(hotkey, leverage_tier, burn_consent, netuid)
+        return self._manager.open_standard_miner_account(hotkey, leverage_tier, burn_consent, netuid, referral_hotkey)
 
     def has_pending_burn_rpc(self, hotkey: str) -> bool:
         """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""

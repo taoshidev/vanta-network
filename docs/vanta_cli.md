@@ -120,9 +120,8 @@ For a hotkey whose account is open the command only says so, unless the opening 
 - `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)
 - `--hotkey, --wallet_hotkey` - Hotkey name
 - `--network` - Network to connect to (default: `finney`)
-- `--tier` - Leverage tier before 2026-12-12 00:00 UTC: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
-- `--drawdown-tier` - Drawdown tier: standard, medium or high (prompted when omitted)
-- `--account-size` - Account size in dollars from 2026-12-12 00:00 UTC: 25000, 50000 or 100000 (prompted when omitted)
+- `--tier` - Leverage tier: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
+- `--referral` - Hotkey of the permissionless entity miner that referred you (optional). It is signed with the request and recorded on the account for good: the referral earns its share of the account's payouts while the account is open, whichever terminal your orders go through
 - `--prompt/--no-prompt` - Whether to prompt for confirmation
 
 Under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) the collateral the account is sized on is burned at opening and the command shows the theta burned and its dollar cost; the rest of the deposit stays withdrawable. Confirming signs your consent to the burn (`burn_collateral`) and the subnet it is for (`netuid`, from `--network`), which an opening under the burn rules requires.
