@@ -56,11 +56,11 @@ class TestEntityRoles(TestBase):
         self.assertFalse(self.entity_client.is_permissionless_entity_miner(self.ENTITY))
 
     def test_register_as_a_permissionless_entity_miner(self):
-        success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.15)
+        success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.25)
         self.assertTrue(success, message)
         data = self.entity_client.get_entity_data(self.ENTITY)
         self.assertEqual(data['roles'], [PEM])
-        self.assertEqual(data['pem_take'], 0.15)
+        self.assertEqual(data['pem_take'], 0.25)
         self.assertIsNotNone(data['pem_registered_at_ms'])
         self.assertTrue(self.entity_client.is_permissionless_entity_miner(self.ENTITY))
         # Same bucket as an entity miner: dust weight, cannot trade
@@ -70,24 +70,24 @@ class TestEntityRoles(TestBase):
         self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY)[0])
         registered_at_ms = self.entity_client.get_entity_data(self.ENTITY)['registered_at_ms']
 
-        success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.1)
+        success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         data = self.entity_client.get_entity_data(self.ENTITY)
         self.assertEqual(data['roles'], [EM, PEM])
-        self.assertEqual(data['pem_take'], 0.1)
+        self.assertEqual(data['pem_take'], 0.2)
         self.assertEqual(data['registered_at_ms'], registered_at_ms)
         self.assertTrue(self.entity_client.is_permissionless_entity_miner(self.ENTITY))
 
     def test_a_permissionless_entity_miner_adds_the_entity_miner_role(self):
-        self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.2)[0])
+        self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.3)[0])
         success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY)
         self.assertTrue(success, message)
         data = self.entity_client.get_entity_data(self.ENTITY)
         self.assertEqual(data['roles'], [PEM, EM])
-        self.assertEqual(data['pem_take'], 0.2)
+        self.assertEqual(data['pem_take'], 0.3)
 
     def test_a_role_cannot_be_registered_twice(self):
-        for role, take in ((EM, None), (PEM, 0.1)):
+        for role, take in ((EM, None), (PEM, 0.2)):
             with self.subTest(role=role):
                 self.orchestrator.clear_all_test_data()
                 self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=role, pem_take=take)[0])
@@ -105,7 +105,7 @@ class TestEntityRoles(TestBase):
         self.assertIsNone(self.entity_client.get_entity_data(self.ENTITY))
 
     def test_the_take_is_bounded(self):
-        for take in (None, 0.0, 0.05, ValiConfig.PEM_MIN_TAKE - 1e-9, 1, 1.5, -0.2, float('nan'), float('inf'), True, "0.2"):
+        for take in (None, 0.0, 0.05, 0.1, 0.15, ValiConfig.PEM_MIN_TAKE - 1e-9, 1, 1.5, -0.3, float('nan'), float('inf'), True, "0.3"):
             with self.subTest(take=take):
                 success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=take)
                 self.assertFalse(success)
@@ -118,7 +118,7 @@ class TestEntityRoles(TestBase):
                 self.assertTrue(success, message)
 
     def test_a_take_is_refused_for_the_entity_miner_role(self):
-        success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=EM, pem_take=0.1)
+        success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=EM, pem_take=0.2)
         self.assertFalse(success)
         self.assertIn("pem_take", message)
         self.assertIsNone(self.entity_client.get_entity_data(self.ENTITY))
@@ -129,19 +129,19 @@ class TestEntityRoles(TestBase):
             self.assertTrue(self.entity_client.register_entity(entity_hotkey=hotkey)[0])
 
         # A new entity is refused at the cap, in either role
-        for role, take in ((EM, None), (PEM, 0.1)):
+        for role, take in ((EM, None), (PEM, 0.2)):
             success, message = self.entity_client.register_entity(entity_hotkey="entity_overflow", role=role, pem_take=take)
             self.assertFalse(success)
             self.assertIn("Maximum number of entities", message)
 
         # A registered entity still adds a role
-        success, message = self.entity_client.register_entity(entity_hotkey=hotkeys[0], role=PEM, pem_take=0.1)
+        success, message = self.entity_client.register_entity(entity_hotkey=hotkeys[0], role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
 
     # ==================== What each role allows ====================
 
     def test_only_an_entity_miner_creates_subaccounts(self):
-        self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.1)[0])
+        self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=0.2)[0])
         success, info, message = self.entity_client.create_subaccount(
             entity_hotkey=self.ENTITY, account_size=10_000, asset_class="crypto")
         self.assertFalse(success)
@@ -187,14 +187,14 @@ class TestEntityRoles(TestBase):
         self.assertTrue(self.entity_client.register_entity(entity_hotkey=self.ENTITY)[0])
         incoming = self.entity_client.to_checkpoint_dict()
         incoming[self.ENTITY]['roles'] = [EM, PEM]
-        incoming[self.ENTITY]['pem_take'] = 0.25
+        incoming[self.ENTITY]['pem_take'] = 0.35
         incoming[self.ENTITY]['pem_registered_at_ms'] = 123
 
         stats = self.entity_client.sync_entity_data(incoming)
         self.assertEqual(stats['entities_added'], 0)
         data = self.entity_client.get_entity_data(self.ENTITY)
         self.assertEqual(data['roles'], [EM, PEM])
-        self.assertEqual(data['pem_take'], 0.25)
+        self.assertEqual(data['pem_take'], 0.35)
         self.assertEqual(data['pem_registered_at_ms'], 123)
 
         # Syncing again changes nothing, and a role is never removed by sync

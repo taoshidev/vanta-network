@@ -17,7 +17,7 @@ from vanta_cli.src.utils.console import console
 
 ENTITY_MINER_ROLE = "entity_miner"
 PERMISSIONLESS_ENTITY_MINER_ROLE = "permissionless_entity_miner"
-PEM_MIN_TAKE = 0.1  # mirrors ValiConfig.PEM_MIN_TAKE
+PEM_MIN_TAKE = 0.2  # mirrors ValiConfig.PEM_MIN_TAKE
 
 app = typer.Typer(no_args_is_help=True, help="Vanta Network - Entity management commands", epilog=EPILOG,
                   pretty_exceptions_show_locals=False)

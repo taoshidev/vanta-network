@@ -94,12 +94,12 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=EM, pem_take=None)
 
     def test_the_permissionless_request_the_cli_signs_is_accepted(self):
-        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, "finney", PEM, 0.1),
+        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, "finney", PEM, 0.2),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
         self.assertEqual(reply["role"], PEM)
-        self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=PEM, pem_take=0.1)
+        self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=PEM, pem_take=0.2)
 
     def test_an_entity_miner_registration_is_accepted_when_signed(self):
         status, reply = self._post(self._signed(self._base()))
@@ -139,7 +139,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_a_request_signed_for_another_network_is_refused(self):
         # A testnet body, signed by a coldkey that owns the hotkey on both networks, sent to mainnet
-        testnet_registration = self._signed({**self._base(PEM), "pem_take": 0.1, "network": "test"})
+        testnet_registration = self._signed({**self._base(PEM), "pem_take": 0.2, "network": "test"})
         status, reply = self._post(testnet_registration)
         self.assertEqual(status, 400, reply)
         self.assertIn("network test", reply["error"])
@@ -181,11 +181,11 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
     def test_role_and_take_must_be_signed(self):
         for body in (
             # Signed as an entity miner, sent as a permissionless entity miner
-            self._signed(self._base(), role=PEM, pem_take=0.1),
+            self._signed(self._base(), role=PEM, pem_take=0.2),
             # Signed at one take, sent at another
-            self._signed({**self._base(PEM), "pem_take": 0.5}, pem_take=0.1),
+            self._signed({**self._base(PEM), "pem_take": 0.5}, pem_take=0.2),
             # Signed as a permissionless entity miner, sent as an entity miner
-            self._signed({**self._base(PEM), "pem_take": 0.1}, role=EM, pem_take=None),
+            self._signed({**self._base(PEM), "pem_take": 0.2}, role=EM, pem_take=None),
         ):
             with self.subTest(body=body):
                 if body.get("pem_take") is None:
@@ -196,11 +196,11 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_role_and_take_are_validated_before_the_signature(self):
         for fields in (
-            {"role": "pem", "pem_take": 0.1},
+            {"role": "pem", "pem_take": 0.2},
             {"role": PEM},
-            {"role": PEM, "pem_take": "0.1"},
+            {"role": PEM, "pem_take": "0.2"},
             {"role": PEM, "pem_take": True},
-            {"role": EM, "pem_take": 0.1},
+            {"role": EM, "pem_take": 0.2},
         ):
             with self.subTest(fields=fields):
                 status, reply = self._post(self._signed({**self._base(), **fields}))
@@ -210,12 +210,12 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_a_coldkey_that_does_not_own_the_hotkey_is_refused(self):
         self.server._verify_coldkey_owns_hotkey.return_value = False
-        status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))
+        status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.2}))
         self.assertEqual(status, 403, reply)
         self.register.assert_not_called()
 
     def test_a_refusal_from_the_entity_manager_is_400(self):
-        self.register.return_value = (False, "pem_take must be at least 0.1 and below 1, got 0.05")
+        self.register.return_value = (False, "pem_take must be at least 0.2 and below 1, got 0.05")
         status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.05}))
         self.assertEqual(status, 400)
         self.assertIn("pem_take", reply["error"])
@@ -242,7 +242,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
                 self.assertIn(field, response.get_json()["error"])
 
     def test_a_success_returns_the_entity_api_key(self):
-        code, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))
+        code, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.2}))
         self.assertEqual(code, 200, reply)
         self.assertTrue(reply["api_key"])
         stored = self._stored_keys()[self.hotkey.ss58_address]
@@ -250,7 +250,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.assertEqual(stored["tier"], ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
 
     def test_every_registration_and_request_api_key_return_the_same_key(self):
-        first = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))[1]["api_key"]
+        first = self._post(self._signed({**self._base(PEM), "pem_take": 0.2}))[1]["api_key"]
         # Adding the other role, before the alias map has reloaded the file
         second = self._post(self._signed(self._base()))[1]["api_key"]
         response = self.client.post("/request-api-key", json=self._api_key_request())
@@ -267,7 +267,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_a_key_that_cannot_be_issued_leaves_the_registration_standing(self):
         with patch("vanta_api.validator_rest_server.ValiBkpUtils.write_file", side_effect=OSError("disk full")):
-            code, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.1}))
+            code, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.2}))
         self.assertEqual(code, 200, reply)
         self.assertEqual(reply["status"], "success")
         self.assertIsNone(reply["api_key"])

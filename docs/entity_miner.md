@@ -19,7 +19,7 @@ An entity can also register as a **permissionless entity miner** (PEM): a venue 
 5. New subaccounts enter a **challenge period** with stricter thresholds; HL-linked subaccounts also trade at reduced leverage during it (see [Challenge Period](#challenge-period--subaccount-lifecycle)).
 6. Entity hotkeys **cannot place orders**. Orders must be submitted using the subaccount's synthetic hotkey.
 7. Subaccounts follow the same trading rules as regular miners: uni-directional positions, leverage limits, market hours and per-session order types ([Market Hours and Order Types](miner.md#market-hours-and-order-types)), rate limits, etc.
-8. A maximum of **10 entities** can be registered on the network at any time, counted by hotkey: an entity holding both roles counts once.
+8. A maximum of **100 entities** can be registered on the network at any time, counted by hotkey: an entity holding both roles counts once.
 9. Each entity supports multiple subaccounts.
 10. **CRITICAL**: Never reuse synthetic hotkeys from eliminated subaccounts. Eliminated synthetic hotkeys are permanently blacklisted.
 11. Subaccounts are eliminated for inactivity: a subaccount in any trading bucket — `SUBACCOUNT_CHALLENGE`, `SUBACCOUNT_FUNDED`, `SUBACCOUNT_ALPHA`, or any pro bucket — that goes **60 days** without submitting a single order is eliminated with reason `INACTIVE`, the same rule applied to regular miners. This does not apply to the entity hotkey itself, which never submits orders.
@@ -34,14 +34,14 @@ Its traders are **not subaccounts**. Each trader is a miner with their own hotke
 
 ```bash
 # A new entity, or an entity miner adding the role
-vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --role permissionless_entity_miner --take 0.1
+vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --role permissionless_entity_miner --take 0.2
 ```
 
 - The role costs **1,000 Theta** (`ValiConfig.PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE`), slashed from the entity's collateral, whether the hotkey is new or already registered as an entity miner. An entity miner registers the role with the same command; a PEM adds the entity miner role with `--role entity_miner` (the default), for its own fee. An entity that is already registered pays the fee from the collateral its subaccounts do not require (its balance less their cross-margin requirement); with less than the fee there, registration is refused.
 - A hotkey with an elimination on record, for any reason, cannot register the role, since validators refuse the orders an eliminated relay sends. That includes a hotkey that was deregistered and registered again, whose `DEREGISTERED` elimination stays until it is reverted. It is refused before any fee is taken, and the refusal names the elimination's reason. Register the role with a hotkey that has not been eliminated, or contact the team if you believe the elimination is in error.
 - Vanta Partner affiliates can register the role **without the 1000 theta fee**. Reach out to the team if you are interested in becoming a Vanta Partner.
 - A successful registration returns the entity's validator API key (`api_key`), the same one `vanta entity apikey` / `POST /request-api-key` returns.
-- `--take` is the PEM's profit share of the PnL its traders make through it: at least **10%** (`ValiConfig.PEM_MIN_TAKE`) and below 100%. It is set at registration and cannot be changed yet.
+- `--take` is the PEM's profit share of the PnL its traders make through it: at least **20%** (`ValiConfig.PEM_MIN_TAKE`) and below 100%. It is set at registration and cannot be changed yet.
 - The hotkey goes to the `ENTITY` bucket, like any entity: it receives the entity dust weight and cannot place orders. A hotkey holding only this role cannot create subaccounts.
 
 ### How traders join
@@ -1046,7 +1046,7 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 
 The signature is produced by signing `{"entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
 
-To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.1` (at least 0.1, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
+To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (at least 0.2, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
 
 #### POST /entity/create-subaccount
 
@@ -1166,7 +1166,7 @@ Each subaccount is identified by a synthetic hotkey with the format `{entity_hot
 | Constraint                                    | Value                                  |
 |------------------------------------------------|----------------------------------------|
 | Max entities on the network                   | 10, by hotkey (both roles count once)  |
-| Permissionless entity miner profit share      | At least 10%, set at registration      |
+| Permissionless entity miner profit share      | At least 20%, set at registration      |
 | Max account size per subaccount               | $100,000 USD                           |
 | Challenge period return threshold             | 10% crypto/equities/commodities/multi-class, 8% forex; on equity, held 3 minutes |
 | Challenge period drawdown threshold (trailing) | 5%                                     |
