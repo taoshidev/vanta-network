@@ -245,6 +245,7 @@ class TestWithdrawals(TestBase):
     def setUp(self):
         super().setUp()
         m = object.__new__(ValidatorContractManager)
+        m._burn_intents = {}
         m.is_mothership = True
         m.is_testnet = False  # max_theta is then MAX_COLLATERAL_BALANCE_THETA
         m.running_unit_tests = False
@@ -698,7 +699,8 @@ class TestEliminationSlash(TestBase):
                 self.assertTrue(row.collateral_slashed)
                 self.assertEqual((row.reason, row.bucket_at_elimination), (reason.value, MinerBucket.SUBACCOUNT_FUNDED))
                 self.m._contract_client.slash_miner_collateral_proportion.assert_not_called()
-                self.m._miner_account_client.close_standard_account.assert_called_once_with(HOTKEY, row.elimination_initiated_time_ms)
+                self.m._miner_account_client.close_standard_account.assert_called_once_with(
+                    HOTKEY, row.elimination_initiated_time_ms, reason=reason.value)
                 self.m._miner_account_client.set_miner_bucket.assert_called_once_with(HOTKEY, MinerBucket.ELIMINATED)
                 if reason in (EliminationReason.INACTIVE, EliminationReason.ZOMBIE, EliminationReason.DEREGISTERED):
                     # The row keeps the drawdown the closing share was measured on

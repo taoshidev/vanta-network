@@ -325,6 +325,7 @@ class TestLockedWithdrawals(TestBase):
     def setUp(self):
         super().setUp()
         m = object.__new__(ValidatorContractManager)
+        m._burn_intents = {}
         m.is_mothership = True
         m.is_testnet = False
         m.running_unit_tests = False

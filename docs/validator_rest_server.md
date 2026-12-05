@@ -338,7 +338,7 @@ Comprehensive dashboard for a regular (non-entity) miner hotkey. Aggregates the 
 
 A miner on the [standard account track](miner.md#standard-account-track) that is an auto-promotion candidate also gets the `auto_promotion` section: see [Auto-promotion Progress](#auto-promotion-progress).
 
-For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `drawdown_tier` (`"standard"`, `"medium"` or `"high"`, chosen at opening; `"standard"` for an account opened before 2026-12-12 00:00 UTC), `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms`, `reopened_at_ms`, `miner_share` (the share of every payout the miner is paid, fixed at opening: 0.8 from 2026-12-12 00:00 UTC, 1 before), `opening_coldkey` (the coldkey that signed the opening; `null` for an account opened before it was recorded) and `promo_discount` (the share the launch promotion took off the collateral percentage: 0.2 for a discounted opening, else 0). It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
+For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms`, `reopened_at_ms`, `burned_theta` (the theta burned at opening for an account under the [burn rules](miner.md#accounts-opened-under-the-burn-rules); `null` for an account that locks its collateral), `closed_reason` (the elimination reason the account ended with), `refund_usd` (once such an account has ended: the dollars it is refunded, 0 for none; `null` until then), `refund_from_ms` (the emission paid from then on counts toward the refund) and `refund_done_ms` (when the refund was fully paid). It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
 
 **Authentication:** A tier 100 API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)).
 
@@ -1020,56 +1020,46 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`
 - `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by the coldkey signature, whoever posts it
 
-From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; an opening from 2026-12-18 00:00 UTC until 2026-12-25 00:00 UTC locks 20% less (`promo_discount` in the record), once per `miner_coldkey` (one discounted from 2026-12-12 counts), and a coldkey's later accounts lock the full percentage. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
+From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
-A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid `leverage_tier`, `drawdown_tier`, `account_size` or `confirmed_collateral_pct`, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the collateral does not cover the chosen size (before 2026-12-12 00:00 UTC, an account of $5,000); there is no theta price; its miner has closed the account; from 2026-12-12 00:00 UTC, `drawdown_tier`, `account_size` or `confirmed_collateral_pct` is missing (an older vanta-cli), the leverage tier is not 3, the size is not one of the three, or all 2,300 standard account slots are taken; before it, a drawdown tier other than standard or an account size was requested; or the collateral percentage is above `confirmed_collateral_pct` (the price rose since the quote: request a new one). Sending the request again for an open account returns that account, whatever terms it carries; if the opening did not finish (the quote's `needs_completion`), it also finishes it. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`), the opening burns that theta from the collateral contract instead (`burned_theta` in the account) and the rest of the deposit withdraws freely. Such an opening needs `burn_collateral: true` and `netuid` (8 on mainnet, 116 on testnet) in the request, signed with the other fields (the signature is then over the sorted JSON of `burn_collateral`, `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `netuid`, `nonce` and `timestamp`); without them, or with another subnet's `netuid`, it is rejected. An opening that needs more than 1,000 theta burned is rejected. The burn is one signed transaction, written to the mothership's disk before it is sent; the account opens only once its receipt is in a finalized block. One not confirmed within about 90 seconds is rejected for now: the mothership keeps checking it every 30 seconds and opens the account as soon as it is confirmed, with no further request (sending the request again sends the same transaction again, which can be mined only once). Only a transaction proven never to be mined (reverted, or another transaction found holding its nonce) lets a new opening sign a new burn; it is never given up on a timer. A hotkey with an opening burn pending cannot register as an entity. See [the burn rules](miner.md#accounts-opened-under-the-burn-rules).
 
-### Quote Account Opening
+A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
-`GET /account/quote/<hotkey>?leverage_tier=3`
+### Close Account
 
-This shows what opening the hotkey's account would give now, for each drawdown tier that is open, from its current collateral. Nothing is written. Only the mothership answers (503 elsewhere), and no authentication is required. The locked theta follows the theta price until the opening is processed; `collateral_pct` is what the miner confirms as `confirmed_collateral_pct`.
+`POST /account/close`
+
+Closes for good an account opened under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) whose positions are all closed, processed by the mothership: the elimination `ACCOUNT_CLOSED` is recorded with nothing slashed, and the refund is decided (the opening cost in dollars when the net PnL since the account was first funded is above it, paid as emission over `ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS` days; otherwise none). The close takes effect when the account is seen flat and inside its limits: a position an order opens after that check (the order gate takes no lock) is closed at market with the account and counts toward the refund only if it lost.
+
+**Request Body:**
+```json
+{
+  "miner_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
+  "miner_hotkey": "5FrLxJsyJ5x9n2rmxFwosFraxFCKcXZDngEP9H7qjkKgHLcK",
+  "netuid": 8,
+  "nonce": "a-single-use-string",
+  "timestamp": 1751409821967,
+  "signature": "1234567890abcdef...",
+  "version": "3.2.0"
+}
+```
 
 **Response:**
 ```json
 {
-  "can_open": true,
-  "rules_active": true,
-  "theta_price_usd": 5.0,
-  "collateral_theta": 300.0,
-  "open_accounts": 1840,
-  "slot_cap": 2300,
-  "over_cap": false,
-  "miner_share": 0.8,
-  "promo_discount": 0.0,
-  "promo_ends_ms": null,
-  "promo_openings_left": 0,
-  "promo_coldkey_used": false,
-  "tiers": {
-    "standard": {"daily_loss_limit": 0.03, "drawdown_limit": 0.05, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.01, "account_size": null, "locked_theta": null, "can_open": true, "reason": null,
-                 "sizes": [{"account_size": 25000, "deposit_usd": 250.0, "locked_theta": 50.0, "can_open": true, "reason": null},
-                           {"account_size": 50000, "deposit_usd": 500.0, "locked_theta": 100.0, "can_open": true, "reason": null},
-                           {"account_size": 100000, "deposit_usd": 1000.0, "locked_theta": 200.0, "can_open": true, "reason": null}]},
-    "medium": {"...": "the same fields, at 0.014"},
-    "high": {"daily_loss_limit": 0.05, "drawdown_limit": 0.08, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.019, "account_size": null, "locked_theta": null, "can_open": true, "reason": null,
-             "sizes": [{"account_size": 25000, "deposit_usd": 475.0, "locked_theta": 95.0, "can_open": true, "reason": null},
-                       {"account_size": 50000, "deposit_usd": 950.0, "locked_theta": 190.0, "can_open": true, "reason": null},
-                       {"account_size": 100000, "deposit_usd": 1900.0, "locked_theta": null, "can_open": false, "reason": "The collateral is worth $1,500.00; a $100,000 account needs $1,900.00 at 1.90% collateral"}]}
-  }
+  "successfully_processed": true,
+  "success_message": "The account is closed and is refunded $1,500.00, paid as emission over about 7 days while the hotkey stays registered",
+  "account": {"...": "the account record, with closed_at_ms and refund_usd set"}
 }
 ```
 
-`daily_loss_limit` and `drawdown_limit` (from the starting balance) hold until the pro challenge; `grow_daily_loss_limit` and `grow_eod_drawdown_limit` (from the EOD high-water mark) are the pro challenge's, the same for every tier. Each entry of `sizes` is an account size the miner can choose, its deposit in dollars, the theta it locks now, and whether the collateral covers it (else its `reason`). A tier opens if any size does; one that cannot has `can_open: false` and the smallest size's `reason`. The top-level `can_open` is whether any tier can open, and `miner_share` is the share of every payout the account's miner would be paid.
+**Parameters:**
+- `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp`, `version`: as for [Open Account](#open-account)
+- `netuid` (int): The subnet the request is signed for (8 on mainnet, 116 on testnet); a request signed for another subnet is rejected
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `close_account` (`true`), `miner_coldkey`, `miner_hotkey`, `netuid`, `nonce` and `timestamp`. `close_account` is signed but not sent, so no other request's signature closes an account
 
-`promo_discount` is the share the launch promotion takes off this opening's collateral percentage: 0.2 while the promotion runs (from 2026-12-18 00:00 UTC until 2026-12-25 00:00 UTC) and the coldkey that owns the hotkey (in the last metagraph sync) has not had its discount, else 0. Every `collateral_pct` and `deposit_usd` already has it taken off. `promo_ends_ms` is when the running promotion ends (ms), `null` while none runs. `promo_openings_left` is the free account slots while it runs, each one an opening it can still discount, else 0; vanta-cli before 3.4.1 shows it as the discounted openings left. `promo_coldkey_used` is whether that coldkey has had its discount. The opening is priced again when it is processed: a discount used up or a promotion ended in between makes the quoted percentage too low, and the opening is refused until the miner confirms the new one.
-
-The other answers:
-- Before 2026-12-12 00:00 UTC, `rules_active` is false, `miner_share` is 1, `promo_discount` is 0, `promo_ends_ms` and `promo_openings_left` are `null`, and only `standard` is quoted, at the leverage tier's percentage, with the `account_size` the collateral covers and its `locked_theta` in place of `sizes`.
-- While 2,300 standard accounts are open, `over_cap` is true and every tier has `can_open: false` and that reason.
-- From 2026-12-12 00:00 UTC, a `leverage_tier` other than 3 gets every tier refused with that reason.
-- A hotkey that cannot open at all gets `{"can_open": false, "reason": "..."}`.
-- A hotkey with an account gets `{"already_opened": true, "drawdown_tier": "...", "needs_completion": false}`. `needs_completion` is true when the opening did not finish (the account has no stage yet); sending `POST /account/open` again, with or without terms, finishes it.
-- An invalid `leverage_tier` gets a 400.
+Validation errors are answered as for [Open Account](#open-account) (a hotkey with no account that closes this way is a 400 before ownership is checked). A rejection is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership or was signed for another subnet; the hotkey has no account; the account locks its collateral (it closes by withdrawing into the locked theta); a position is still open; the account is at or past a loss limit or under plagiarism review; or it already ended another way (an elimination, which forfeits the refund, or inactivity, whose refund is decided as for a close). Sending the request again for a closed account returns its refund. An admin cannot reopen an account whose refund was granted. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
 ## Limit Orders
 
@@ -1530,7 +1520,7 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
 
 Instant Funded subaccounts are always paid at a payout scale of `1.0` (`ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER`); it is not a request field.
 
-The registration fee is `account_size / CPT`: the standard CPT for the chosen daily loss limit (2,000 at 5%, 3,333.33 at 3%), or for Instant Funded the Instant Funded CPT for the chosen EOD limit (533.33 at 5%, 400 at 8%), halved for accounts of $10,000 or less. A pro bucket also pays the pro promotion fee. See [entity_miner.md](entity_miner.md#registration-fee).
+The registration fee is `account_size / CPT`: the standard CPT for the chosen daily loss limit (1,500 at 5%, 2,500 at 3%), or for Instant Funded the Instant Funded CPT for the chosen EOD limit (400 at 5%, 300 at 8%), halved for accounts of $10,000 or less. A pro bucket also pays the pro promotion fee. See [entity_miner.md](entity_miner.md#registration-fee).
 
 **Response:**
 ```json
@@ -1694,8 +1684,8 @@ the requested size as `pro_account_size`. The entity is charged the pro promotio
 collateral once the pro account goes live — the hops into `PRO_CHALLENGE_DIRECT` and
 `PRO_CHALLENGE_FROM_STANDARD` — and the request fails if the entity's collateral cannot cover it.
 The fee is `pro_account_size / PRO_REG_CPT − standard_account_size / STD_REG_CPT` at the subaccount's
-daily loss limit (4,000 and 2,000 at 5%; 6,666.67 and 3,333.33 at 3%), floored at zero, less any
-promotion fee already charged — see [entity_miner.md](entity_miner.md#pro-promotion-fee). An Instant Funded
+daily loss limit (3,000 and 1,500 at 5%; 5,000 and 2,500 at 3%), floored at zero, less any promotion
+fee already charged — see [entity_miner.md](entity_miner.md#pro-promotion-fee). An Instant Funded
 subaccount created into `SUBACCOUNT_FUNDED`, or a Hyperliquid-linked subaccount, cannot be promoted
 onto the pro track; a Hyperliquid-linked one already on it moves on.
 
@@ -1731,8 +1721,8 @@ the pro size off the pro track and let the next size-less attempt reuse that siz
   "pro_account_size": 500000.0,
   "account_size": 500000.0,
   "payout_scale": null,
-  "pro_fee_theta": 75.0,
-  "pro_fee_theta_pending": 75.0
+  "pro_fee_theta": 100.0,
+  "pro_fee_theta_pending": 100.0
 }
 ```
 
@@ -3139,7 +3129,7 @@ All USD figures are against the live `balance`, which is what the order path app
   "entity_collateral": {
     "entity_hotkey": "entity_alpha",
     "headroom_theta": 100.0,
-    "headroom_usd": 9333.33,
+    "headroom_usd": 3500.0,
     "subaccount_margin_usd": 1234.0
   },
   "timestamp": 1702345690000
@@ -3153,7 +3143,7 @@ All USD figures are against the live `balance`, which is what the order path app
 - `max_asset_class_usd`: Per-asset-class exposure cap in USD, from the account's own curve.
 - `correlation_limits`: Present for pro accounts only. Groups with no exposure are omitted — they are at full room, which a client fills from `pro.correlation_limits` in `/trade-pairs`. A pro account with no exposure at all still returns the block with an empty `groups`, so "pro with nothing open" is distinguishable from "not pro".
 - `entity_collateral.headroom_theta`: The parent entity's spare collateral (deposited minus what all its subaccounts require). **`null` means the entity's balance is unknown, not that there is no headroom** — do not render it as zero.
-- `entity_collateral.headroom_usd`: The headroom as margin this subaccount could still open: `headroom_theta` × its margin CPT (93.33 in `PRO_FUNDED`, else 46.67), divided by its payout multiplier for a standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD`: 2, or the multiplier fixed with the pro size for a subaccount created at or after the promotion rules start). `null` when `headroom_theta` is.
+- `entity_collateral.headroom_usd`: The headroom as margin this subaccount could still open: `headroom_theta` × its margin CPT (70 in `PRO_FUNDED`, else 35), divided by its payout multiplier for a standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD`: 2, or the multiplier fixed with the pro size for a subaccount created at or after the promotion rules start). `null` when `headroom_theta` is.
 
 **Example:**
 ```bash

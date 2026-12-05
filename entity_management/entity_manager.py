@@ -477,6 +477,9 @@ class EntityManager(ValidatorBroadcastBase):
                 # A standard miner's opened account makes the hotkey a miner before its first order
                 if isinstance(self._miner_account_client.get_standard_account(entity_hotkey), StandardMinerAccount):
                     return False, f"Entity {entity_hotkey} is already used as a miner. Choose a new hotkey."
+                # So does an account opening whose burn is not settled yet
+                if self._contract_client.has_pending_burn(entity_hotkey) is True:
+                    return False, f"Entity {entity_hotkey} is opening a trading account. Choose a new hotkey."
 
             # A whitelisted hotkey registers the role without the fee, and without holding collateral
             with self._entity_whitelist_lock:
