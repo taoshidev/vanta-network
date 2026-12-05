@@ -26,6 +26,7 @@ from entity_management.entity_manager import EntityManager
 from tests.vali_tests.base_objects.test_base import TestBase
 from time_util.time_util import MS_IN_WEEK, TimeUtil
 from vali_objects.contract import opening_burn
+from vali_objects.contract.contract_client import ContractClient
 from vali_objects.contract.validator_contract_manager import ValidatorContractManager
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_bucket_enum import MinerBucket
@@ -138,6 +139,17 @@ class TestTheRefundRule(TestBase):
         ]
         self.assertAlmostEqual(net_pnl_since_usd(positions, FUNDED_MS), 400.0 - 20.0 + 5.0 - 100.0 + 50.0 - 10.0)
         self.assertEqual(net_pnl_since_usd([], FUNDED_MS), 0.0)
+
+    def test_a_position_opened_once_the_close_was_checked_counts_only_a_loss(self):
+        CLOSED_MS = FUNDED_MS + 30 * DAY_MS
+        # An order that passed the order gate between the close's check and its row
+        before = position(FUNDED_MS, realized=600.0, uuid="before")
+        won = position(CLOSED_MS, realized=1_000.0, uuid="won")
+        lost = position(CLOSED_MS + 1, realized=-200.0, uuid="lost")
+        self.assertEqual(net_pnl_since_usd([before, won], FUNDED_MS, closed_at_ms=CLOSED_MS), 600.0)
+        self.assertEqual(net_pnl_since_usd([before, won, lost], FUNDED_MS, closed_at_ms=CLOSED_MS), 400.0)
+        # No close time: every position counts in full
+        self.assertEqual(net_pnl_since_usd([before, won, lost], FUNDED_MS), 1_400.0)
 
     def test_only_a_close_or_inactivity_above_the_cost_earns_the_refund(self):
         self.assertEqual(REFUND_KEEPING_REASONS, {ACCOUNT_CLOSED, EliminationReason.INACTIVE})
@@ -360,6 +372,11 @@ class TestTheOpeningBurn(TestBase):
         self.assertIn("one burn takes", self._open()[1])
         self.m._standard_miner_opening.side_effect = lambda hotkey, tier: (record(), False)
         self.m.get_miner_collateral_balance.return_value = LOCKED - 0.01  # withdrawn since the sizing read
+        message = self._open()[1]
+        self.assertIn("is below the", message)
+        self.assertIn("nothing was taken", message)
+        self.assertNotIn("could not be read", message)
+        self.m.get_miner_collateral_balance.return_value = None
         self.assertIn("could not be read", self._open()[1])
         self.m.get_miner_collateral_balance.return_value = 10.0
         self.m._burn_intents_unreadable = True
@@ -464,6 +481,9 @@ class TestTheOpeningBurn(TestBase):
         opened, message, _ = self._open()
         self.assertFalse(opened)
         self.assertIn("entity", message)
+        # The miner is told the burn went through, not only the refusal
+        self.assertIn(f"burn of {LOCKED:.4f} theta went through", message)
+        self.assertIn("operator has been alerted", message)
         self.m._slack_notifier.send_message.assert_called_once()
         self.assertTrue(self.m._burn_intents[HOTKEY]["landed"])
         self.m._miner_account_client.open_standard_account.assert_not_called()
@@ -482,9 +502,36 @@ class TestTheOpeningBurn(TestBase):
         opened, message, _ = self._open()
         self.assertFalse(opened)
         self.assertIn("entity", message)
+        self.assertIn("went through", message)
         self.assertTrue(self.m._burn_intents[HOTKEY]["landed"])
         self.m._miner_account_client.open_standard_account.assert_not_called()
         self.m._slack_notifier.send_message.assert_called_once()
+
+    def test_a_request_sent_again_while_the_first_holds_the_hotkey_is_answered_at_once(self):
+        # The first request still waits for its burn (or a withdrawal runs): the second does not queue behind it
+        self._start(mainnet=NOW_MS)
+        self.m.OPENING_LOCK_WAIT_S = 0.01
+        lock = self.m._account_lock(HOTKEY)
+        lock.acquire()
+        try:
+            opened, message, _ = self._open()
+        finally:
+            lock.release()
+        self.assertFalse(opened)
+        self.assertIn("already being processed", message)
+        self.assertEqual(self.signed, [])
+        # Released, the next request goes through
+        self.assertTrue(self._open()[0])
+
+    def test_the_opening_rpc_outlasts_the_opening(self):
+        self.assertGreater(ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S,
+                           ValidatorContractManager.OPENING_LOCK_WAIT_S + ValidatorContractManager.BURN_WAIT_S
+                           + 2 * ValidatorContractManager.BURN_POLL_S)
+        client = object.__new__(ContractClient)
+        client._invoke_rpc = MagicMock(return_value=(True, "", {}))
+        client.open_standard_miner_account(HOTKEY, 3, True, 8)
+        self.assertEqual(client._invoke_rpc.call_args.kwargs["timeout_s"],
+                         ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
 
     def test_a_crash_after_the_record_was_written_opens_nothing_new(self):
         self._start(mainnet=NOW_MS)
@@ -691,15 +738,29 @@ class TestTheBurnTransaction(TestBase):
             def get_transaction_count(self, address, block_identifier):
                 order.append(("nonce", address, block_identifier))
                 return 41
+
+            def get_block(self, block):
+                order.append(("block", block))
+                return {"baseFeePerGas": 10_000_000_000}
+
+            max_priority_fee = 1_000_000
         eth = Eth()
         manager = SimpleNamespace(program_address="0xprogram", abi=[], network=SimpleNamespace(evm_chain_id=964))
         hotkey = Keypair.create_from_uri("//Bob").ss58_address
         burn = opening_burn.sign_slash(manager, hotkey, 5_000_000_000, OWNER, "key", web3=SimpleNamespace(eth=eth))
         self.assertEqual(burn, {"tx_hash": OURS, "raw_tx": "0xcd", "nonce": 41, "amount_rao": 5_000_000_000,
                                 "signed_block": 50})
-        self.assertEqual(built, {"chainId": 964, "from": OWNER, "nonce": 41})
-        self.assertEqual(order, ["block", ("nonce", OWNER, "pending")])
+        # Never re-priced, so its fee cap leaves room for the base fee to rise (only the base fee and tip are paid)
+        self.assertEqual(built, {"chainId": 964, "from": OWNER, "nonce": 41, "maxPriorityFeePerGas": 1_000_000,
+                                 "maxFeePerGas": 1_000_000 + 10_000_000_000
+                                 * ValiConfig.STANDARD_MINER_BURN_BASE_FEE_HEADROOM})
+        self.assertEqual(order, ["block", ("nonce", OWNER, "pending"), ("block", "latest")])
         Eth.send_raw_transaction.assert_not_called()
+        # A chain without a base fee leaves the pricing to web3
+        built.clear()
+        Eth.get_block = lambda self, block: {}
+        opening_burn.sign_slash(manager, hotkey, 5_000_000_000, OWNER, "key", web3=SimpleNamespace(eth=eth))
+        self.assertEqual(built, {"chainId": 964, "from": OWNER, "nonce": 41})
         self.assertEqual(opening_burn.theta_to_rao(LOCKED), 5_000_000_000)
         self.assertEqual(opening_burn.theta_to_rao(0.1 + 0.2), 300_000_000)
 
@@ -800,6 +861,19 @@ class TestTheClose(TestBase):
         closed, message, _ = self.m.close_standard_miner_account(HOTKEY, 8)
         self.assertTrue(closed)
         self.m._elimination_client.append_elimination_row.assert_called_once()
+
+    def test_the_close_takes_effect_when_the_account_was_seen_flat(self):
+        # The positions are read at the check; the row's time is no later, so a position an order opens after the
+        # check (the order gate takes no lock) is opened at or after the close and counts only against the refund
+        checked = []
+
+        def positions(hotkey):
+            checked.append(TimeUtil.now_in_millis())
+            return []
+        self.m._position_client.get_positions_for_one_hotkey.side_effect = positions
+        self.assertTrue(self.m.close_standard_miner_account(HOTKEY, 8)[0])
+        self.assertLessEqual(self.m._elimination_client.append_elimination_row.call_args.kwargs["elimination_time_ms"],
+                             checked[0])
 
     def test_no_refund_is_said_so(self):
         self.refund = 0.0
@@ -971,6 +1045,30 @@ class TestEliminationOfABurnedAccount(TestBase):
                     "old_rules": record(closed_at_ms=NOW_MS), "no_row": burned(closed_at_ms=NOW_MS)}
                 self.m._decide_pending_refunds()
                 self.m._miner_account_client.set_standard_refund.assert_called_once_with(HOTKEY, COST)
+
+    def test_a_peer_leaves_the_pending_decisions_to_the_mothership(self):
+        # A peer takes the decision from the mothership's broadcast instead of recomputing it from every position
+        self.m._miner_account_client.is_mothership.return_value = False
+        self.m._miner_account_client.get_standard_accounts.return_value = {HOTKEY: burned(closed_at_ms=NOW_MS)}
+        self.m.eliminations[HOTKEY] = SimpleNamespace(reason=ACCOUNT_CLOSED.value)
+        self.m._position_client.get_positions_for_one_hotkey.reset_mock()
+        self.m._decide_pending_refunds()
+        self.m._miner_account_client.get_standard_accounts.assert_not_called()
+        self.m._position_client.get_positions_for_one_hotkey.assert_not_called()
+        self.m._miner_account_client.set_standard_refund.assert_not_called()
+
+    def test_the_refund_counts_a_position_opened_after_the_close_only_as_a_loss(self):
+        self.m._miner_account_client.get_standard_account.side_effect = lambda hotkey: burned(
+            closed_at_ms=FUNDED_MS + 30 * DAY_MS, closed_reason=ACCOUNT_CLOSED.value)
+        self.positions = [position(FUNDED_MS, realized=COST + 100.0, uuid="before"),
+                          position(FUNDED_MS + 30 * DAY_MS, realized=-200.0, uuid="slipped_in")]
+        self.m._decide_standard_refund(HOTKEY, ACCOUNT_CLOSED)
+        self.m._miner_account_client.set_standard_refund.assert_called_once_with(HOTKEY, 0.0)
+        self.m._miner_account_client.set_standard_refund.reset_mock()
+        self.positions = [position(FUNDED_MS, realized=COST - 100.0, uuid="before"),
+                          position(FUNDED_MS + 30 * DAY_MS, realized=1_000.0, uuid="slipped_in")]
+        self.m._decide_standard_refund(HOTKEY, ACCOUNT_CLOSED)
+        self.m._miner_account_client.set_standard_refund.assert_called_once_with(HOTKEY, 0.0)
 
     def test_an_account_on_the_old_rules_is_untouched(self):
         self.m._miner_account_client.get_standard_account.side_effect = lambda hotkey: record()

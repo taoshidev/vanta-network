@@ -111,8 +111,10 @@ class ContractClient(RPCClientBase):
         """Open a standard miner's account: (opened, message for the miner, record dict). burn_consent: the miner signed
         that the opening burns its collateral; netuid: the subnet the request was signed for. Not retried: a transport
         error goes back to the miner, who sends a fresh request."""
+        # The opening can wait up to a minute and a half for its burn: the default call timeout would answer the
+        # miner "no answer" while it is still running
         return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier, burn_consent, netuid),
-                                retry=False)
+                                retry=False, timeout_s=ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
 
     def has_pending_burn(self, hotkey: str) -> bool:
         """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""

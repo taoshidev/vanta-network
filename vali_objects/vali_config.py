@@ -643,6 +643,12 @@ class ValiConfig:
     # minutes): within a pruned node's state (256 blocks by default). The mothership settles every pending burn every
     # 30 seconds, well inside it
     STANDARD_MINER_BURN_PROOF_WINDOW_BLOCKS = 200
+    # An opening burn's fee cap, in multiples of the base fee at signing (plus the tip): it is never re-priced, so the
+    # base fee may rise this far before it stops being mined. Only the base fee and the tip are paid
+    STANDARD_MINER_BURN_BASE_FEE_HEADROOM = 10
+    # The RPC timeout of an account opening: above its lock wait, signing and burn wait
+    # (ValidatorContractManager.OPENING_LOCK_WAIT_S + BURN_WAIT_S), so the miner gets the opening's own answer
+    STANDARD_MINER_OPENING_RPC_TIMEOUT_S = 180.0
     # Refunds pay nothing while the emissions ledger's newest chunk ended longer ago than this (what is owed waits)
     STANDARD_MINER_REFUND_LEDGER_MAX_AGE_MS = 36 * 60 * 60 * 1000
 

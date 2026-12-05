@@ -901,7 +901,7 @@ A request that fails validation is answered with `{"error": "..."}`: 400 for a m
 
 `POST /account/close`
 
-Closes for good an account opened under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) whose positions are all closed, processed by the mothership: the elimination `ACCOUNT_CLOSED` is recorded with nothing slashed, and the refund is decided (the opening cost in dollars when the net PnL since the account was first funded is above it, paid as emission over `ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS` days; otherwise none).
+Closes for good an account opened under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) whose positions are all closed, processed by the mothership: the elimination `ACCOUNT_CLOSED` is recorded with nothing slashed, and the refund is decided (the opening cost in dollars when the net PnL since the account was first funded is above it, paid as emission over `ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS` days; otherwise none). The close takes effect when the account is seen flat and inside its limits: a position an order opens after that check (the order gate takes no lock) is closed at market with the account and counts toward the refund only if it lost.
 
 **Request Body:**
 ```json

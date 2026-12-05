@@ -54,8 +54,16 @@ def sign_slash(collateral_manager, hotkey: str, amount_rao: int, owner_address: 
     contract = web3.eth.contract(collateral_manager.program_address, abi=collateral_manager.abi)
     signed_block = int(web3.eth.block_number)
     nonce = web3.eth.get_transaction_count(owner_address, block_identifier="pending")
-    tx = contract.functions.slash(ss58_to_h160(hotkey), int(amount_rao)).build_transaction(
-        {"chainId": collateral_manager.network.evm_chain_id, "from": owner_address, "nonce": nonce})
+    fields = {"chainId": collateral_manager.network.evm_chain_id, "from": owner_address, "nonce": nonce}
+    # It is sent unchanged on every retry and never re-priced, and while it is unmined every later owner transaction
+    # waits behind its nonce: its fee cap leaves room for the base fee to rise. Only the base fee and the tip are paid,
+    # never the cap
+    base_fee = web3.eth.get_block("latest").get("baseFeePerGas")
+    if base_fee is not None:
+        tip = int(web3.eth.max_priority_fee)
+        fields.update(maxPriorityFeePerGas=tip,
+                      maxFeePerGas=tip + int(base_fee) * ValiConfig.STANDARD_MINER_BURN_BASE_FEE_HEADROOM)
+    tx = contract.functions.slash(ss58_to_h160(hotkey), int(amount_rao)).build_transaction(fields)
     signed = web3.eth.account.sign_transaction(tx, private_key=owner_private_key)
     return {"tx_hash": Web3.to_hex(signed.hash), "raw_tx": Web3.to_hex(signed.raw_transaction), "nonce": int(nonce),
             "amount_rao": int(amount_rao), "signed_block": signed_block}

@@ -266,6 +266,10 @@ class MinerAccountClient(RPCClientBase):
         """Mark a refund fully paid (the mothership). Returns whether the record held has it marked."""
         return self._server.set_standard_refund_done(hotkey, done_ms)
 
+    def is_mothership(self) -> bool:
+        """Whether this validator is the mothership, the one that records standard account closes and refunds."""
+        return self._server.is_mothership()
+
     def reopen_standard_account(self, hotkey: str, reopened_at_ms: int) -> bool:
         """Undo the close of a standard miner's account (the mothership; a peer waits for its broadcast). Returns
         whether the record held is open."""

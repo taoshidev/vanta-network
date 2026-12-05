@@ -315,6 +315,10 @@ class MinerAccountServer(RPCServerBase):
         """Mark a refund fully paid; returns whether the record held has it marked."""
         return self._manager.set_standard_refund_done(hotkey, done_ms)
 
+    def is_mothership(self) -> bool:
+        """Whether this validator is the mothership, the one that records standard account closes and refunds."""
+        return bool(self._manager.is_mothership)
+
     def reopen_standard_account(self, hotkey: str, reopened_at_ms: int) -> bool:
         """Undo the close of a standard miner's account; returns whether the record held is open."""
         return self._manager.reopen_standard_account(hotkey, reopened_at_ms)

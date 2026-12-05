@@ -259,11 +259,12 @@ def funded_since_ms(bucket_history: Optional[list]) -> Optional[int]:
     return None
 
 
-def net_pnl_since_usd(positions, since_ms: int) -> float:
+def net_pnl_since_usd(positions, since_ms: int, closed_at_ms: Optional[int] = None) -> float:
     """The net dollars of the positions opened from since_ms on, live and archived: PnL less fees, plus the long
     dividend credits paid. Summed position by position, since the balance is re-based on every account switch (at
     SUBACCOUNT_FUNDED and again at the pro size); an ended account has every position closed, so the unrealized part
-    is nothing then."""
+    is nothing then. A position opened at or after closed_at_ms (an order that passed the order gate while the close
+    was being written) counts only a loss: it can neither earn a refund nor hide one."""
     total = 0.0
     seen = set()
     for position in positions:
@@ -277,7 +278,10 @@ def net_pnl_since_usd(positions, since_ms: int) -> float:
             seen.add(uuid)
         credits = sum(entry.amount for entry in position.dividend_history
                       if entry.type == "long_credit" and entry.applied)
-        total += position.realized_pnl + position.unrealized_pnl - position.total_fees + credits
+        net = position.realized_pnl + position.unrealized_pnl - position.total_fees + credits
+        if closed_at_ms is not None and position.open_ms >= closed_at_ms:
+            net = min(net, 0.0)
+        total += net
     return total
 
 

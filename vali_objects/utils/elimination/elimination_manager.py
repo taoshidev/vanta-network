@@ -677,7 +677,7 @@ class EliminationManager(CacheController):
             funded_ms = funded_since_ms(self._challenge_period_client.get_bucket_history(hotkey))
             if funded_ms is not None:
                 positions = self._position_client.get_positions_for_one_hotkey(hotkey, archived_positions=True)
-                net_pnl_usd = net_pnl_since_usd(positions, funded_ms)
+                net_pnl_usd = net_pnl_since_usd(positions, funded_ms, record.closed_at_ms)
         refund_usd = refund_earned_usd(record, reason, net_pnl_usd)
         logger.info(f"[REFUND] {hotkey} ended ({reason.value}): net PnL since funded "
                     f"{'never funded' if net_pnl_usd is None else f'${net_pnl_usd:,.2f}'} against a cost of "
@@ -867,7 +867,11 @@ class EliminationManager(CacheController):
 
     def _decide_pending_refunds(self) -> None:
         """Decide the refund of every ended account that burned its collateral whose decision failed when it ended: its
-        elimination row is written once its positions are closed, so the decision can be made from it."""
+        elimination row is written once its positions are closed, so the decision can be made from it. The mothership
+        alone: only its decision is recorded, and a peer takes it from its broadcast instead of recomputing it from every
+        position on each pass."""
+        if not self._miner_account_client.is_mothership():
+            return
         for hotkey, record in self._miner_account_client.get_standard_accounts().items():
             if not record.burns_collateral or not record.is_closed or record.refund_usd is not None:
                 continue

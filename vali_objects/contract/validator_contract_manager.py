@@ -590,7 +590,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         account comes back, a missing step redone."""
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Account openings are only processed by the mothership validator", None
-        with self._account_lock(hotkey):
+        # A request sent again while the first still waits for its burn is answered at once instead of queueing behind
+        # it, so neither outlasts the caller's RPC timeout (ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
+        lock = self._account_lock(hotkey)
+        if not lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
+            return False, ("An opening or withdrawal for this hotkey is already being processed; send the request again "
+                           "in a minute (nothing more is taken)"), None
+        try:
             try:
                 record = self._settle_burn_intent(hotkey)
                 if record is not None:
@@ -606,6 +612,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 logger.info(f"Account opening for {hotkey} rejected: {e}")
                 return False, str(e), None
             return self._complete_opening(hotkey, record, already_opened)
+        finally:
+            lock.release()
 
     def _complete_opening(self, hotkey: str, record: StandardMinerAccount,
                           already_opened: bool) -> tuple[bool, str, Optional[dict]]:
@@ -634,9 +642,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return True, message, record.to_dict()
 
     BURN_TOLERANCE_THETA = 1e-6
-    # How long an opening waits for its burn to settle before answering the miner to send the request again
+    # How long an opening waits for its burn to settle before answering the miner to send the request again; with the
+    # lock wait, signing and the last poll it stays well inside ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S
     BURN_WAIT_S = 90.0
     BURN_POLL_S = 6.0
+    # How long an opening waits for the hotkey's account lock (a withdrawal, or an earlier request still waiting for its
+    # burn) before answering the miner to try again
+    OPENING_LOCK_WAIT_S = 15.0
 
     def _burn_intents_file(self) -> str:
         return ValiBkpUtils.get_vali_dir(running_unit_tests=self.running_unit_tests) + "standard_miner_burn_intents.json"
@@ -812,8 +824,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                                   f"{self.max_theta:.0f} theta one burn takes: open a smaller account (a lower deposit "
                                   f"or tier)")
         balance = self.get_miner_collateral_balance(hotkey)
-        if balance is None or balance < record.locked_theta - self.BURN_TOLERANCE_THETA:
+        if balance is None:
             raise OpeningRejected("The collateral balance could not be read; try again shortly")
+        if balance < record.locked_theta - self.BURN_TOLERANCE_THETA:
+            raise OpeningRejected(f"The collateral balance ({balance:.4f} theta) is below the {record.locked_theta:.4f} "
+                                  f"theta this opening burns; nothing was taken. Deposit more or open a smaller account")
         record = replace(record, burned_theta=record.locked_theta)
         try:
             burn = self._sign_opening_burn(hotkey, opening_burn.theta_to_rao(record.locked_theta))
@@ -906,6 +921,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             self._alert_burn(hotkey, "unsettled", f"The opening burn {intent['burn']['tx_hash']} for {hotkey} is "
                              f"unsettled after {(TimeUtil.now_in_millis() - intent['created_ms']) // 60_000} minutes "
                              f"(nonce {intent['burn']['nonce']}, signed at block {intent['burn'].get('signed_block')}). "
+                             f"While it is unmined, every later transaction of the collateral owner key (slashes, "
+                             f"withdrawals, entity fees, other burns) waits behind its nonce; if it is stuck in the "
+                             f"mempool (underpriced), send another owner transaction with nonce "
+                             f"{intent['burn']['nonce']} at a higher fee, which this burn then reads as replaced. "
                              f"It is never dropped on a timer: check it on chain (an archive node or explorer), then set "
                              f"\"landed\": true or remove it in {self._burn_intents_file()} with the contract server "
                              f"stopped")
@@ -937,6 +956,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                            else "which forfeits the refund")
                 return False, f"This account already ended ({ended_as}), {outcome}", None
             if elimination is None:
+                # The close takes effect when the account was seen flat and inside its limits: the order gate reads the
+                # account before any lock, so an order can still open a position between this check and the row, and
+                # such a position counts only against the refund (net_pnl_since_usd)
+                checked_ms = TimeUtil.now_in_millis()
                 refusal = self._close_refusal(hotkey)
                 if refusal:
                     return False, refusal, None
@@ -945,7 +968,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     self._elimination_client.append_elimination_row(
                         hotkey=hotkey,
                         reason=EliminationReason.ACCOUNT_CLOSED,
-                        elimination_time_ms=TimeUtil.now_in_millis(),
+                        elimination_time_ms=checked_ms,
                         slash_theta=0.0,
                     )
                 except RPCCallTimeoutError as e:
@@ -1000,7 +1023,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             self._alert_burn(hotkey, "ineligible", f"The opening burn for {hotkey} landed ({record.burned_theta} theta, "
                              f"{self._burn_intents.get(hotkey, {}).get('burn', {}).get('tx_hash')}) but its account "
                              f"cannot open: {e}. The landed burn is kept; refund or open it by hand")
-            raise
+            # The miner is told the burn went through, not only the refusal, which alone reads as nothing taken
+            raise OpeningRejected(f"Your burn of {record.burned_theta:.4f} theta went through, but the account cannot "
+                                  f"open: {e}. The burn is kept on record (never taken again) and the operator has been "
+                                  f"alerted to resolve it") from e
         return (existing, True) if existing is not None else (record, False)
 
     def _opening_checks(self, hotkey: str) -> Optional[StandardMinerAccount]:
