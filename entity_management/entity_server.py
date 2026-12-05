@@ -398,9 +398,22 @@ class EntityServer(RPCServerBase):
         """Remove a hotkey from the entity whitelist."""
         return self._manager.remove_entity_whitelist_entry(hotkey)
 
-    def is_permissionless_entity_miner_rpc(self, hotkey: str) -> bool:
-        """True if `hotkey` is a registered entity with the permissionless_entity_miner role."""
-        return self._manager.is_permissionless_entity_miner(hotkey)
+    def is_permissionless_entity_miner_rpc(self, hotkey: str, active_only: bool = False) -> bool:
+        """True if `hotkey` is a registered entity with the permissionless_entity_miner role; with active_only, one that
+        has neither closed nor been blacklisted."""
+        return self._manager.is_permissionless_entity_miner(hotkey, active_only)
+
+    def get_pem_blacklist_rpc(self) -> Dict[str, dict]:
+        """Blacklisted permissionless entity miners."""
+        return self._manager.get_pem_blacklist()
+
+    def set_pem_blacklisted_rpc(self, hotkey: str, blacklisted: bool = True) -> Tuple[bool, str]:
+        """Blacklist a permissionless entity miner, or lift its blacklist."""
+        return self._manager.set_pem_blacklisted(hotkey, blacklisted)
+
+    def close_permissionless_entity_miner_rpc(self, hotkey: str) -> Tuple[bool, str]:
+        """Close a permissionless entity miner at its own request, for good."""
+        return self._manager.close_permissionless_entity_miner(hotkey)
 
     def get_entity_data_rpc(self, entity_hotkey: str) -> Optional[dict]:
         """

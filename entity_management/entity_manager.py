@@ -117,6 +117,9 @@ class EntityData(BaseModel):
     pem_take: Optional[float] = Field(default=None, description="Profit share of a permissionless entity miner, set when it registers the role")
     pem_registered_at_ms: Optional[int] = Field(default=None, description="Timestamp when the permissionless_entity_miner role was registered")
     fee_waived_roles: List[str] = Field(default_factory=list, description="Roles registered without the registration fee because the hotkey was on the entity whitelist")
+    pem_closed_at_ms: Optional[int] = Field(default=None, description="When the permissionless entity miner closed itself (POST /entity/close); never undone")
+    pem_blacklisted_at_ms: Optional[int] = Field(default=None, description="When an admin blacklisted the permissionless entity miner; None when not blacklisted")
+    pem_status_updated_ms: Optional[int] = Field(default=None, description="When the mothership last changed pem_closed_at_ms or pem_blacklisted_at_ms: a peer takes the status with the later time, so a cleared blacklist reaches it too")
 
     class Config:
         arbitrary_types_allowed = True
@@ -124,6 +127,19 @@ class EntityData(BaseModel):
     def has_role(self, role: EntityRole) -> bool:
         """True if this entity registered for `role`."""
         return role.value in self.roles
+
+    @property
+    def pem_active(self) -> bool:
+        """Holds the permissionless_entity_miner role and has neither closed nor been blacklisted: validators accept
+        the orders it relays, traders may name it as their referral, and it is paid its referral and terminal shares."""
+        return (self.has_role(EntityRole.PERMISSIONLESS_ENTITY_MINER) and self.pem_closed_at_ms is None
+                and self.pem_blacklisted_at_ms is None)
+
+    @property
+    def occupies_entity_slot(self) -> bool:
+        """Counts toward MAX_REGISTERED_ENTITIES: every entity except one holding only the permissionless entity miner
+        role that has closed or been blacklisted, which frees its slot."""
+        return self.has_role(EntityRole.ENTITY_MINER) or self.pem_active
 
     def get_active_subaccounts(self) -> List[SubaccountInfo]:
         """Get all active subaccounts."""
@@ -137,6 +153,10 @@ class EntityData(BaseModel):
         """Get synthetic hotkey for a subaccount ID."""
         sa = self.subaccounts.get(subaccount_id)
         return sa.synthetic_hotkey if sa else None
+
+
+# A permissionless entity miner's closed and blacklisted status, and when the mothership last changed it
+PEM_STATUS_FIELDS = ("pem_closed_at_ms", "pem_blacklisted_at_ms", "pem_status_updated_ms")
 
 
 class EntityManager(ValidatorBroadcastBase):
@@ -461,13 +481,18 @@ class EntityManager(ValidatorBroadcastBase):
             if entity_hotkey in self._registrations_in_progress:
                 return False, f"A registration of {entity_hotkey} is already in progress"
             existing_entity = self.entities.get(entity_hotkey)
+            # Entities holding a slot (a permissionless entity miner that closed or was blacklisted frees its own),
+            # counting new entities whose registration is in progress
+            reserved = sum(1 for hk in self._registrations_in_progress if hk not in self.entities)
+            slots_taken = sum(1 for entity in self.entities.values() if entity.occupies_entity_slot) + reserved
             if existing_entity is not None:
                 if role in existing_entity.roles:
                     return False, f"Entity {entity_hotkey} already registered as {role}"
+                # An entity that freed its slot takes one again by adding a role
+                if not existing_entity.occupies_entity_slot and slots_taken >= ValiConfig.MAX_REGISTERED_ENTITIES:
+                    return False, f"Maximum number of entities ({ValiConfig.MAX_REGISTERED_ENTITIES}) already registered. No new registrations allowed."
             else:
-                # Check if max entities limit is reached, counting new entities whose registration is in progress
-                reserved = sum(1 for hk in self._registrations_in_progress if hk not in self.entities)
-                if len(self.entities) + reserved >= ValiConfig.MAX_REGISTERED_ENTITIES:
+                if slots_taken >= ValiConfig.MAX_REGISTERED_ENTITIES:
                     return False, f"Maximum number of entities ({ValiConfig.MAX_REGISTERED_ENTITIES}) already registered. No new registrations allowed."
 
                 positions = self._position_client.get_positions_for_one_hotkey(entity_hotkey)
@@ -657,6 +682,67 @@ class EntityManager(ValidatorBroadcastBase):
                 ValiBkpUtils.write_file(self.ENTITY_WHITELIST_FILE, self.entity_whitelist)
         logger.info(f"[ENTITY_MANAGER] Entity whitelist: removed {hotkey}")
         return True, f"{hotkey} removed from the entity whitelist"
+
+    # ==================== Permissionless entity miner status ====================
+
+    def get_pem_blacklist(self) -> Dict[str, dict]:
+        """Blacklisted permissionless entity miners: {hotkey: {"blacklisted_at_ms": int}}."""
+        with self._entities_lock:
+            return {hotkey: {"blacklisted_at_ms": entity.pem_blacklisted_at_ms}
+                    for hotkey, entity in self.entities.items() if entity.pem_blacklisted_at_ms is not None}
+
+    def set_pem_blacklisted(self, hotkey: str, blacklisted: bool = True) -> Tuple[bool, str]:
+        """
+        Blacklist a permissionless entity miner, or with blacklisted=False lift its blacklist. While blacklisted,
+        validators refuse the orders it relays, traders cannot name it as their referral, it is paid no referral or
+        terminal share (those stay with the traders) and, if it holds no other role, its entity slot is free. Lifting
+        it restores all of that, including the shares of the weeks it was blacklisted, which are then owed to it
+        again. Mothership only; broadcast to the other validators.
+        """
+        if not self.running_unit_tests and not self.is_mothership:
+            return False, "The blacklist is only changed on the mothership validator"
+        with self._entities_lock:
+            entity = self.entities.get(hotkey)
+            if entity is None or not entity.has_role(EntityRole.PERMISSIONLESS_ENTITY_MINER):
+                return False, f"{hotkey} is not a registered permissionless entity miner"
+            if (entity.pem_blacklisted_at_ms is not None) == blacklisted:
+                return False, f"{hotkey} is {'already' if blacklisted else 'not'} blacklisted"
+            now_ms = TimeUtil.now_in_millis()
+            if not blacklisted and not entity.occupies_entity_slot and entity.pem_closed_at_ms is None:
+                slots_taken = sum(1 for e in self.entities.values() if e.occupies_entity_slot)
+                if slots_taken >= ValiConfig.MAX_REGISTERED_ENTITIES:
+                    return False, (f"Every entity slot ({ValiConfig.MAX_REGISTERED_ENTITIES}) is taken; lifting the "
+                                   f"blacklist would take one more")
+            entity.pem_blacklisted_at_ms = now_ms if blacklisted else None
+            # Strictly later than the last change, so a peer takes it even when two land in the same millisecond
+            entity.pem_status_updated_ms = max(now_ms, (entity.pem_status_updated_ms or 0) + 1)
+            self._write_entities_from_memory_to_disk()
+        logger.info(f"[ENTITY_MANAGER] Permissionless entity miner {hotkey} {'blacklisted' if blacklisted else 'removed from the blacklist'}")
+        self.broadcast_entity_registration(hotkey)
+        return True, f"{hotkey} {'blacklisted' if blacklisted else 'removed from the blacklist'}"
+
+    def close_permissionless_entity_miner(self, hotkey: str) -> Tuple[bool, str]:
+        """
+        Close a permissionless entity miner at its own request, for good: validators refuse the orders it relays,
+        traders cannot name it as their referral and it is paid no referral or terminal share from the next week on
+        (those stay with the traders); if it holds no other role its entity slot is freed. Its role and its record stay.
+        Mothership only; broadcast to the other validators.
+        """
+        if not self.running_unit_tests and not self.is_mothership:
+            return False, "Permissionless entity miners are only closed on the mothership validator"
+        with self._entities_lock:
+            entity = self.entities.get(hotkey)
+            if entity is None or not entity.has_role(EntityRole.PERMISSIONLESS_ENTITY_MINER):
+                return False, f"{hotkey} is not a registered permissionless entity miner"
+            if entity.pem_closed_at_ms is not None:
+                return False, f"{hotkey} is already closed"
+            now_ms = TimeUtil.now_in_millis()
+            entity.pem_closed_at_ms = now_ms
+            entity.pem_status_updated_ms = max(now_ms, (entity.pem_status_updated_ms or 0) + 1)
+            self._write_entities_from_memory_to_disk()
+        logger.info(f"[ENTITY_MANAGER] Permissionless entity miner {hotkey} closed")
+        self.broadcast_entity_registration(hotkey)
+        return True, f"Permissionless entity miner {hotkey} closed"
 
     def create_subaccount(
         self,
@@ -2004,10 +2090,13 @@ class EntityManager(ValidatorBroadcastBase):
 
             return True, subaccount.status, synthetic_hotkey
 
-    def is_permissionless_entity_miner(self, hotkey: str) -> bool:
-        """True if `hotkey` is a registered entity with the permissionless_entity_miner role."""
+    def is_permissionless_entity_miner(self, hotkey: str, active_only: bool = False) -> bool:
+        """True if `hotkey` is a registered entity with the permissionless_entity_miner role; with active_only, one that
+        has also neither closed nor been blacklisted (EntityData.pem_active)."""
         entity_data = self.entities.get(hotkey)
-        return entity_data is not None and entity_data.has_role(EntityRole.PERMISSIONLESS_ENTITY_MINER)
+        if entity_data is None:
+            return False
+        return entity_data.pem_active if active_only else entity_data.has_role(EntityRole.PERMISSIONLESS_ENTITY_MINER)
 
     def get_entity_data(self, entity_hotkey: str) -> Optional[EntityData]:
         """
@@ -3141,6 +3230,13 @@ class EntityManager(ValidatorBroadcastBase):
                         if incoming_entity.pem_take is not None and local_entity.pem_take is None:
                             local_entity.pem_take = incoming_entity.pem_take
                             local_entity.pem_registered_at_ms = incoming_entity.pem_registered_at_ms
+                        # The mothership's PEM status when it changed later than this copy (a lifted blacklist
+                        # included); a close is never undone
+                        if (incoming_entity.pem_status_updated_ms or -1) > (local_entity.pem_status_updated_ms or -1):
+                            local_entity.pem_closed_at_ms = local_entity.pem_closed_at_ms or incoming_entity.pem_closed_at_ms
+                            local_entity.pem_blacklisted_at_ms = incoming_entity.pem_blacklisted_at_ms
+                            local_entity.pem_status_updated_ms = incoming_entity.pem_status_updated_ms
+                            logger.info(f"[ENTITY_MANAGER] Synced the permissionless entity miner status of {entity_hotkey}")
 
             # Persist changes to disk
             self._write_entities_from_memory_to_disk()
@@ -3188,7 +3284,7 @@ class EntityManager(ValidatorBroadcastBase):
 
     # Fields an EntityRegistration broadcast carries: the entity's registration, not its subaccounts
     ENTITY_REGISTRATION_FIELDS = ("entity_hotkey", "registered_at_ms", "roles", "pem_take", "pem_registered_at_ms",
-                                  "fee_waived_roles")
+                                  "fee_waived_roles") + PEM_STATUS_FIELDS
 
     def broadcast_entity_registration(self, entity_hotkey: str):
         """Broadcast an EntityRegistration synapse with the entity's roles to other validators, so they accept the
@@ -3211,11 +3307,13 @@ class EntityManager(ValidatorBroadcastBase):
     def receive_entity_registration_update(self, entity_data: dict, sender_hotkey: str = None) -> bool:
         """
         Process an incoming entity registration from the mothership: create the entity if it is unknown, otherwise
-        add the roles it does not have yet. As in sync_entity_data, roles are never removed and pem_take is only
-        filled when unset. Idempotent.
+        add the roles it does not have yet. As in sync_entity_data, roles are never removed, pem_take is only
+        filled when unset, and the PEM status (closed, blacklisted) is taken when it changed later than the local copy
+        (a close is never undone). Idempotent.
 
         Args:
-            entity_data: entity_hotkey, registered_at_ms, roles, pem_take, pem_registered_at_ms, fee_waived_roles
+            entity_data: entity_hotkey, registered_at_ms, roles, pem_take, pem_registered_at_ms, fee_waived_roles and
+                PEM_STATUS_FIELDS
             sender_hotkey: The hotkey of the validator that sent this broadcast
 
         Returns:
@@ -3234,6 +3332,11 @@ class EntityManager(ValidatorBroadcastBase):
             fee_waived_roles = [r for r in (entity_data.get("fee_waived_roles") or []) if EntityRole.is_valid(r)]
             pem_take = entity_data.get("pem_take")
             pem_registered_at_ms = entity_data.get("pem_registered_at_ms")
+            status = {field: entity_data.get(field) for field in PEM_STATUS_FIELDS}
+            if any(value is not None and (not isinstance(value, int) or isinstance(value, bool))
+                   for value in status.values()):
+                logger.warning(f"[ENTITY_MANAGER] Invalid permissionless entity miner status in broadcast: {entity_data}")
+                return False
 
             with self._entities_lock:
                 local_entity = self.entities.get(entity_hotkey)
@@ -3260,6 +3363,13 @@ class EntityManager(ValidatorBroadcastBase):
                     if pem_take is not None and local_entity.pem_take is None:
                         local_entity.pem_take = pem_take
                         local_entity.pem_registered_at_ms = pem_registered_at_ms
+                # The mothership's PEM status when it changed later than this copy (a lifted blacklist included); a
+                # close is never undone
+                entity = self.entities[entity_hotkey]
+                if (status["pem_status_updated_ms"] or -1) > (entity.pem_status_updated_ms or -1):
+                    entity.pem_closed_at_ms = entity.pem_closed_at_ms or status["pem_closed_at_ms"]
+                    entity.pem_blacklisted_at_ms = status["pem_blacklisted_at_ms"]
+                    entity.pem_status_updated_ms = status["pem_status_updated_ms"]
                 self._write_entities_from_memory_to_disk()
 
             if is_new:

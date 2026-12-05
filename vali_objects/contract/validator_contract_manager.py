@@ -1287,7 +1287,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                                 referral_hotkey: Optional[str] = None) -> tuple[StandardMinerAccount, bool]:
         """The record an opening earns and whether it existed, or OpeningRejected (_opening_checks): sized from the
         collateral at today's price, with its referral (an open account stays as it is). Checked before anything is
-        burned: the referral must be a permissionless entity miner that is not eliminated, and not the hotkey itself."""
+        burned: the referral must be a permissionless entity miner that has not closed, been blacklisted or been
+        eliminated, and not the hotkey itself."""
         existing = self._opening_checks(hotkey)
         if existing is not None:
             return existing, True
@@ -1297,6 +1298,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             if not self._entity_client.is_permissionless_entity_miner(referral_hotkey):
                 raise OpeningRejected(f"The referral {referral_hotkey} is not a registered permissionless entity "
                                       f"miner; nothing was taken")
+            if not self._entity_client.is_permissionless_entity_miner(referral_hotkey, active_only=True):
+                raise OpeningRejected(f"The referral {referral_hotkey} has closed or been blacklisted; nothing was "
+                                      f"taken")
             if self._elimination_client.is_hotkey_eliminated(referral_hotkey):
                 raise OpeningRejected(f"The referral {referral_hotkey} has been eliminated; nothing was taken")
         collateral_theta = self.get_miner_collateral_balance(hotkey)
