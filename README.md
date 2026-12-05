@@ -118,7 +118,7 @@ earn the most rewards.
 4. There is a spread (transaction) fee applied to crypto, equities, and commodities orders, calculated as a percentage of order value - 0.03% for crypto, 0.01% for equities, and 0.005% for commodities (forex and indices have no spread fee). This simulates a transaction cost that a normal exchange would add. Maker and taker fills are priced identically.
 5. There is a slippage assessed per order. The slippage cost is is greater for orders with higher leverages, and in assets with lower liquidity.
 6. Miners are rewarded using a debt-based scoring system that tracks their emissions, performance, and penalties. Weights are set based on the previous week's performance (PnL scaled by penalties), with payout periods starting and ending at midnight UTC on Sunday <a href="https://github.com/taoshidev/vanta-network/blob/main/docs/miner.md">More info</a>
-7. Miners whose hotkey registered after 2026-11-14 00:00 UTC trade on the standard account track: an account sized once from their collateral, the same challenge and funded stages as an entity subaccount, and a weight that pays what they are owed and no share of the surplus <a href="https://github.com/taoshidev/vanta-network/blob/main/docs/miner.md#standard-account-track">More info</a>
+7. Miners whose hotkey registered after 2026-11-14 00:00 UTC trade on the standard account track: an account sized once from their collateral, the same challenge and funded stages as an entity subaccount, and a weight that pays what they are owed and no share of the surplus <a href="https://github.com/taoshidev/vanta-network/blob/main/docs/miner.md#standard-account-track">More info</a>. From a burn start date (not set yet), an account opening burns the collateral it is sized on, and the rest of the deposit stays withdrawable. That cost is refunded in dollars, paid as emission over about 7 days, when the miner closes the account (or it goes 60 days without an order) with net PnL since it was funded above the cost; any elimination forfeits it <a href="https://github.com/taoshidev/vanta-network/blob/main/docs/miner.md#accounts-opened-under-the-burn-rules">More info</a>
 8. Traders can also trade through a permissionless entity miner: a venue anyone can run, which onboards traders with their own hotkeys and relays the orders they sign, for a profit share of at least 10% of what its traders make through it <a href="https://github.com/taoshidev/vanta-network/blob/main/docs/entity_miner.md#permissionless-entity-miners">More info</a>
 
 With this system only the world's best traders & deep learning / quant based trading systems can compete.
@@ -141,11 +141,11 @@ Entity subaccounts (see <a href="https://github.com/taoshidev/vanta-network/blob
 
 ### Inactivity Elimination
 
-Miners in the challenge period or the main competition, and standard accounts in any stage, who go 60 days without submitting a single order will be eliminated. This also applies to entity-miner subaccounts, though not to the entity hotkey itself, which never submits orders directly.
+Miners in the challenge period or the main competition, and standard accounts in any stage, who go 60 days without submitting a single order will be eliminated. This also applies to entity-miner subaccounts, though not to the entity hotkey itself, which never submits orders directly. For an account opened under the burn rules, inactivity counts as closing the account: its refund is decided as for a close, not forfeited.
 
 ### Post-Elimination
 
-After elimination, miners are not immediately deregistered from the network. They will undergo a waiting period, determined by registration timelines and the network's immunity policy, before official deregistration. Upon official deregistration, the miner forfeits registration fees paid.
+After elimination, miners are not immediately deregistered from the network. They will undergo a waiting period, determined by registration timelines and the network's immunity policy, before official deregistration. Upon official deregistration, the miner forfeits registration fees paid. An account opened under the burn rules forfeits its refund on any elimination, deregistration included.
 
 # Network Rules
 
@@ -205,7 +205,7 @@ Please see our [Miner Installation](https://github.com/taoshidev/vanta-network/b
 
 ### Vanta CLI
 
-The `vanta` command (asset class selection, collateral and entity management) is installed with Vanta. Please see the [Vanta CLI](https://github.com/taoshidev/vanta-network/blob/main/docs/vanta_cli.md) guide, including how to upgrade from the old standalone vanta-cli package.
+The `vanta` command (asset class selection, trading account opening and closing, collateral and entity management) is installed with Vanta. Please see the [Vanta CLI](https://github.com/taoshidev/vanta-network/blob/main/docs/vanta_cli.md) guide, including how to upgrade from the old standalone vanta-cli package.
 
 # Building a strategy
 

@@ -106,19 +106,24 @@ class ContractClient(RPCClientBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._server.refresh_miner_account_size_rpc(hotkey)
 
-    def open_standard_miner_account(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
-                                    confirmed_collateral_pct: Optional[float] = None,
-                                    account_size: Optional[int] = None, coldkey: Optional[str] = None) -> tuple:
-        """Open a standard miner's account: (opened, message for the miner, record dict). Not retried: a transport
+    def open_standard_miner_account(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
+                                    netuid: Optional[int] = None) -> tuple:
+        """Open a standard miner's account: (opened, message for the miner, record dict). burn_consent: the miner signed
+        that the opening burns its collateral; netuid: the subnet the request was signed for. Not retried: a transport
         error goes back to the miner, who sends a fresh request."""
-        return self._invoke_rpc("open_standard_miner_account_rpc",
-                                args=(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct, account_size,
-                                      coldkey),
-                                retry=False)
+        # The opening can wait up to a minute and a half for its burn: the default call timeout would answer the
+        # miner "no answer" while it is still running
+        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier, burn_consent, netuid),
+                                retry=False, timeout_s=ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
 
-    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
-        """What opening a standard miner's account would give now, by drawdown tier. Read only."""
-        return self._server.quote_standard_miner_opening_rpc(hotkey, leverage_tier)
+    def has_pending_burn(self, hotkey: str) -> bool:
+        """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""
+        return self._invoke_rpc("has_pending_burn_rpc", args=(hotkey,))
+
+    def close_standard_miner_account(self, hotkey: str, netuid: Optional[int] = None) -> tuple:
+        """Close an account that burned its collateral (netuid: the subnet the request was signed for): (closed, message
+        for the miner, record dict). Not retried: a transport error goes back to the miner, who sends a fresh request."""
+        return self._invoke_rpc("close_standard_miner_account_rpc", args=(hotkey, netuid), retry=False)
 
     def receive_standard_miner_opening(
         self, synapse: template.protocol.StandardMinerOpening

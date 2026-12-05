@@ -79,43 +79,32 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertTrue(reply["successfully_processed"])
         self.assertEqual(reply["success_message"], OPENED[1])
         self.assertEqual(reply["account"], RECORD)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False, None)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000),
-                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "signature", "version"})
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, 8), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"burn_collateral", "netuid", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
-                                             drawdown_tier="medium", account_size=50_000,
-                                             confirmed_collateral_pct=0.014)
-        # Before the drawdown tiers start the CLI sends no size
-        self.opening.reset_mock()
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 2, "standard", 0.011),
-                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
-        self.assertEqual(self._post(payload)[0], 200)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
-                                             drawdown_tier="standard", confirmed_collateral_pct=0.011)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True, 8)
 
-    def test_the_request_the_cli_sends_to_finish_an_opening_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3),
-                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(REQUIRED_FIELDS) | {"signature", "version"})
-        status, reply = self._post(payload)
+    def test_the_burn_consent_and_the_subnet_are_signed(self):
+        # Sent but not signed, or signed differently: the signature does not verify
+        for tampered in ({"burn_collateral": True}, {"netuid": 8}):
+            with self.subTest(tampered=tampered):
+                status, _ = self._post(self._body(**tampered))
+                self.assertEqual(status, 401)
+        status, _ = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}, netuid=8))
+        self.assertEqual(status, 401)
+        for netuid in ("8", True, 8.0):
+            with self.subTest(netuid=netuid):
+                status, reply = self._post(self._body(signed={"netuid": netuid}))
+                self.assertEqual(status, 400)
+                self.assertIn("netuid", reply["error"])
+        self.opening.assert_not_called()
+        status, reply = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}))
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address)
-
-    def test_the_signature_covers_the_action(self):
-        # A request with the chosen terms is signed with the action
-        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action=None))[0], 401)
-        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action="asset_selection"))[0], 401)
-        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS))[0], 200)
-        # One without them (vanta-cli before 3.4.0) may be signed without it, but not with another action
-        self.assertEqual(self._post(self._body(action=None))[0], 200)
-        self.assertEqual(self._post(self._body(action="asset_selection"))[0], 401)
-        self.assertEqual(self.opening.call_count, 2)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, True, 116)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):
