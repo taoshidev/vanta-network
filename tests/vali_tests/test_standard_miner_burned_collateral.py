@@ -359,6 +359,51 @@ class TestTheOpeningBurn(TestBase):
         self.assertEqual(self.m.collateral_manager.burn.call_args.kwargs["amount"],
                          int(5_000_000_000 * ValiConfig.SLASH_BURN_PROPORTION))
 
+    def test_the_burn_is_signed_sent_and_its_vault_share_burned_under_the_collateral_signing_lock(self):
+        """The burn takes the owner's next nonce, so from signing to its first send no other collateral transaction may
+        sign; the vault's share goes over the SDK's one websocket like every other collateral transaction."""
+        self._start(mainnet=NOW_MS)
+        seen = {}
+
+        def active(name):
+            def record_active(*args, **kwargs):
+                seen.setdefault(name, (ValidatorContractManager._chain_write_active or {}).get("operation"))
+                return self._sign(*args) if name == "sign" else None
+            return record_active
+        self.m._sign_opening_burn.side_effect = active("sign")
+        self.m._send_opening_burn.side_effect = active("send")
+        self.m.collateral_manager.burn.side_effect = active("vault burn")
+        opened, message, _ = self._open()
+        self.assertTrue(opened, message)
+        self.assertEqual(seen, {"sign": "opening_burn", "send": "opening_burn", "vault burn": "burn"})
+        self.assertIsNone(ValidatorContractManager._chain_write_active)
+
+    def test_a_busy_collateral_signing_lock_refuses_the_opening_with_nothing_signed(self):
+        self._start(mainnet=NOW_MS)
+        self.m.OPENING_CHAIN_WRITE_WAIT_S = 0.05
+        held, release = threading.Event(), threading.Event()
+
+        def hold():
+            with self.m._chain_write("slash", "other"):
+                held.set()
+                release.wait(5)
+        holder = threading.Thread(target=hold)
+        holder.start()
+        try:
+            held.wait(5)
+            opened, message, _ = self._open()
+        finally:
+            release.set()
+            holder.join(5)
+        self.assertFalse(opened)
+        self.assertIn("Another collateral transaction is in progress; nothing was taken", message)
+        self.assertEqual(self.signed, [])
+        self.m._send_opening_burn.assert_not_called()
+        self.assertEqual(self.m._burn_intents, {})
+        # Once the lock is free the same request opens
+        opened, message, _ = self._open()
+        self.assertTrue(opened, message)
+
     def test_the_testnet_reads_its_own_start(self):
         self._start(mainnet=None, testnet=NOW_MS)
         self.m.is_testnet = True
