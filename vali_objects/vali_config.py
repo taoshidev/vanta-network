@@ -631,6 +631,37 @@ class ValiConfig:
             return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS_TESTNET
         return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS
 
+    # Opening time (ms) from which a standard account burns the collateral it opens on, and its miner is refunded that
+    # cost in dollars on closing (or going inactive) with net PnL since funded above it; an eliminated account gets
+    # nothing. Accounts opened before keep the collateral in the contract. None = off; set it after every validator runs
+    # the release that reads it, and never move it back
+    STANDARD_MINER_BURN_START_MS = None
+    STANDARD_MINER_BURN_START_MS_TESTNET = None
+    # A refund is paid over this many days: a day pays at most this share of it
+    STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
+    # An opening burn settles from its own signed transaction, on the finalized block only, and is never given up while
+    # it can still be mined; one still unsettled this long after it was signed alerts the operator (again every hour)
+    STANDARD_MINER_BURN_ALERT_MS = 30 * 60 * 1000
+    # Another transaction taking a burn's nonce is looked for only this many blocks after it was signed (about 40
+    # minutes): within a pruned node's state (256 blocks by default). The mothership settles every pending burn every
+    # 30 seconds, well inside it
+    STANDARD_MINER_BURN_PROOF_WINDOW_BLOCKS = 200
+    # An opening burn's fee cap, in multiples of the base fee at signing (plus the tip): it is never re-priced, so the
+    # base fee may rise this far before it stops being mined. Only the base fee and the tip are paid
+    STANDARD_MINER_BURN_BASE_FEE_HEADROOM = 10
+    # The RPC timeout of an account opening: above its lock wait, signing and burn wait
+    # (ValidatorContractManager.OPENING_LOCK_WAIT_S + BURN_WAIT_S), so the miner gets the opening's own answer
+    STANDARD_MINER_OPENING_RPC_TIMEOUT_S = 180.0
+    # Refunds pay nothing while the emissions ledger's newest chunk ended longer ago than this (what is owed waits)
+    STANDARD_MINER_REFUND_LEDGER_MAX_AGE_MS = 36 * 60 * 60 * 1000
+
+    @staticmethod
+    def standard_miner_burn_start_ms(is_testnet: bool = False) -> int | None:
+        """This network's STANDARD_MINER_BURN_START_MS; None while it is off."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_BURN_START_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_BURN_START_MS
+
     @staticmethod
     def grow_payout_multiplier(auto_promotion_multiple: int | None = None) -> float:
         """The PRO_CHALLENGE_FROM_STANDARD payout multiplier of an auto-promotion at this multiple; the lowest for

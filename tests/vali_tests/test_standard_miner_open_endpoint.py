@@ -73,14 +73,32 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertTrue(reply["successfully_processed"])
         self.assertEqual(reply["success_message"], OPENED[1])
         self.assertEqual(reply["account"], RECORD)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False, None)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, 8), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"burn_collateral", "netuid", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True, 8)
+
+    def test_the_burn_consent_and_the_subnet_are_signed(self):
+        # Sent but not signed, or signed differently: the signature does not verify
+        for tampered in ({"burn_collateral": True}, {"netuid": 8}):
+            with self.subTest(tampered=tampered):
+                status, _ = self._post(self._body(**tampered))
+                self.assertEqual(status, 401)
+        status, _ = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}, netuid=8))
+        self.assertEqual(status, 401)
+        for netuid in ("8", True, 8.0):
+            with self.subTest(netuid=netuid):
+                status, reply = self._post(self._body(signed={"netuid": netuid}))
+                self.assertEqual(status, 400)
+                self.assertIn("netuid", reply["error"])
+        self.opening.assert_not_called()
+        status, reply = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}))
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, True, 116)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):

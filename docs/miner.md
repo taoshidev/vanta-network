@@ -70,6 +70,17 @@ A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standar
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
+#### Accounts opened under the burn rules
+
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`, not set yet; a separate date on the testnet), an account that opens burns its collateral instead of locking it. Accounts opened before that date keep the locked theta rules above, and entity subaccounts are unchanged.
+
+1. **At opening** the collateral the account is sized on (the same amount that would have been locked) is burned from the collateral contract before the account exists. The opening request signs your consent to the burn and the subnet it is for (`vanta account open` does this when you confirm). Its value at the opening price is the account's **cost**: account size × collateral percentage, for example $1,500 for a $100,000 account at tier 3. One burn takes at most 1,000 theta, so an account that would need more is refused. The burn is a single transaction, and the account opens only once it is confirmed on chain. If it is not confirmed within about a minute and a half, the opening is refused for now, and the account opens on its own as soon as the burn is confirmed (sending the request again is harmless: it sends the same transaction, so nothing more is taken). A burn that did not go through (for example because the collateral was withdrawn meanwhile) takes nothing, and the next request starts afresh.
+2. **The rest of your deposit** stays in the contract and can be withdrawn at any time, open or closed, without a slash. A withdrawal never closes the account.
+3. **Trading and payouts** are the same as for any standard account.
+4. **The account ends** when you close it with `vanta account close` (signed by your coldkey), when it goes 60 days without an order (inactivity counts as closing it), or when it is eliminated. Close every position first: the close itself trades nothing. An account at or past a loss limit, or under plagiarism review, cannot be closed. After closing, the hotkey cannot open another account, and payouts not yet received are forfeited.
+5. **The refund**: when the account is closed or goes inactive, and its net PnL since it was first funded (Funded, Grow and Pro together: realized PnL less fees, plus dividend credits, counted once every position is closed; a position opened after the close request was checked counts only if it lost) is above its cost, the cost is refunded in dollars. It is paid as emission over about 7 days at each day's price, starting at the next 00:00 or 12:00 UTC, while the hotkey stays registered; in a week whose emissions do not cover everything owed it is cut pro rata like every other payout and the rest follows. Otherwise nothing is refunded. It is all or nothing, and a refund once granted is never reopened.
+6. **Any elimination forfeits the refund**: a daily loss, drawdown or other breach, plagiarism, or a hotkey that left the metagraph (deregistration). Nothing is slashed, since the collateral was already burned.
+
 ### Stages
 
 | Stage | Bucket | Daily loss limit | Drawdown limit | Leverage | Paid |
@@ -90,6 +101,8 @@ The theta that backed the account size at the opening price is **locked**: locke
 A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
 
 ### Withdrawals, closing and elimination
+
+The rules below are for accounts that lock their collateral. An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) withdraws everything left in the contract freely, is never slashed, and closes with `vanta account close`.
 
 - Withdrawing unlocked collateral never slashes and never touches the account.
 - A withdrawal that goes into the locked theta **closes the account for good**: every position must be closed first, all of the collateral comes out, and the locked theta is slashed by min(1, max(today's loss ÷ the daily loss limit, the drawdown ÷ the drawdown limit)) at the stage's limits, the drawdown being the one from the starting balance until the pro challenge and the one from the EOD high-water mark after. For example, down 2% today under a 3% limit and 4% below the starting balance under the 5% limit slashes 80% of the locked theta. `vanta collateral withdraw` shows this before asking you to confirm, the confirmation is signed with the request, and a closed hotkey can never trade again or be reopened. Payouts not yet received are forfeited.
@@ -830,10 +843,16 @@ To manage collateral on the testnet add the `--subtensor.network test` flag
 
 ### Opening the trading account
 
-A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets. Omit `--tier` to pick the tier from a prompt; the command prints the account size, the locked theta and the theta price at opening.
+A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets. Omit `--tier` to pick the tier from a prompt; the command prints the account size, the locked theta (or, under the burn rules, the collateral burned and its dollar cost) and the theta price at opening.
 
 ```bash
 vanta account open --tier 2
+```
+
+An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) is closed for good with the command below, once every position is closed; it says whether the cost is refunded. An account that locks its collateral closes by withdrawing into the locked theta instead.
+
+```bash
+vanta account close
 ```
 
 # Miner Dashboard
