@@ -84,6 +84,8 @@ For example, a trader with a 20% referral owed $1,000, whose week realized $300 
 
 A PEM is paid its shares as emission to its own hotkey, the way a standard account is paid: its weight is capped at what it is still owed, a week's shortfall carries to the next, and when the week's emissions do not cover everything owed it is cut pro rata like everyone else. A hotkey that is also an entity miner counts the emission it receives against its subaccounts' payout and its shares in proportion to what each is owed. Shares are paid only while the PEM is active and registered on the subnet: a closed or blacklisted PEM's shares stay with its traders (a lifted blacklist is owed the weeks it missed again), and one that is not registered is owed them until it is.
 
+A PEM reads the traders that named it as their referral with `GET /entity/<pem_hotkey>/traders`, and its shares by week and trader with `GET /entity/<pem_hotkey>/splits` ([validator_rest_server.md](validator_rest_server.md#get-a-pems-traders)), with its own API key or hotkey signature.
+
 **Not yet in place:** a PEM's validator API key (`vanta entity apikey`, tier 200) can read every miner's data, not only its own traders'.
 
 ## Collateral Requirements

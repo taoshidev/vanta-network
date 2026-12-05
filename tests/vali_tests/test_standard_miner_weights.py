@@ -3,6 +3,7 @@ The weights of standard miners: the buckets the weight calculator lists them in,
 owed when emissions cover everyone (paid out over the week, whatever the projection got wrong on the way), the same
 pro rata cut as everyone when they do not, and no dust anywhere.
 """
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -169,6 +170,7 @@ class TestAWeekOfWeights(TestBase):
         c = object.__new__(WeightCalculatorManager)
         c.is_mainnet = True
         c._last_verbose_ms = 0
+        c._results_lock = threading.Lock()
         c._debt_ledger_client = MagicMock()
         c._position_client = MagicMock()
         c._perf_ledger_client = MagicMock()

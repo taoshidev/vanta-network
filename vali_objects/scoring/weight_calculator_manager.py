@@ -139,6 +139,9 @@ class WeightCalculatorManager(CacheController):
         # Store results for external access
         self.checkpoint_results: List[Tuple[str, float]] = []
         self.transformed_list: List[Tuple[int, float]] = []
+        # The PEM shares of the latest weight setting, by source: {pem: {week_start_ms: {trader: {...}}}}
+        self.pem_splits: dict = {}
+        self.pem_splits_computed_ms: int | None = None
         self._results_lock = threading.Lock()
 
         logger.info("[WC_MANAGER] WeightCalculatorManager initialized")
@@ -467,12 +470,14 @@ class WeightCalculatorManager(CacheController):
         entity_hotkeys = self._challengeperiod_client.get_hotkeys_by_bucket(MinerBucket.ENTITY)
         standard_settlements = {hotkey: payouts for hotkey, payouts in miner_required_payout_settlements.items()
                                 if hotkey in standard_miners}
-        pem_shares = {}
+        pem_shares, pem_splits = {}, {}
         if referrals or any(order.relay_hotkey for payouts in standard_settlements.values()
                             for payout in payouts for order in payout.orders):
             split_settlements, pem_shares = DebtBasedScoring.split_pem_shares(
-                standard_settlements, referrals, self._entity_client.get_active_pem_takes())
+                standard_settlements, referrals, self._entity_client.get_active_pem_takes(), breakdown=pem_splits)
             miner_required_payout_settlements = {**miner_required_payout_settlements, **split_settlements}
+        with self._results_lock:
+            self.pem_splits, self.pem_splits_computed_ms = pem_splits, current_time_ms
         last_closed_week_ms = prev_target_end_ms - MS_IN_WEEK
         pem_share_keys = {}
         for pem, shares in pem_shares.items():
@@ -789,6 +794,26 @@ class WeightCalculatorManager(CacheController):
                 logger.error(f"Miner {miner} not found in the metagraph.")
 
         return checkpoint_netuid_weights, checkpoint_results
+
+    def get_pem_splits(self, pem_hotkey: str, from_week_ms: int | None = None, to_week_ms: int | None = None) -> dict:
+        """A PEM's referral and terminal shares as the latest weight setting computed them (recomputed every run, so
+        a week's figures change while its payouts do, and are absent while the PEM is closed or blacklisted), for the
+        weeks starting from from_week_ms through to_week_ms, newest first, each with its traders."""
+        with self._results_lock:
+            by_week = self.pem_splits.get(pem_hotkey, {})
+            computed_ms = self.pem_splits_computed_ms
+        weeks = []
+        for week_start_ms in sorted(by_week, reverse=True):
+            if (from_week_ms is not None and week_start_ms < from_week_ms) or (
+                    to_week_ms is not None and week_start_ms > to_week_ms):
+                continue
+            traders = [{"hotkey": trader, **figures} for trader, figures in sorted(by_week[week_start_ms].items())]
+            referral_usd = sum(trader["referral_usd"] for trader in traders)
+            terminal_usd = sum(trader["terminal_usd"] for trader in traders)
+            weeks.append({"week_start_ms": week_start_ms, "week_end_ms": week_start_ms + MS_IN_WEEK,
+                          "referral_usd": referral_usd, "terminal_usd": terminal_usd,
+                          "total_usd": referral_usd + terminal_usd, "traders": traders})
+        return {"computed_ms": computed_ms, "weeks": weeks}
 
     def _send_weight_request(self, transformed_list: List[Tuple[int, float]]):
         """
