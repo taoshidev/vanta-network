@@ -1332,6 +1332,46 @@ Hotkeys whose registration fee is waived, for the roles listed, so pre-vetted af
 
 Errors: 400 for an invalid entry or a request to a validator other than the mothership, 401 without a valid API key, 403 below tier 500.
 
+### Entity Blacklist (admin)
+
+Blacklisted permissionless entity miners. A blacklisted PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, its referral and terminal shares stay with its traders, and, if it holds no other role, its entity slot is free. Lifting the blacklist restores all of that, including the shares of the weeks it was blacklisted, which are owed to it again. Kept on the entity's record (`pem_blacklisted_at_ms`) and broadcast by the mothership to the other validators, so a lifted blacklist reaches them too. All three endpoints require **tier 500** access and change it only on the mothership.
+
+`GET /admin/entity-blacklist`
+
+```json
+{
+  "status": "success",
+  "blacklist": {
+    "5GhDr3xy...abc": {"blacklisted_at_ms": 1795000000000}
+  }
+}
+```
+
+`POST /admin/entity-blacklist` with `{"hotkey": "5GhDr3xy...abc"}` blacklists a permissionless entity miner.
+
+`DELETE /admin/entity-blacklist/<hotkey>` lifts its blacklist (404 if it is not blacklisted). It is refused while every entity slot is taken by others, since the PEM would take one again.
+
+Errors: 400 for a hotkey that is not a permissionless entity miner, one already blacklisted, or a request to a validator other than the mothership; 401 without a valid API key; 403 below tier 500.
+
+### Close Permissionless Entity Miner
+
+`POST /entity/close`
+
+Closes a permissionless entity miner at its own request, for good: validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares stay with its traders. Its role and record stay; if it holds no other role its entity slot is freed. An entity miner role it also holds, and its subaccounts, are not affected. Processed by the mothership and broadcast to the other validators.
+
+```json
+{
+  "entity_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
+  "entity_hotkey": "5GhDr3xy...abc",
+  "network": "finney",
+  "nonce": "a-single-use-string",
+  "timestamp": 1795000000000,
+  "signature": "<coldkey_signature>"
+}
+```
+
+The signature is the entity coldkey's, hex, over the sorted JSON of `close_pem` (`true`), `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp`. `close_pem` is signed but not sent, so the signature verifies on no other endpoint. `network` must be this validator's (`finney` or `test`), and the nonce and timestamp make the request single use. Errors: 400 for another network, a hotkey that is not a permissionless entity miner or one already closed; 401 for a bad signature or a spent nonce; 403 when the coldkey does not own the hotkey.
+
 ### Request Entity API Key
 
 `POST /request-api-key`

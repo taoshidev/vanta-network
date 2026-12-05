@@ -195,7 +195,13 @@ vanta entity apikey [OPTIONS]
 ```
 Request or retrieve the API key your entity miner uses to connect to validators.
 
-All entity commands accept `--wallet-name`, `--wallet-path`, `--hotkey` and `--network` as above. `register` and `create-subaccount` also accept `--prompt/--no-prompt`.
+#### Close Permissionless Entity Miner
+```bash
+vanta entity close [OPTIONS]
+```
+Close your permissionless entity miner for good: validators refuse the orders it relays, traders can no longer name it as their referral, and its referral and terminal shares stay with its traders. Signed by your coldkey for `--network`. An entity miner role the hotkey also holds, and its subaccounts, are not affected.
+
+All entity commands accept `--wallet-name`, `--wallet-path`, `--hotkey` and `--network` as above. `register`, `create-subaccount` and `close` also accept `--prompt/--no-prompt`.
 
 ## License
 The MIT License (MIT)

@@ -17,7 +17,7 @@ An entity can also register as a **permissionless entity miner** (PEM): a venue 
 5. New subaccounts enter a **challenge period** with stricter thresholds; HL-linked subaccounts also trade at reduced leverage during it (see [Challenge Period](#challenge-period--subaccount-lifecycle)).
 6. Entity hotkeys **cannot place orders**. Orders must be submitted using the subaccount's synthetic hotkey.
 7. Subaccounts follow the same trading rules as regular miners: uni-directional positions, leverage limits, market hours and per-session order types ([Market Hours and Order Types](miner.md#market-hours-and-order-types)), rate limits, etc.
-8. A maximum of **100 entities** can be registered on the network at any time, counted by hotkey: an entity holding both roles counts once.
+8. A maximum of **100 entities** can be registered on the network at any time, counted by hotkey: an entity holding both roles counts once, and a permissionless entity miner holding no other role that has closed or been blacklisted does not count.
 9. Each entity supports multiple subaccounts.
 10. **CRITICAL**: Never reuse synthetic hotkeys from eliminated subaccounts. Eliminated synthetic hotkeys are permanently blacklisted.
 11. Subaccounts are eliminated for inactivity: a subaccount in any trading bucket — `SUBACCOUNT_CHALLENGE`, `SUBACCOUNT_FUNDED`, `SUBACCOUNT_ALPHA`, or any pro bucket — that goes **60 days** without submitting a single order is eliminated with reason `INACTIVE`, the same rule applied to regular miners. This does not apply to the entity hotkey itself, which never submits orders.
@@ -64,6 +64,13 @@ These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_
 3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
 
 Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The profit share is meant to apply only to a position opened and closed through the same PEM.
+
+### Closing and the blacklist
+
+- A PEM closes itself for good with `vanta entity close` (`POST /entity/close`, signed by its coldkey). An admin may also **blacklist** it (`POST /admin/entity-blacklist`), and lift the blacklist later.
+- While closed or blacklisted, a PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares stay with its traders. A PEM holding no other role frees its entity slot.
+- A lifted blacklist restores all of that, including the shares of the weeks it was blacklisted. A close is never undone.
+- An entity miner role the hotkey also holds, and its subaccounts, are not affected.
 
 **Not yet in place:** the profit share is recorded but not yet paid; the PEM's emissions are its entity dust weight. A PEM's validator API key (`vanta entity apikey`, tier 200) can read every miner's data, not only its own traders'.
 

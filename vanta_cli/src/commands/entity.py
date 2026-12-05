@@ -472,3 +472,66 @@ def apikey(
     except Exception as e:
         console.print(f"[red]Error requesting API key: {e}[/red]")
         return False
+
+
+def close_request(coldkey, hotkey_ss58: str, network: str) -> dict:
+    """The signed request that closes a permissionless entity miner. close_pem is signed but not sent, so the
+    signature verifies on no other endpoint; network, nonce and timestamp make it single use on one network."""
+    close_data = {
+        "close_pem": True,
+        "entity_coldkey": coldkey.ss58_address,
+        "entity_hotkey": hotkey_ss58,
+        "network": signed_network(network),
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+    }
+    signature = coldkey.sign(json.dumps(close_data, sort_keys=True).encode("utf-8")).hex()
+    payload = {key: value for key, value in close_data.items() if key != "close_pem"}
+    return {**payload, "signature": signature}
+
+
+@app.command("close", rich_help_panel="Entity Management")
+def close(
+    wallet_name: WalletName = None,
+    wallet_path: WalletPath = None,
+    wallet_hotkey: WalletHotkey = None,
+    network: Network = "finney",
+    prompt: PromptFlag = True,
+):
+    """
+    Close your permissionless entity miner for good: it stops relaying orders, takes no new referrals and is paid no
+    further referral or terminal shares
+    """
+    wallet = wallet_ask(wallet_name, wallet_path, wallet_hotkey)
+    base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
+
+    console.print("[yellow]Closing is permanent. Validators will refuse the orders this entity relays, traders can no "
+                  "longer name it as their referral, and its referral and terminal shares stay with its traders from "
+                  "the next payout week on. The entity miner role, if it holds one, and its subaccounts are not "
+                  "affected.[/yellow]")
+    password = getpass.getpass(prompt="Enter your wallet password: ")
+    try:
+        coldkey = wallet.get_coldkey(password=password)
+        hotkey = wallet.hotkey
+    except Exception as e:
+        console.print(f"[red]Failed to unlock wallet: {e}[/red]")
+        return False
+
+    if prompt and not typer.confirm(f"Close the permissionless entity miner {hotkey.ss58_address} for good?"):
+        console.print("[yellow]Close cancelled[/yellow]")
+        return False
+
+    try:
+        response = make_api_request("/entity/close", close_request(coldkey, hotkey.ss58_address, network),
+                                    base_url=base_url)
+        if response is None:
+            console.print("[red]Close failed - no response from validator[/red]")
+            return False
+        if response.get("status") == "success":
+            console.print(f"[green]✅ {response.get('message')}[/green]")
+            return True
+        console.print(f"[red]Close failed: {response.get('error') or 'Unknown error occurred'}[/red]")
+        return False
+    except Exception as e:
+        console.print(f"[red]Error closing the permissionless entity miner: {e}[/red]")
+        return False
