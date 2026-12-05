@@ -88,7 +88,7 @@ A PEM is paid its shares as emission to its own hotkey, the way a standard accou
 
 A PEM reads the traders that named it as their referral with `GET /entity/<pem_hotkey>/traders`, and its shares by week and trader with `GET /entity/<pem_hotkey>/splits` ([validator_rest_server.md](validator_rest_server.md#get-a-pems-traders)), with its own API key or hotkey signature.
 
-**Not yet in place:** a PEM's validator API key (`vanta entity apikey`, tier 200) can read every miner's data, not only its own traders'.
+**Reading traders' data.** On the endpoints that return one hotkey's data (`/miner/<hotkey>`, `/miner-positions/<hotkey>`, the ledgers, `/orders/<hotkey>`, ...), a PEM's validator API key (`vanta entity apikey`, tier 200) or its hotkey's signature reads the PEM itself and its traders: every account that named it as its referral, and every hotkey with an order it relayed ([validator_rest_server.md](validator_rest_server.md#reading-one-hotkeys-data)). Any other hotkey answers `403`. The bulk endpoints (`/miner-positions`, `/validator-checkpoint`, `/statistics`, ...) are not scoped: the key reads them at its tier, every miner included.
 
 ## Collateral Requirements
 
