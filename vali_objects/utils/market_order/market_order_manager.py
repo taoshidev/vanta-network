@@ -19,7 +19,7 @@ from vali_objects.trade_pair import TradePair
 from vali_objects.utils.leverage_utils import get_max_order_size
 from vali_objects.vali_dataclasses.order import Order
 from vali_objects.enums.order_source_enum import OrderSource
-from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_sizes
+from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_sizes, validate_sltp_against_price
 from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
 from vali_objects.position_management.position_manager_client import PositionManagerClient
@@ -86,6 +86,7 @@ class MarketOrderManager():
         is_hl_taker: bool | None = None,
         now_ms: int | None = None,
         enforce_cooldown: bool = True,
+        bracket_orders: list[dict] | None = None,  # a limit order's brackets, checked against the fill price
     ) -> tuple[Order, Position] | None:
         _start = TimeUtil.now_in_millis()
         now_ms = now_ms or _start
@@ -176,7 +177,7 @@ class MarketOrderManager():
                 execution_type, order_type, order_size,
                 order_uuid, now_ms, price_sources, order_src,
                 fill_price, usd_base_rate, quote_usd_rate,
-                slippage, is_hl_taker, trigger_price,
+                slippage, is_hl_taker, trigger_price, bracket_orders,
             )
             logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} completed in {TimeUtil.now_in_millis() - _start}ms")
             return OrderExecution(order, position, binding_cap)
@@ -234,6 +235,7 @@ class MarketOrderManager():
         slippage: float | None = None,
         is_hl_taker: bool | None = None,
         trigger_price: float | None = None,
+        bracket_orders: list[dict] | None = None,
     ) -> Order:
         """Build and execute an order. Caller must hold the position lock."""
         trade_pair = position.trade_pair
@@ -338,6 +340,17 @@ class MarketOrderManager():
                 slippage = 0
 
         order.slippage = slippage
+
+        # Refuse the fill rather than open a position whose stop loss or take profit is already crossed
+        if bracket_orders and order_type != OrderType.FLAT:
+            for i, bracket in enumerate(bracket_orders):
+                stop_loss, take_profit = bracket.get('stop_loss'), bracket.get('take_profit')
+                validate_sltp_against_price(
+                    order_type,
+                    float(stop_loss) if stop_loss is not None else None,
+                    float(take_profit) if take_profit is not None else None,
+                    order.price, f"{order_uuid}-bracket-{i}",
+                )
 
         logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} slippage={order.slippage:.6g}")
 

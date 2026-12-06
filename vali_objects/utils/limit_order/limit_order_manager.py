@@ -15,6 +15,7 @@ from vali_objects.utils.limit_order.order_trigger import (
     build_limit_price_sources,
     evaluate_order_trigger,
 )
+from vali_objects.utils.limit_order.order_utils import validate_sltp_against_price
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_config import ValiConfig, TradePair, RPCConnectionMode
 from vali_objects.vali_dataclasses.order import Order
@@ -158,51 +159,6 @@ class LimitOrderManager(CacheController):
 
     # ==================== Validation Helper Methods ====================
 
-    def _validate_sltp_against_price(self, order_type, stop_loss, take_profit, reference_price, order_uuid=None):
-        """
-        Validate stop loss and take profit values against a reference price.
-
-        Args:
-            order_type: OrderType.LONG or OrderType.SHORT
-            stop_loss: Stop loss price (or None)
-            take_profit: Take profit price (or None)
-            reference_price: The price to validate against (fill price or limit price)
-            order_uuid: Optional order UUID for error messages
-
-        Raises:
-            SignalException: If validation fails
-        """
-        order_id = f"[{order_uuid}]" if order_uuid else ""
-
-        if order_type == OrderType.LONG:
-            # For LONG: SL must be below reference, TP must be above reference
-            if stop_loss is not None and stop_loss >= reference_price:
-                raise SignalException(
-                    f"Invalid LONG bracket order {order_id}: "
-                    f"stop_loss ({stop_loss}) must be < reference_price ({reference_price})"
-                )
-            if take_profit is not None and take_profit <= reference_price:
-                raise SignalException(
-                    f"Invalid LONG bracket order {order_id}: "
-                    f"take_profit ({take_profit}) must be > reference_price ({reference_price})"
-                )
-        elif order_type == OrderType.SHORT:
-            # For SHORT: SL must be above reference, TP must be below reference
-            if stop_loss is not None and stop_loss <= reference_price:
-                raise SignalException(
-                    f"Invalid SHORT bracket order {order_id}: "
-                    f"stop_loss ({stop_loss}) must be > reference_price ({reference_price})"
-                )
-            if take_profit is not None and take_profit >= reference_price:
-                raise SignalException(
-                    f"Invalid SHORT bracket order {order_id}: "
-                    f"take_profit ({take_profit}) must be < reference_price ({reference_price})"
-                )
-        else:
-            raise SignalException(
-                f"Invalid order type for bracket order {order_id}: {order_type}. Must be LONG or SHORT"
-            )
-
     def _validate_bracket_order(self, order, open_position, reference_price=None):
         """
         Validate a BRACKET order and apply position-derived values.
@@ -231,7 +187,7 @@ class LimitOrderManager(CacheController):
 
         # Validate SL/TP against reference price if provided
         if reference_price is not None:
-            self._validate_sltp_against_price(
+            validate_sltp_against_price(
                 order.order_type, order.stop_loss, order.take_profit, reference_price, order.order_uuid
             )
 
@@ -272,12 +228,12 @@ class LimitOrderManager(CacheController):
 
                 # Skip SL vs limit_price validation when trailing_stop is set (SL computed at fill time)
                 if not has_trailing:
-                    self._validate_sltp_against_price(
+                    validate_sltp_against_price(
                         order.order_type, stop_loss, take_profit, order.limit_price, f"{order.order_uuid}-bracket-{i}"
                     )
                 else:
                     # For trailing entries, only validate take_profit against limit price
-                    self._validate_sltp_against_price(
+                    validate_sltp_against_price(
                         order.order_type, None, take_profit, order.limit_price, f"{order.order_uuid}-bracket-{i}"
                     )
 
@@ -1275,6 +1231,7 @@ class LimitOrderManager(CacheController):
                 slippage=slippage,
                 is_hl_taker=is_taker,
                 enforce_cooldown=is_market_order,
+                bracket_orders=order.bracket_orders if order.execution_type == ExecutionType.LIMIT else None,
             )
 
             if not result:
@@ -1416,7 +1373,7 @@ class LimitOrderManager(CacheController):
 
             has_trailing = trailing_percent is not None or trailing_value is not None
 
-            self._validate_sltp_against_price(
+            validate_sltp_against_price(
                 parent_order.order_type, stop_loss, take_profit,
                 fill_price, bracket_uuid
             )

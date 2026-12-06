@@ -917,6 +917,34 @@ class TestLimitOrderIntegration(TestBase):
         self.assertEqual(bracket_order['take_profit'], 48000.0)
         self.assertEqual(bracket_order['src'], OrderSource.BRACKET_UNFILLED)
 
+    def test_limit_order_filling_past_its_stop_loss_is_cancelled_unfilled(self):
+        """A SHORT limit at 51000 with SL 51500 that would fill at 52000 is cancelled, not opened without its stop."""
+        self.create_test_position(order_type=OrderType.SHORT, leverage=-0.4)
+        position_before = self.position_client.get_open_position_for_trade_pair(
+            self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR.trade_pair_id
+        )
+
+        limit_order = self.create_limit_order(
+            order_type=OrderType.SHORT,
+            limit_price=51000.0,
+            leverage=-0.2,
+            stop_loss=51500.0,
+        )
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, None)
+        self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, limit_order)
+
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(52000.0, bid=52000.0, ask=52000.0))
+        self.set_market_open(is_open=True)
+        self.limit_order_client.check_and_fill_limit_orders()
+
+        position_after = self.position_client.get_open_position_for_trade_pair(
+            self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR.trade_pair_id
+        )
+        self.assertEqual(len(position_after.orders), len(position_before.orders))
+        self.assertEqual(self.limit_order_client.get_limit_orders_for_trade_pair(
+            self.DEFAULT_TRADE_PAIR.trade_pair_id
+        ).get(self.DEFAULT_MINER_HOTKEY, []), [])
+
 
     # ============================================================================
     # Pre-market / after-hours / night session: LIMIT orders fill on Nasdaq Basic round-lot trades
