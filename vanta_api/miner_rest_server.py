@@ -260,8 +260,13 @@ class MinerRestServer(BaseRestServer):
             processed_dir = MinerConfig.get_miner_processed_signals_dir()
             failed_dir = MinerConfig.get_miner_failed_signals_dir()
 
+            try:
+                processed_file = ValiBkpUtils.join_file(processed_dir, order_uuid)
+                failed_file = ValiBkpUtils.join_file(failed_dir, order_uuid)
+            except ValueError as e:
+                return jsonify({'error': str(e)}), 400
+
             # Check processed_signals/
-            processed_file = os.path.join(processed_dir, order_uuid)
             if os.path.exists(processed_file):
                 signal_data = ValiBkpUtils.get_file(processed_file)
                 return jsonify({
@@ -271,7 +276,6 @@ class MinerRestServer(BaseRestServer):
                 }), 200
 
             # Check failed_signals/
-            failed_file = os.path.join(failed_dir, order_uuid)
             if os.path.exists(failed_file):
                 signal_data = ValiBkpUtils.get_file(failed_file)
                 return jsonify({

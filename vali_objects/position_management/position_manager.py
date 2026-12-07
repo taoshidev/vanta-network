@@ -1113,8 +1113,12 @@ class PositionManager:
                 order_status=OrderStatus.CLOSED,
                 running_unit_tests=self.running_unit_tests
             )
-            closed_file_path = closed_dir + position.position_uuid
-            if os.path.exists(closed_file_path):
+            try:
+                closed_file_path = ValiBkpUtils.join_file(closed_dir, position.position_uuid)
+            except ValueError as e:
+                closed_file_path = None
+                logger.error(f"Closed-dir copy not checked for {position.miner_hotkey}: {e}")
+            if closed_file_path and os.path.exists(closed_file_path):
                 self.delete_position(position.miner_hotkey, position.position_uuid)
 
         # 2. Validate if needed (only for open positions)
@@ -1145,7 +1149,7 @@ class PositionManager:
                     order_status=order_status,
                     running_unit_tests=self.running_unit_tests
                 )
-                file_path = miner_dir + position.position_uuid
+                file_path = ValiBkpUtils.join_file(miner_dir, position.position_uuid)
                 if os.path.exists(file_path):
                     os.remove(file_path)
                     logger.info(f"Deleted position from disk: {file_path}")
@@ -1753,7 +1757,7 @@ class PositionManager:
                 order_status=OrderStatus.OPEN if position.is_open_position else OrderStatus.CLOSED,
                 running_unit_tests=self.running_unit_tests
             )
-            ValiBkpUtils.write_file(miner_dir + position.position_uuid, position)
+            ValiBkpUtils.write_file(ValiBkpUtils.join_file(miner_dir, position.position_uuid), position)
             logger.debug(f"Wrote position {position.position_uuid} for {position.miner_hotkey} to disk")
 
         except Exception as e:
