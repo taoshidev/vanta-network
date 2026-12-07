@@ -660,7 +660,7 @@ class Validator(ValidatorBase):
             return synapse
 
         try:
-            Signal.validate_order_uuids(order_uuid, signal)
+            Signal.validate_intake(order_uuid, signal)
         except ValueError as e:
             synapse.successfully_processed = False
             synapse.should_retry = False

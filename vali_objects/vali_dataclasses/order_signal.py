@@ -9,6 +9,14 @@ from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.enums.order_type_enum import OrderType, StopCondition
 from pydantic import BaseModel, model_validator, field_validator
 
+# Fields of a trailing_stop dict and of a bracket_orders entry. Any other field is dropped.
+TRAILING_STOP_FIELDS = frozenset({'trailing_percent', 'trailing_value'})
+BRACKET_ORDER_PRICE_SIZE_FIELDS = frozenset({
+    'stop_loss', 'take_profit', 'trailing_percent', 'trailing_value', 'leverage', 'value', 'quantity', 'bracket_pct',
+})
+BRACKET_ORDER_FIELDS = BRACKET_ORDER_PRICE_SIZE_FIELDS | {'order_uuid'}
+
+
 class Signal(BaseModel):
     trade_pair: Optional[TradePair] = None
     order_type: Optional[OrderType] = None
@@ -37,15 +45,26 @@ class Signal(BaseModel):
         return v
 
     @staticmethod
-    def validate_order_uuids(order_uuid: str | None, signal: "Signal") -> None:
+    def validate_intake(order_uuid: str | None, signal: "Signal") -> None:
         """
-        Enforce the order uuid format (ValiConfig.ORDER_UUID_PATTERN) on an incoming order: its uuid, each
-        item of a FLAT_ALL / LIMIT_CANCEL comma-separated list, and each bracket order uuid. An empty uuid
-        is fine (the validator generates one).
+        Intake checks on an incoming order:
+        - the order uuid format (ValiConfig.ORDER_UUID_PATTERN) on its uuid, each item of a FLAT_ALL /
+          LIMIT_CANCEL comma-separated list, and each bracket order uuid. An empty uuid is fine (the
+          validator generates one);
+        - the trailing_stop and bracket_orders values are numbers (or null).
 
         Called at intake only, not from a model validator: Order subclasses Signal, and stored orders
         must still load. Raises ValueError.
         """
+        numeric = [(f"trailing_stop.{k}", v) for k, v in (signal.trailing_stop or {}).items()]
+        for i, bracket in enumerate(signal.bracket_orders or []):
+            if not isinstance(bracket, dict):
+                raise ValueError(f"bracket_orders[{i}] must be an object")
+            numeric += [(f"bracket_orders[{i}].{k}", bracket.get(k)) for k in BRACKET_ORDER_PRICE_SIZE_FIELDS]
+        for name, v in numeric:
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
+                raise ValueError(f"{name} must be a number, got {v!r}")
+
         if signal.execution_type in (ExecutionType.FLAT_ALL, ExecutionType.LIMIT_CANCEL):
             uuids = [u.strip() for u in order_uuid.split(',') if u.strip()] if order_uuid else []
         else:
@@ -123,6 +142,23 @@ class Signal(BaseModel):
             if val <= 0:
                 raise ValueError(f"trailing_value must be greater than 0, got {val}")
 
+        return values
+
+    @model_validator(mode='before')
+    @classmethod
+    def drop_unknown_bracket_fields(cls, values):
+        """Keep only TRAILING_STOP_FIELDS in trailing_stop and BRACKET_ORDER_FIELDS in each bracket_orders entry."""
+        if not isinstance(values, dict):
+            return values
+        trailing_stop = values.get('trailing_stop')
+        if isinstance(trailing_stop, dict):
+            values['trailing_stop'] = {k: v for k, v in trailing_stop.items() if k in TRAILING_STOP_FIELDS}
+        bracket_orders = values.get('bracket_orders')
+        if isinstance(bracket_orders, list):
+            values['bracket_orders'] = [
+                {k: v for k, v in b.items() if k in BRACKET_ORDER_FIELDS} if isinstance(b, dict) else b
+                for b in bracket_orders
+            ]
         return values
 
     @model_validator(mode='before')

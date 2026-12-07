@@ -94,6 +94,7 @@ class TestAPIKeyFormatOnly(unittest.TestCase):
             {"alice": {"key": "key-a", "tier": True}},
             {"alice": {"key": "", "tier": 100}},
             {"alice": {"key": 5, "tier": 100}},
+            {"a": [1, 2], "b": "x", "c": None, "d": {"key": "k-d", "tier": 500}},
         ]
         for bad in bad_files:
             with self.subTest(bad=bad), tempfile.TemporaryDirectory() as d:
@@ -105,6 +106,8 @@ class TestAPIKeyFormatOnly(unittest.TestCase):
                 for value in bad.values():
                     if isinstance(value, str):
                         self.assertFalse(mixin.is_valid_api_key(value))
+                    if isinstance(value, dict) and value.get("key") not in ("key-a", "key-b") and isinstance(value.get("key"), str):
+                        self.assertFalse(mixin.is_valid_api_key(value["key"]))
 
     def test_a_valid_file_after_an_invalid_one_loads(self):
         with tempfile.TemporaryDirectory() as d:

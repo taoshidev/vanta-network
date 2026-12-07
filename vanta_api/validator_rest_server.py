@@ -1947,7 +1947,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 bracket_orders=data.get('bracket_orders'),
             )
             try:
-                Signal.validate_order_uuids(data.get('order_uuid'), signal_obj)
+                Signal.validate_intake(data.get('order_uuid'), signal_obj)
             except ValueError as e:
                 return jsonify({'error': str(e)}), 400
 

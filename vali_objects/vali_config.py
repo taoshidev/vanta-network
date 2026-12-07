@@ -360,7 +360,7 @@ class ValiConfig:
     # longest real apply (lock wait + RPC self-heal cycles + price fetches).
     ORDER_UUID_CLAIM_TTL_MS = 300_000  # 5 minutes
     # Format of an incoming order uuid (each item of a FLAT_ALL / LIMIT_CANCEL list, and each bracket
-    # order uuid), enforced at intake by Signal.validate_order_uuids.
+    # order uuid), enforced at intake by Signal.validate_intake.
     ORDER_UUID_PATTERN = r"^[A-Za-z0-9_\-:.]{1,128}$"
     # Lease on the cross-process sync gate (sync_waiting on CommonDataServer): the sync side
     # (core) renews it via a heartbeat while its sync runs; if core is hard-killed mid-sync the

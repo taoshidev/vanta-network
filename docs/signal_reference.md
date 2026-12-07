@@ -480,6 +480,7 @@ At least one price field (`stop_loss`, `take_profit`, `trailing_percent`, or `tr
 
 - `order_uuid` is auto-generated if not provided. Providing your own UUID enables later cancellation by UUID.
 - A client-provided `order_uuid` must be 1–128 characters from `A-Z a-z 0-9 _ - : .` (not `.` or `..`); otherwise the order is rejected and not retried. The same applies to each UUID of a comma-separated FLAT_ALL / LIMIT_CANCEL list and to each `order_uuid` set in `bracket_orders`.
+- `trailing_stop` keeps only `trailing_percent` / `trailing_value`, and each `bracket_orders` entry only `stop_loss`, `take_profit`, `trailing_percent`, `trailing_value`, `leverage`, `value`, `quantity`, `bracket_pct` and `order_uuid`; other fields are dropped. Their price and size values must be numbers (or null).
 - `FLAT` order type on MARKET closes the position without specifying size — it closes the full open position.
 - MARKET orders (including FLAT) are rejected when the trade pair's market is closed, and for equities during the night session, pre-market and after-hours. FLAT_ALL skips positions whose market is closed or in the night session/pre-market/after-hours, and closes the rest.
 - Bracket orders created from a market/limit fill use the parent order's UUID as a prefix: `{parent_uuid}-bracket-{i}`.

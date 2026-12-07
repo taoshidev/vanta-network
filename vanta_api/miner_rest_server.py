@@ -196,7 +196,7 @@ class MinerRestServer(BaseRestServer):
                 bracket_orders=signal_data.get('bracket_orders')
             )
 
-            Signal.validate_order_uuids(order_uuid, signal)
+            Signal.validate_intake(order_uuid, signal)
 
             logger.debug(f"Signal validation passed for order {order_uuid}: {signal}")
 
