@@ -669,6 +669,94 @@ class TestLimitOrderIntegration(TestBase):
         )
         self.assertEqual(len(position.orders), 1, "Position should have only initial order")
 
+    def create_bracket_order(self, stop_loss=None, take_profit=None, order_uuid="bracket_test"):
+        return Order(
+            trade_pair=self.DEFAULT_TRADE_PAIR,
+            order_uuid=order_uuid,
+            processed_ms=TimeUtil.now_in_millis(),
+            price=0.0,
+            order_type=OrderType.FLAT,
+            execution_type=ExecutionType.BRACKET,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+            bracket_pct=1.0,
+            src=OrderSource.BRACKET_UNFILLED
+        )
+
+    def fill_brackets_at(self, price):
+        self.limit_order_client.set_last_fill_time(self.DEFAULT_TRADE_PAIR.trade_pair_id, self.DEFAULT_MINER_HOTKEY, 0)
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(price, bid=price, ask=price))
+        self.set_market_open(is_open=True)
+        self.limit_order_client.check_and_fill_limit_orders(call_id=TimeUtil.now_in_millis())
+        closed = [p for p in self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)
+                  if p.is_closed_position]
+        self.assertEqual(len(closed), 1, "Bracket fill should close the position")
+        return closed[0].orders[-1]
+
+    def test_bracket_crossed_at_last_price_rejected_when_market_closed(self):
+        """A stop above the last price on a LONG cannot be placed while the market is closed and fill at the open"""
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(50000.0))
+        self.set_market_open(is_open=False)
+
+        with self.assertRaisesRegex(Exception, r"Invalid LONG bracket order .*stop_loss \(75000.0\) must be < reference_price \(50000.0\)"):
+            self.limit_order_client.process_limit_order(
+                self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(stop_loss=75000.0)
+            )
+
+    def test_bracket_rejected_without_any_price_when_market_closed(self):
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, None)
+        self.set_market_open(is_open=False)
+
+        with self.assertRaisesRegex(Exception, "no price to check the stop loss"):
+            self.limit_order_client.process_limit_order(
+                self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(stop_loss=45000.0)
+            )
+
+    def test_bracket_valid_at_last_price_accepted_when_market_closed(self):
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(50000.0))
+        self.set_market_open(is_open=False)
+
+        self.limit_order_client.process_limit_order(
+            self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(stop_loss=45000.0, take_profit=55000.0)
+        )
+
+        orders = self.limit_order_client.get_limit_orders_for_trade_pair(
+            self.DEFAULT_TRADE_PAIR.trade_pair_id
+        ).get(self.DEFAULT_MINER_HOTKEY, [])
+        self.assertEqual(len(orders), 1)
+        self.assertEqual(orders[0]['src'], OrderSource.BRACKET_UNFILLED)
+        self.assertEqual(orders[0]['order_type'], OrderType.LONG.value)  # FLAT on submission, set to the position's side
+
+    def test_stop_loss_gapped_through_fills_at_market_not_stop(self):
+        """A LONG stop at 45000 with the market opening at 40000 sells at 40000 or worse, not at 45000"""
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(50000.0))
+        self.set_market_open(is_open=False)
+        self.limit_order_client.process_limit_order(
+            self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(stop_loss=45000.0)
+        )
+
+        fill = self.fill_brackets_at(40000.0)
+
+        self.assertEqual(fill.src, OrderSource.BRACKET_FILLED)
+        self.assertLessEqual(fill.price, 40000.0)
+
+    def test_take_profit_still_fills_at_take_profit_or_better(self):
+        self.create_test_position(order_type=OrderType.LONG, leverage=0.3)
+        self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(50000.0))
+        self.set_market_open(is_open=False)
+        self.limit_order_client.process_limit_order(
+            self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(take_profit=55000.0)
+        )
+
+        fill = self.fill_brackets_at(60000.0)
+
+        self.assertEqual(fill.src, OrderSource.BRACKET_FILLED)
+        self.assertGreaterEqual(fill.price, 55000.0)
+
     # ============================================================================
     # Integration Tests: Price Source Logic
     # ============================================================================

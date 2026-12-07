@@ -925,6 +925,33 @@ class TestLimitOrders(TestBase):
         self.assertIsNone(bracket_order.stop_loss)
         self.assertEqual(bracket_order.take_profit, 51000.0)
 
+    def test_market_order_bracket_opposite_to_position_rejected(self):
+        """A SHORT partial close of a LONG cannot attach a stop above the market (it would trigger as a LONG stop)"""
+        self.position_client.save_miner_position(self.create_test_position(position_type=OrderType.LONG))
+        parent_order = self.create_filled_market_order(
+            order_type=OrderType.SHORT, fill_price=50000.0, stop_loss=75000.0
+        )
+
+        with self.assertRaises(Exception):
+            self.limit_order_client.create_sltp_order(self.DEFAULT_MINER_HOTKEY, parent_order)
+
+        orders = self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
+        self.assertEqual([o for o in orders if o.execution_type == ExecutionType.BRACKET], [])
+
+    def test_market_order_bracket_same_side_as_position_created(self):
+        """Brackets on an order in the position's direction are still created"""
+        self.position_client.save_miner_position(self.create_test_position(position_type=OrderType.LONG))
+        parent_order = self.create_filled_market_order(
+            order_type=OrderType.LONG, fill_price=50000.0, stop_loss=49000.0, take_profit=51000.0
+        )
+
+        self.limit_order_client.create_sltp_order(self.DEFAULT_MINER_HOTKEY, parent_order)
+
+        orders = self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
+        bracket_orders = [o for o in orders if o.order_uuid.endswith('-bracket-0')]
+        self.assertEqual(len(bracket_orders), 1)
+        self.assertEqual(bracket_orders[0].order_type, OrderType.LONG)
+
     def test_evaluate_bracket_trigger_price_long_stop_loss(self):
         """Test bracket order trigger for LONG bracket hitting stop loss"""
         # LONG bracket order (same type as parent LONG)
