@@ -84,6 +84,7 @@ python tests/run_vali_testing_suite.py test_positions.py
   - `miner_api_manager.py`, `entity_miner_api_manager.py`, `validator_api_manager.py` - API key and authentication management
   - One-hotkey reads (`/miner/<hotkey>`, `/miner-positions/<hotkey>`, the per-hotkey ledgers, `/statistics/<hotkey>/`, `/challenge-period/<hotkey>`, `/orders/<hotkey>`, `/limit-orders/<hotkey>`, `/entity/<hotkey>`, the subaccount dashboards and limits) go through `ValidatorRestServer._authorize_hotkey_read`: an API key (an admin key, tier `ADMIN_API_TIER` 500, reads everything; below it an entity's key, recognised by its alias being a registered entity hotkey, reads only its entity and subaccounts; any other key reads at its tier) or the hotkey's (or its entity's) signature in `Vanta-Hotkey` / `Vanta-Timestamp` / `Vanta-Signature` over `{METHOD}|{path}|{timestamp}`, within 60s (`HOTKEY_READ_SIGNATURE_WINDOW_MS`); `vanta miner dashboard|positions` signs with the hotkey. Bulk endpoints are not scoped
   - `nonce_manager.py` - Request nonce handling
+  - API keys file (`vanta_api/api_keys.json`): the validator REST and WebSocket servers accept only `{"key": str, "tier": int}` entries (`APIKeyMixin(allow_legacy_api_keys=False)`); a file with any other entry is not loaded and the keys already loaded stay. Miner and entity gateways still accept the legacy bare-string form
 - **`mining/`** - Signal processing pipeline
   - `received_signals/` - Incoming miner signals
   - `processed_signals/` - Validated and processed signals
@@ -115,13 +116,13 @@ The system uses a distributed RPC architecture for inter-process communication:
   - Challenge period and elimination thresholds
 - **`miner_config.py`** - Miner configuration
 - **`requirements.txt`** - Python dependencies (Bittensor 10.3.0, Pydantic 2.10.3, financial APIs)
-- **`meta/meta.json`** - Version management (subnet_version: 8.17.1)
+- **`meta/meta.json`** - Version management (subnet_version: 8.17.4)
 - **`setup.py`** - Package setup (taoshi-prop-net)
 
 ## Trading System Architecture
 
 ### Signal Flow
-1. Miners submit LONG/SHORT/FLAT signals via Vanta API (REST/WebSocket). The miner sends each order to the mothership, found by its hotkey, and to every other validator chosen by chain stake weight (`metagraph_client.get_validator_axons()`, `STAKE_MIN`; on testnet every served axon), the same rule validators broadcast on; the validator permit and validator trust are not consulted, since under Null consensus one UID holds them
+1. Miners submit LONG/SHORT/FLAT signals via Vanta API (REST/WebSocket). A client-provided `order_uuid` (each item of a FLAT_ALL / LIMIT_CANCEL list, each bracket `order_uuid`) must match `ValiConfig.ORDER_UUID_PATTERN` (1–128 of `A-Z a-z 0-9 _ - : .`), checked at intake by `Signal.validate_order_uuids`; position and limit order file names go through `ValiBkpUtils.join_file`, which takes only a single path component. The miner sends each order to the mothership, found by its hotkey, and to every other validator chosen by chain stake weight (`metagraph_client.get_validator_axons()`, `STAKE_MIN`; on testnet every served axon), the same rule validators broadcast on; the validator permit and validator trust are not consulted, since under Null consensus one UID holds them
 2. Validators receive and validate signals through `vanta_api/validator_rest_server.py`
 3. Real-time price validation using multiple data sources (Hyperliquid, Polygon/Massive, Tiingo, Databento). For equities a Nasdaq Basic quote replaces FMV when one is within 8s (`PriceSource.apply_nasdaq_fmv_rule`)
 4. Position tracking via RPC services with leverage limits and slippage modeling
@@ -266,7 +267,7 @@ The `run.sh` script provides production deployment with:
 - `kill_timeout` 10s for `vanta`, `vanta-state`, `vanta-orders`, `vanta-rest` and `vanta-ws` (PM2's default is 1.6s)
 
 ### Version Management
-- Current version: 8.17.1 (in `meta/meta.json`)
+- Current version: 8.17.4 (in `meta/meta.json`)
 - Version checking against GitHub API
 - Automatic pip install and package updates
 - Safe rollback: git pull only if version is newer

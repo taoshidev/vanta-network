@@ -167,7 +167,7 @@ def _migrate_limit_orders(dry_run: bool, running_unit_tests: bool) -> tuple[int,
                             running_unit_tests=running_unit_tests,
                         )
                         os.makedirs(new_dir, exist_ok=True)
-                        ValiBkpUtils.write_file(new_dir + order.order_uuid, order)
+                        ValiBkpUtils.write_file(ValiBkpUtils.join_file(new_dir, order.order_uuid), order)
 
                         os.remove(old_path)
                         migrated += 1

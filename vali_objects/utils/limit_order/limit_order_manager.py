@@ -1374,11 +1374,15 @@ class LimitOrderManager(CacheController):
 
         with self.limit_order_locks.get_lock(miner_hotkey, trade_pair_id):
             unfilled_dir = ValiBkpUtils.get_limit_orders_dir(miner_hotkey, trade_pair_id, "unfilled", self.running_unit_tests)
-            closed_filename = unfilled_dir + order_uuid
+            try:
+                closed_filename = ValiBkpUtils.join_file(unfilled_dir, order_uuid)
+            except ValueError as e:
+                closed_filename = None
+                logger.error(f"Closed unfilled limit order not removed from disk [{miner_hotkey}]: {e}")
 
-            if os.path.exists(closed_filename):
+            if closed_filename and os.path.exists(closed_filename):
                 os.remove(closed_filename)
-            else:
+            elif closed_filename:
                 logger.warning(f"Closed unfilled limit order not found on disk [{order_uuid}]")
 
             order.src = src
@@ -1651,7 +1655,7 @@ class LimitOrderManager(CacheController):
             order_dir = ValiBkpUtils.get_limit_orders_dir(miner_hotkey, trade_pair_id, status, self.running_unit_tests)
             os.makedirs(order_dir, exist_ok=True)
 
-            filepath = order_dir + order.order_uuid
+            filepath = ValiBkpUtils.join_file(order_dir, order.order_uuid)
             ValiBkpUtils.write_file(filepath, order)
         except Exception as e:
             logger.error(f"Error writing limit order to disk: {e}")
@@ -1666,7 +1670,7 @@ class LimitOrderManager(CacheController):
 
             for status in ["unfilled", "cancelled"]:
                 order_dir = ValiBkpUtils.get_limit_orders_dir(miner_hotkey, trade_pair_id, status, self.running_unit_tests)
-                filepath = order_dir + order_uuid
+                filepath = ValiBkpUtils.join_file(order_dir, order_uuid)
 
                 if os.path.exists(filepath):
                     os.remove(filepath)

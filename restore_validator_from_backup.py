@@ -126,7 +126,15 @@ def write_positions(hotkey_to_dashboard: dict, archived: bool) -> tuple[int, int
                 n_skipped += 1
                 continue
             status_dir = "open" if position.is_open_position else "closed"
-            file_path = os.path.join(base_dir, position.trade_pair.trade_pair_id, status_dir, position.position_uuid)
+            try:
+                file_path = ValiBkpUtils.join_file(
+                    os.path.join(base_dir, ValiBkpUtils.check_path_component(position.trade_pair.trade_pair_id), status_dir),
+                    position.position_uuid,
+                )
+            except ValueError as e:
+                logger.warning(f"Skipping position for hotkey {hotkey[-8:]}: {e}")
+                n_skipped += 1
+                continue
             ValiBkpUtils.write_file(file_path, position)
             n_written += 1
     return n_written, n_skipped

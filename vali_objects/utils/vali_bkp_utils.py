@@ -121,11 +121,26 @@ class ValiBkpUtils:
         return ValiConfig.BASE_DIR + f"{suffix}/data/positions_overrides/"
 
     @staticmethod
+    def check_path_component(name) -> str:
+        """Enforce the file/directory name format: a non-empty single path component (no '/', '\\' or NUL,
+        not '.' or '..'). Returns the name; raises ValueError otherwise."""
+        if not isinstance(name, str) or name in ('', '.', '..') or '/' in name or '\\' in name or '\x00' in name:
+            raise ValueError(f"Invalid file name {name!r}")
+        return name
+
+    @staticmethod
+    def join_file(directory: str, name) -> str:
+        """Join a file name onto its directory, enforcing the name format (check_path_component)."""
+        return os.path.join(directory, ValiBkpUtils.check_path_component(name))
+
+    @staticmethod
     def get_miner_all_positions_dir(miner_hotkey, running_unit_tests=False) -> str:
+        ValiBkpUtils.check_path_component(miner_hotkey)
         return f"{ValiBkpUtils.get_miner_dir(running_unit_tests=running_unit_tests)}{miner_hotkey}/positions/"
 
     @staticmethod
     def get_miner_archived_positions_dir(miner_hotkey, running_unit_tests=False) -> str:
+        ValiBkpUtils.check_path_component(miner_hotkey)
         return f"{ValiBkpUtils.get_miner_dir(running_unit_tests=running_unit_tests)}{miner_hotkey}/archived_positions/"
 
     @staticmethod
@@ -147,7 +162,11 @@ class ValiBkpUtils:
         src_dir = ValiBkpUtils.get_partitioned_miner_positions_dir(
             hotkey, trade_pair_id, order_status, running_unit_tests=running_unit_tests
         )
-        src_file = os.path.join(src_dir, position.position_uuid)
+        try:
+            src_file = ValiBkpUtils.join_file(src_dir, position.position_uuid)
+        except ValueError as e:
+            logger.error(f"Not archiving position for {hotkey}: {e}")
+            return False
         if not os.path.exists(src_file):
             return False
         rel = os.path.relpath(src_file, positions_base)
@@ -159,6 +178,7 @@ class ValiBkpUtils:
     @staticmethod
     def get_miner_snapshot_path(miner_hotkey: str, running_unit_tests=False) -> str:
         """Get path to miner's transactions.jsonl file."""
+        ValiBkpUtils.check_path_component(miner_hotkey)
         return f"{ValiBkpUtils.get_miner_dir(running_unit_tests=running_unit_tests)}{miner_hotkey}/snapshots.jsonl"
 
     @staticmethod
@@ -612,7 +632,8 @@ class ValiBkpUtils:
     @staticmethod
     def get_partitioned_miner_positions_dir(miner_hotkey, trade_pair_id, order_status=OrderStatus.ALL,
                                             running_unit_tests=False) -> str:
-
+        ValiBkpUtils.check_path_component(miner_hotkey)
+        ValiBkpUtils.check_path_component(trade_pair_id)
         base_dir = (f"{ValiBkpUtils.get_miner_dir(running_unit_tests=running_unit_tests)}"
                f"{miner_hotkey}/positions/{trade_pair_id}/")
 
@@ -627,6 +648,9 @@ class ValiBkpUtils:
 
     @staticmethod
     def get_limit_orders_dir(miner_hotkey, trade_pair_id, status_str, running_unit_tests=False):
+        ValiBkpUtils.check_path_component(miner_hotkey)
+        ValiBkpUtils.check_path_component(trade_pair_id)
+        ValiBkpUtils.check_path_component(status_str)
         base_dir = (f"{ValiBkpUtils.get_miner_dir(running_unit_tests=running_unit_tests)}"
                f"{miner_hotkey}/limit_orders/{trade_pair_id}/")
 
@@ -634,6 +658,7 @@ class ValiBkpUtils:
 
     @staticmethod
     def get_limit_orders(miner_hotkey, status="unfilled", *, running_unit_tests=False):
+        ValiBkpUtils.check_path_component(miner_hotkey)
         miner_limit_orders_dir = (f"{ValiBkpUtils.get_miner_dir(running_unit_tests=running_unit_tests)}"
                                   f"{miner_hotkey}/limit_orders/")
 

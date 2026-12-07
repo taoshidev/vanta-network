@@ -1,10 +1,11 @@
 # developer: Taoshidev
 # Copyright (c) 2024 Taoshi Inc
+import re
 import uuid
 from typing import Optional
 
 from vali_objects.enums.execution_type_enum import ExecutionType
-from vali_objects.vali_config import TradePair
+from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.enums.order_type_enum import OrderType, StopCondition
 from pydantic import BaseModel, model_validator, field_validator
 
@@ -34,6 +35,29 @@ class Signal(BaseModel):
         if isinstance(v, list) and len(v) >= 1:
             return TradePair.from_trade_pair_id(v[0]) or v[0]
         return v
+
+    @staticmethod
+    def validate_order_uuids(order_uuid: str | None, signal: "Signal") -> None:
+        """
+        Enforce the order uuid format (ValiConfig.ORDER_UUID_PATTERN) on an incoming order: its uuid, each
+        item of a FLAT_ALL / LIMIT_CANCEL comma-separated list, and each bracket order uuid. An empty uuid
+        is fine (the validator generates one).
+
+        Called at intake only, not from a model validator: Order subclasses Signal, and stored orders
+        must still load. Raises ValueError.
+        """
+        if signal.execution_type in (ExecutionType.FLAT_ALL, ExecutionType.LIMIT_CANCEL):
+            uuids = [u.strip() for u in order_uuid.split(',') if u.strip()] if order_uuid else []
+        else:
+            uuids = [order_uuid] if order_uuid else []
+        for bracket in signal.bracket_orders or []:
+            if isinstance(bracket, dict) and 'order_uuid' in bracket:
+                uuids.append(bracket['order_uuid'])
+        for u in uuids:
+            if not isinstance(u, str) or u in ('.', '..') or not re.fullmatch(ValiConfig.ORDER_UUID_PATTERN, u):
+                raise ValueError(
+                    f"Invalid order uuid {u!r}: use 1-128 characters from A-Z a-z 0-9 _ - : ."
+                )
 
     # Pydantic v2 runs mode='before' validators in REVERSE definition order.
     # normalize_bracket_orders is defined first so it runs LAST.

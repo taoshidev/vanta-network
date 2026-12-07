@@ -319,7 +319,7 @@ class BaseRestServer(APIKeyMixin, ABC):
 
     def __init__(self, api_keys_file, service_name,
                  refresh_interval=15, metrics_interval_minutes=5,
-                 flask_host=None, flask_port=None, **kwargs):
+                 flask_host=None, flask_port=None, allow_legacy_api_keys=True, **kwargs):
         """
         Initialize base REST server.
 
@@ -330,6 +330,7 @@ class BaseRestServer(APIKeyMixin, ABC):
             metrics_interval_minutes: How often to log API metrics (minutes)
             flask_host: Host address for Flask server (default: "0.0.0.0")
             flask_port: Port for Flask server (default: 8088)
+            allow_legacy_api_keys: Accept legacy bare-string API keys (see APIKeyMixin)
             **kwargs: Additional arguments passed to _initialize_clients()
         """
         # Store service name for logging
@@ -337,7 +338,7 @@ class BaseRestServer(APIKeyMixin, ABC):
 
         print("[REST-INIT] Step 1/9: Initializing API key handling...")
         # Initialize API key handling
-        APIKeyMixin.__init__(self, api_keys_file, refresh_interval)
+        APIKeyMixin.__init__(self, api_keys_file, refresh_interval, allow_legacy_api_keys=allow_legacy_api_keys)
         print("[REST-INIT] Step 1/9: API key handling initialized ✓")
 
         print("[REST-INIT] Step 3/9: Setting REST server configuration...")

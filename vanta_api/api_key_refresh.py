@@ -81,13 +81,17 @@ class APIKeyMixin:
     """
 
 
-    def __init__(self, api_keys_file, refresh_interval=15):
+    def __init__(self, api_keys_file, refresh_interval=15, allow_legacy_api_keys=True):
         """Initialize API key handling functionality.
 
         Args:
             api_keys_file: Path to the JSON file containing API keys
             refresh_interval: How often to check for API key changes (seconds)
+            allow_legacy_api_keys: Accept the legacy format (a bare key string, tier 100). When False, every
+                entry must be {"key": <non-empty string>, "tier": <int>}, and a file with any other entry is
+                not loaded: the keys already loaded stay in force.
         """
+        self.allow_legacy_api_keys = allow_legacy_api_keys
         self.api_keys_file = api_keys_file
         self.refresh_interval = refresh_interval
         self.api_keys_data = {}  # Store full key data including tiers
@@ -162,7 +166,16 @@ class APIKeyMixin:
             accessible_keys = []
             api_key_to_name = {}
 
+            invalid_entries = []
             for user_id, key_data in new_keys.items():
+                if not self.allow_legacy_api_keys:
+                    api_key = key_data.get("key") if isinstance(key_data, dict) else None
+                    tier = key_data.get("tier") if isinstance(key_data, dict) else None
+                    if (not isinstance(api_key, str) or not api_key
+                            or not isinstance(tier, int) or isinstance(tier, bool)):
+                        invalid_entries.append(user_id)
+                        continue
+
                 # Handle both legacy and new formats
                 if isinstance(key_data, str):
                     # Legacy format: just an API key string
@@ -185,6 +198,12 @@ class APIKeyMixin:
                     accessible_keys.append(api_key)
                 else:
                     print(f"[{current_process().name}] Warning: Invalid key data format for user {user_id}")
+
+            if invalid_entries:
+                print(f"[{current_process().name}] ERROR: API keys file {self.api_keys_file} not loaded: "
+                      f"{len(invalid_entries)} entries are not in the {{\"key\": ..., \"tier\": ...}} format "
+                      f"(e.g. {invalid_entries[:3]}). Keeping the {len(self.accessible_api_keys)} keys already loaded.")
+                return
 
             new_count = len(processed_keys)
             # Only update and log if keys have actually changed

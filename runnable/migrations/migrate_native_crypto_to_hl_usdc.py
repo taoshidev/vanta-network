@@ -116,7 +116,7 @@ def _resolve_collisions(collisions, dry_run: bool, running_unit_tests: bool) -> 
                 hotkey, native_tp_id, order_status=OrderStatus.OPEN,
                 running_unit_tests=running_unit_tests,
             )
-            native_path = os.path.join(native_dir, native_pos.position_uuid)
+            native_path = ValiBkpUtils.join_file(native_dir, native_pos.position_uuid)
             if os.path.exists(native_path):
                 os.remove(native_path)
 
@@ -152,7 +152,7 @@ def _migrate_positions(dry_run: bool, running_unit_tests: bool) -> tuple[int, in
                     hotkey, old_tp_id, order_status=status,
                     running_unit_tests=running_unit_tests,
                 )
-                old_path = os.path.join(old_dir, position.position_uuid)
+                old_path = ValiBkpUtils.join_file(old_dir, position.position_uuid)
 
                 print(
                     f"[POSITION] hotkey={hotkey[:8]}... uuid={position.position_uuid} "
@@ -229,7 +229,7 @@ def _migrate_limit_orders(dry_run: bool, running_unit_tests: bool) -> tuple[int,
                             running_unit_tests=running_unit_tests,
                         )
                         os.makedirs(new_dir, exist_ok=True)
-                        ValiBkpUtils.write_file(new_dir + order.order_uuid, order)
+                        ValiBkpUtils.write_file(ValiBkpUtils.join_file(new_dir, order.order_uuid), order)
 
                         if os.path.exists(old_path):
                             os.remove(old_path)

@@ -221,7 +221,7 @@ def save_position(position: Position):
         order_status=OrderStatus.OPEN if position.is_open_position else OrderStatus.CLOSED,
         running_unit_tests=False
     )
-    ValiBkpUtils.write_file(miner_dir + position.position_uuid, position)
+    ValiBkpUtils.write_file(ValiBkpUtils.join_file(miner_dir, position.position_uuid), position)
 
 def process_hotkey(args):
     """
