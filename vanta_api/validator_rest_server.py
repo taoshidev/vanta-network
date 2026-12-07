@@ -163,6 +163,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             metrics_interval_minutes=metrics_interval_minutes,
             flask_host=flask_host if flask_host is not None else ValiConfig.REST_API_HOST,
             flask_port=flask_port if flask_port is not None else ValiConfig.REST_API_PORT,
+            allow_legacy_api_keys=False,
             # Pass connection_mode and running_unit_tests to _initialize_clients via kwargs
             connection_mode=connection_mode,
             running_unit_tests=running_unit_tests
@@ -4493,7 +4494,7 @@ if __name__ == "__main__":
     # Create test API keys file if it doesn't exist
     if not os.path.exists(parser_args.api_keys):
         with open(parser_args.api_keys, "w") as f:
-            json.dump({"test_user": "test_key", "client": "abc"}, f)
+            json.dump({"test_user": {"key": "test_key", "tier": 100}, "client": {"key": "abc", "tier": 100}}, f)
         print(f"Created test API keys file at {parser_args.api_keys}")
 
     print(f"REST server will run on {ValiConfig.REST_API_HOST}:{ValiConfig.REST_API_PORT} (hardcoded in ValiConfig)")

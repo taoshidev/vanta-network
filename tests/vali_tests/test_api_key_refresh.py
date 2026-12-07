@@ -69,6 +69,66 @@ class TestAPIKeyMixinPublication(unittest.TestCase):
                 self.assertIn(key, mixin.api_key_to_alias)
 
 
+class TestAPIKeyFormatOnly(unittest.TestCase):
+    """allow_legacy_api_keys=False (validator REST and websocket servers): only {"key", "tier"} entries."""
+
+    GOOD = {"alice": {"key": "key-a", "tier": 100}, "bob": {"key": "key-b", "tier": 30}}
+
+    def _mixin(self, d, keys):
+        path = os.path.join(d, "api_keys.json")
+        _write_keys(path, keys)
+        return path, APIKeyMixin(path, allow_legacy_api_keys=False)
+
+    def test_key_and_tier_entries_load(self):
+        with tempfile.TemporaryDirectory() as d:
+            _, mixin = self._mixin(d, self.GOOD)
+            self.assertTrue(mixin.is_valid_api_key("key-a"))
+            self.assertEqual(mixin.get_api_key_tier("key-b"), 30)
+
+    def test_other_entries_are_not_loaded_and_previous_keys_stay(self):
+        bad_files = [
+            {"alice": {"key": "key-a", "tier": 100}, "legacy_user": "legacy-key"},
+            {"a": "x", "b": "y", "c": None, "d": {"e": 0.5}},
+            {"alice": {"key": "key-a"}},
+            {"alice": {"key": "key-a", "tier": "100"}},
+            {"alice": {"key": "key-a", "tier": True}},
+            {"alice": {"key": "", "tier": 100}},
+            {"alice": {"key": 5, "tier": 100}},
+        ]
+        for bad in bad_files:
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as d:
+                path, mixin = self._mixin(d, self.GOOD)
+                _write_keys(path, bad)
+                mixin.load_api_keys()
+                self.assertEqual(sorted(mixin.accessible_api_keys), ["key-a", "key-b"])
+                self.assertEqual(mixin.get_api_key_tier("key-b"), 30)
+                for value in bad.values():
+                    if isinstance(value, str):
+                        self.assertFalse(mixin.is_valid_api_key(value))
+
+    def test_a_valid_file_after_an_invalid_one_loads(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, mixin = self._mixin(d, self.GOOD)
+            _write_keys(path, {"legacy_user": "legacy-key"})
+            mixin.load_api_keys()
+            _write_keys(path, {"carol": {"key": "key-c", "tier": 50}})
+            mixin.load_api_keys()
+            self.assertEqual(mixin.accessible_api_keys, ["key-c"])
+
+    def test_empty_file_clears_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, mixin = self._mixin(d, self.GOOD)
+            _write_keys(path, {})
+            mixin.load_api_keys()
+            self.assertEqual(mixin.accessible_api_keys, [])
+
+    def test_default_still_accepts_legacy_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "api_keys.json")
+            _write_keys(path, {"legacy_user": "legacy-key"})
+            self.assertTrue(APIKeyMixin(path).is_valid_api_key("legacy-key"))
+
+
 class TestAPIMetricsTrackerAliasResolution(unittest.TestCase):
     """The tracker must see alias-map REBINDS (provider form) and still accept a
     plain dict (legacy form)."""

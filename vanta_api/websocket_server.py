@@ -186,7 +186,7 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
             websocket_port: Port for WebSocket server (default: ValiConfig.VANTA_WEBSOCKET_PORT)
         """
         # Initialize API key handling
-        APIKeyMixin.__init__(self, api_keys_file, refresh_interval)
+        APIKeyMixin.__init__(self, api_keys_file, refresh_interval, allow_legacy_api_keys=False)
 
         # Store for later use
         self.running_unit_tests = running_unit_tests
@@ -1258,7 +1258,7 @@ if __name__ == "__main__":
     # Create a test API keys file if it doesn't exist
     if not os.path.exists(args.api_keys_file):
         with open(args.api_keys_file, "w") as f:
-            json.dump({"test_user": "test_key", "client": "abc"}, f)
+            json.dump({"test_user": {"key": "test_key", "tier": 100}, "client": {"key": "abc", "tier": 100}}, f)
         logger.info(f"WebSocketServer: Created test API keys file at {args.api_keys_file}")
 
     # Create a manager instance for testing
