@@ -239,6 +239,27 @@ class LimitOrderManager(CacheController):
         if open_position and order.leverage is None and order.value is None and order.quantity is None and order.bracket_pct is None:
             order.bracket_pct = 1.0
 
+    def _validate_bracket_against_last_price(self, order, trade_pair, price_sources):
+        """Validate a BRACKET's SL/TP against the newest known price of any age; refuse it if there is none."""
+        ws_sources = self.live_price_fetcher.get_tp_to_sorted_price_sources(
+            [trade_pair], order.processed_ms, websocket_only=True
+        ).get(trade_pair) or []
+        candidates = [ps for ps in ws_sources + (price_sources or []) if ps]
+        if not candidates:
+            raise SignalException(
+                f"BRACKET order for {trade_pair.trade_pair_id} rejected: no price to check the stop loss and "
+                f"take profit against. Retry when the market is open."
+            )
+        last_ps = max(candidates, key=lambda ps: ps.start_ms)
+        # The bracket exits the position: a LONG sells at the bid, a SHORT buys at the ask.
+        if order.order_type == OrderType.LONG:
+            reference_price = last_ps.bid if last_ps.bid and last_ps.bid > 0 else last_ps.close
+        else:
+            reference_price = last_ps.ask if last_ps.ask and last_ps.ask > 0 else last_ps.close
+        self._validate_sltp_against_price(
+            order.order_type, order.stop_loss, order.take_profit, reference_price, order.order_uuid
+        )
+
     def _validate_limit_order(self, order):
         """
         Validate a LIMIT order.
@@ -473,6 +494,10 @@ class LimitOrderManager(CacheController):
                 _ps = price_sources[0]
                 _, trigger_price, _ = evaluate_order_trigger(miner_hotkey, order, open_position, [_ps])
                 should_fill_immediately = trigger_price is not None
+            elif order.execution_type == ExecutionType.BRACKET:
+                # Market closed or no live price: check the bracket against the last known price instead, so a
+                # stop set already crossed cannot wait for the open.
+                self._validate_bracket_against_last_price(order, trade_pair, price_sources)
 
             # Only LIMIT orders may fill on submission, any other trigger orders are rejected
             if should_fill_immediately and order.execution_type != ExecutionType.LIMIT:
@@ -1247,6 +1272,11 @@ class LimitOrderManager(CacheController):
         new_src = OrderSource.ORGANIC if is_market_order else OrderSource.get_fill(order.src)
         slippage = None if is_market_order else 0
         is_taker = True if is_market_order else is_taker
+        # A triggered stop loss sells (or buys) at the market with slippage, not at the stop price: capping
+        # it at the stop would fill a stop the price gapped through, or one set already crossed, above the market.
+        if order.execution_type == ExecutionType.BRACKET and is_taker:
+            trigger_price = None
+            slippage = None
         try:
             if order.execution_type == ExecutionType.BRACKET:
                 order_type = OrderType.opposite_order_type(order.order_type)
@@ -1394,6 +1424,11 @@ class LimitOrderManager(CacheController):
 
         if not parent_order.bracket_orders:
             raise SignalException(f"No bracket_orders specified for order [{parent_order.order_uuid}]")
+
+        # Brackets close the position, so they must also be valid for the position's side. An order
+        # opposite to the position (a partial close) would otherwise pass with a stop on the wrong side.
+        if open_position is None:
+            open_position = self._get_open_position(miner_hotkey, parent_order)
 
         # Build brackets to create
         brackets_to_create = []
