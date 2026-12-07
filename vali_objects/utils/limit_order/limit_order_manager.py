@@ -252,10 +252,15 @@ class LimitOrderManager(CacheController):
             )
         last_ps = max(candidates, key=lambda ps: ps.start_ms)
         # The bracket exits the position: a LONG sells at the bid, a SHORT buys at the ask.
+        # order_type is the position's side, set by _validate_bracket_order before this runs.
         if order.order_type == OrderType.LONG:
             reference_price = last_ps.bid if last_ps.bid and last_ps.bid > 0 else last_ps.close
-        else:
+        elif order.order_type == OrderType.SHORT:
             reference_price = last_ps.ask if last_ps.ask and last_ps.ask > 0 else last_ps.close
+        else:
+            raise SignalException(
+                f"Invalid order type for bracket order [{order.order_uuid}]: {order.order_type}. Must be LONG or SHORT"
+            )
         self._validate_sltp_against_price(
             order.order_type, order.stop_loss, order.take_profit, reference_price, order.order_uuid
         )

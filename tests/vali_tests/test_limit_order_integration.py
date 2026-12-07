@@ -699,7 +699,7 @@ class TestLimitOrderIntegration(TestBase):
         self.inject_price_data(self.DEFAULT_TRADE_PAIR, self.create_price_source(50000.0))
         self.set_market_open(is_open=False)
 
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(Exception, r"Invalid LONG bracket order .*stop_loss \(75000.0\) must be < reference_price \(50000.0\)"):
             self.limit_order_client.process_limit_order(
                 self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(stop_loss=75000.0)
             )
@@ -709,7 +709,7 @@ class TestLimitOrderIntegration(TestBase):
         self.inject_price_data(self.DEFAULT_TRADE_PAIR, None)
         self.set_market_open(is_open=False)
 
-        with self.assertRaises(Exception):
+        with self.assertRaisesRegex(Exception, "no price to check the stop loss"):
             self.limit_order_client.process_limit_order(
                 self.DEFAULT_MINER_HOTKEY, self.create_bracket_order(stop_loss=45000.0)
             )
@@ -728,6 +728,7 @@ class TestLimitOrderIntegration(TestBase):
         ).get(self.DEFAULT_MINER_HOTKEY, [])
         self.assertEqual(len(orders), 1)
         self.assertEqual(orders[0]['src'], OrderSource.BRACKET_UNFILLED)
+        self.assertEqual(orders[0]['order_type'], OrderType.LONG.value)  # FLAT on submission, set to the position's side
 
     def test_stop_loss_gapped_through_fills_at_market_not_stop(self):
         """A LONG stop at 45000 with the market opening at 40000 sells at 40000 or worse, not at 45000"""
