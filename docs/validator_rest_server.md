@@ -61,6 +61,8 @@ API keys are stored in a JSON file with the following format:
 
 By default, the system looks for this file at the relative path `vanta_api/api_keys.json`. The API keys are automatically refreshed from disk, allowing you to add or remove keys without restarting the server.
 
+The validator REST and WebSocket servers accept only this format: every entry needs a non-empty string `key` and an integer `tier`. The legacy form (a bare key string, `"user_id": "the_api_key_string"`) is not accepted. If the file contains any entry in another form, it is not loaded and the keys already loaded stay in force (an `ERROR` line is logged); fix the file and it is picked up on the next refresh. An empty file (`{}`) removes all keys.
+
 
 The [Request Network](https://request.taoshi.io/) is a Taoshi product which serves subnet data while handling security, rate limiting, data customization, and provides a polished customer-facing and validator setup UI. Running this repo's APIManager is a prerequisite to serving data on the Request Network
 

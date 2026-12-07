@@ -22,7 +22,7 @@ Complete reference for all order signal types supported by Vanta Network.
 | `trailing_stop` | object | Dynamic trailing stop — `{"trailing_percent": 0.02}` or `{"trailing_value": 500}` |
 | `bracket_orders` | array | List of bracket order entries (see below) |
 | `bracket_pct` | float | Fraction of the open position to close on BRACKET trigger — `[0, 1]`. BRACKET only; mutually exclusive with size fields. |
-| `order_uuid` | string | Client-provided UUID (auto-generated if omitted) |
+| `order_uuid` | string | Client-provided UUID (auto-generated if omitted): 1–128 characters from `A-Z a-z 0-9 _ - : .` |
 
 **Size fields:** Exactly one of `leverage`, `value`, or `quantity` must be specified (except BRACKET and FLAT orders). BRACKET orders additionally accept `bracket_pct` as an alternative size specifier.
 
@@ -479,6 +479,7 @@ At least one price field (`stop_loss`, `take_profit`, `trailing_percent`, or `tr
 ## Notes
 
 - `order_uuid` is auto-generated if not provided. Providing your own UUID enables later cancellation by UUID.
+- A client-provided `order_uuid` must be 1–128 characters from `A-Z a-z 0-9 _ - : .` (not `.` or `..`); otherwise the order is rejected and not retried. The same applies to each UUID of a comma-separated FLAT_ALL / LIMIT_CANCEL list and to each `order_uuid` set in `bracket_orders`.
 - `FLAT` order type on MARKET closes the position without specifying size — it closes the full open position.
 - MARKET orders (including FLAT) are rejected when the trade pair's market is closed, and for equities during the night session, pre-market and after-hours. FLAT_ALL skips positions whose market is closed or in the night session/pre-market/after-hours, and closes the rest.
 - Bracket orders created from a market/limit fill use the parent order's UUID as a prefix: `{parent_uuid}-bracket-{i}`.
