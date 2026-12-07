@@ -1945,6 +1945,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 trailing_stop=data.get('trailing_stop'),
                 bracket_orders=data.get('bracket_orders'),
             )
+            try:
+                Signal.validate_order_uuids(data.get('order_uuid'), signal_obj)
+            except ValueError as e:
+                return jsonify({'error': str(e)}), 400
+
             now_ms = TimeUtil.now_in_millis()
 
             result = self.order_processor.process_vanta_signal(

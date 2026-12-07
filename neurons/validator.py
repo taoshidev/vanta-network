@@ -659,6 +659,15 @@ class Validator(ValidatorBase):
             synapse.error_message = f"Invalid signal payload: {e}"
             return synapse
 
+        try:
+            Signal.validate_order_uuids(order_uuid, signal)
+        except ValueError as e:
+            synapse.successfully_processed = False
+            synapse.should_retry = False
+            synapse.error_message = str(e)
+            logger.warning(f"Rejected order from {miner_hotkey}: {e}")
+            return synapse
+
         # exists() is an advisory local pre-filter; check_and_add below is the authoritative claim
         # (it also catches a lost-ack retry across a restart, when the local cache is cold).
         should_dedup = (
