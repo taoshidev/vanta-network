@@ -455,12 +455,13 @@ class LimitOrderManager(CacheController):
                     )
                     return {"status": "success", "order_uuid": order_uuid, "replayed": True}
 
-                # Check max unfilled orders limit
+                # Check max unfilled orders limit (the order itself plus the brackets it will create)
                 total_unfilled = self._count_unfilled_orders_for_hotkey(miner_hotkey)
-                if total_unfilled >= ValiConfig.MAX_UNFILLED_LIMIT_ORDERS:
+                n_new = 1 + len(order.bracket_orders or [])
+                if total_unfilled + n_new > ValiConfig.MAX_UNFILLED_LIMIT_ORDERS:
                     raise SignalException(
                         f"miner has too many unfilled limit orders "
-                        f"[{total_unfilled}] >= [{ValiConfig.MAX_UNFILLED_LIMIT_ORDERS}]"
+                        f"[{total_unfilled}] + [{n_new}] > [{ValiConfig.MAX_UNFILLED_LIMIT_ORDERS}]"
                     )
 
             # Get position for validation

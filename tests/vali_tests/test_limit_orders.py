@@ -257,6 +257,25 @@ class TestLimitOrders(TestBase):
             )
         self.assertIn("too many unfilled limit orders", str(context.exception))
 
+    def test_limit_order_brackets_count_toward_maximum(self):
+        """A limit order counts itself plus its bracket_orders against the unfilled-order limit"""
+        n_existing = ValiConfig.MAX_UNFILLED_LIMIT_ORDERS - 3
+        for i in range(n_existing):
+            self.limit_order_client.process_limit_order(
+                self.DEFAULT_MINER_HOTKEY,
+                self.create_test_limit_order(order_uuid=f"test_order_{i}",
+                                             trade_pair=TradePair.BTCUSD if i % 2 == 0 else TradePair.ETHUSD)
+            )
+        brackets = [{"stop_loss": 40000.0, "order_uuid": f"b{i}"} for i in range(3)]
+        too_many = self.create_test_limit_order(order_uuid="with_3_brackets").model_copy(update={"bracket_orders": brackets})
+        with self.assertRaises(SignalException) as context:
+            self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, too_many)
+        self.assertIn("too many unfilled limit orders", str(context.exception))
+
+        fits = self.create_test_limit_order(order_uuid="with_2_brackets").model_copy(update={"bracket_orders": brackets[:2]})
+        result = self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, fits)
+        self.assertEqual(result["status"], "success")
+
 
     def test_process_limit_order_rpc_immediate_fill(self):
         """Test limit order is filled immediately when price already triggered"""

@@ -23,6 +23,7 @@ from setproctitle import setproctitle
 from neurons.validator_base import ValidatorBase
 from template.protocol import SendSignal
 from vali_objects.enums.execution_type_enum import ExecutionType
+from vali_objects.vali_config import ValiConfig
 from vali_objects.data_sync.auto_sync import PositionSyncer
 from vali_objects.data_sync.order_sync_state import OrderSyncState
 from vali_objects.data_sync.order_sync_client import OrderSyncClient
@@ -384,6 +385,9 @@ class Validator(ValidatorBase):
 
         # Rate limiters for incoming requests
         self.order_rate_limiter = RateLimiter()
+        self.order_sender_rate_limiter = RateLimiter(
+            max_requests_per_window=ValiConfig.ORDER_SENDER_RATE_LIMIT_PER_MINUTE, rate_limit_window_duration_seconds=60
+        )
         self.position_inspector_rate_limiter = RateLimiter(max_requests_per_window=1, rate_limit_window_duration_seconds=60 * 4)
 
         # spawn_api gates only in-core spawning; config.serve stays on because it also gates the
@@ -632,12 +636,24 @@ class Validator(ValidatorBase):
             synapse.should_retry = False
             return synapse
 
+        if subaccount_id is not None and (isinstance(subaccount_id, bool) or not isinstance(subaccount_id, int) or subaccount_id < 0):
+            synapse.successfully_processed = False
+            synapse.error_message = "subaccount_id must be a non-negative integer"
+            synapse.should_retry = False
+            return synapse
+
+        sender_allowed, sender_wait_s = self.order_sender_rate_limiter.is_allowed(miner_hotkey)
+        if not sender_allowed:
+            synapse.successfully_processed = False
+            synapse.error_message = f"Rate limited. Please wait {sender_wait_s} seconds before sending another signal."
+            return synapse
+
         # For entity miners: construct synthetic hotkey if subaccount_id provided
         if subaccount_id is not None:
             synthetic_hotkey = f"{miner_hotkey}_{subaccount_id}"
             miner_hotkey = synthetic_hotkey  # Use synthetic hotkey for all downstream ops
 
-        logger.info(f"received signal [{order_uuid}] [{signal_dict}] from miner_hotkey [{miner_hotkey}] using repo version [{miner_repo_version}].")
+        logger.info(f"received signal [{str(order_uuid)[:256]}] [{str(signal_dict)[:2000]}] from miner_hotkey [{miner_hotkey}] using repo version [{str(miner_repo_version)[:64]}].")
 
         if self.should_reject_synapse(miner_hotkey, synapse, SynapseMethod.SIGNAL):
             logger.info(f"Order rejected for {miner_hotkey}: {synapse.error_message}")

@@ -1,5 +1,6 @@
 # developer: Taoshidev
 # Copyright (c) 2024 Taoshi Inc
+import math
 import re
 import uuid
 from typing import Optional
@@ -15,6 +16,9 @@ BRACKET_ORDER_PRICE_SIZE_FIELDS = frozenset({
     'stop_loss', 'take_profit', 'trailing_percent', 'trailing_value', 'leverage', 'value', 'quantity', 'bracket_pct',
 })
 BRACKET_ORDER_FIELDS = BRACKET_ORDER_PRICE_SIZE_FIELDS | {'order_uuid'}
+SIGNAL_PRICE_SIZE_FIELDS = (
+    'leverage', 'value', 'quantity', 'bracket_pct', 'limit_price', 'stop_loss', 'take_profit', 'stop_price',
+)
 
 
 class Signal(BaseModel):
@@ -51,19 +55,31 @@ class Signal(BaseModel):
         - the order uuid format (ValiConfig.ORDER_UUID_PATTERN) on its uuid, each item of a FLAT_ALL /
           LIMIT_CANCEL comma-separated list, and each bracket order uuid. An empty uuid is fine (the
           validator generates one);
-        - the trailing_stop and bracket_orders values are numbers (or null).
+        - every price and size value (top level, trailing_stop, each bracket_orders entry) is a finite
+          number or null; each bracket's bracket_pct is in [0, 1];
+        - at most ValiConfig.MAX_BRACKET_ORDERS_PER_ORDER bracket_orders entries.
 
         Called at intake only, not from a model validator: Order subclasses Signal, and stored orders
         must still load. Raises ValueError.
         """
-        numeric = [(f"trailing_stop.{k}", v) for k, v in (signal.trailing_stop or {}).items()]
-        for i, bracket in enumerate(signal.bracket_orders or []):
+        bracket_orders = signal.bracket_orders or []
+        if len(bracket_orders) > ValiConfig.MAX_BRACKET_ORDERS_PER_ORDER:
+            raise ValueError(
+                f"At most {ValiConfig.MAX_BRACKET_ORDERS_PER_ORDER} bracket_orders entries per order, got {len(bracket_orders)}"
+            )
+        numeric = [(k, getattr(signal, k)) for k in SIGNAL_PRICE_SIZE_FIELDS]
+        numeric += [(f"trailing_stop.{k}", v) for k, v in (signal.trailing_stop or {}).items()]
+        for i, bracket in enumerate(bracket_orders):
             if not isinstance(bracket, dict):
                 raise ValueError(f"bracket_orders[{i}] must be an object")
             numeric += [(f"bracket_orders[{i}].{k}", bracket.get(k)) for k in BRACKET_ORDER_PRICE_SIZE_FIELDS]
         for name, v in numeric:
-            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float))):
-                raise ValueError(f"{name} must be a number, got {v!r}")
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)):
+                raise ValueError(f"{name} must be a finite number, got {v!r}")
+        for i, bracket in enumerate(bracket_orders):
+            pct = bracket.get('bracket_pct')
+            if pct is not None and not (0 <= pct <= 1):
+                raise ValueError(f"bracket_orders[{i}].bracket_pct must be between 0 and 1, got {pct}")
 
         if signal.execution_type in (ExecutionType.FLAT_ALL, ExecutionType.LIMIT_CANCEL):
             uuids = [u.strip() for u in order_uuid.split(',') if u.strip()] if order_uuid else []

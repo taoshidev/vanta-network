@@ -1036,6 +1036,11 @@ class ValiConfig:
     DRAWDOWN_SLASH_PROPORTION = 1.0
 
     MAX_UNFILLED_LIMIT_ORDERS = 100
+    # bracket_orders entries allowed on one order (each becomes an unfilled bracket order)
+    MAX_BRACKET_ORDERS_PER_ORDER = 10
+    # Orders per minute from one signing hotkey across all its accounts (an entity sends for every subaccount);
+    # each account also keeps its own limit of 10 per minute.
+    ORDER_SENDER_RATE_LIMIT_PER_MINUTE = 1200
     LIMIT_ORDER_FILL_INTERVAL_MS = 10 * 1000 # 10 seconds
     LIMIT_ORDER_PRICE_BUFFER_MS = 30 * 1000
 

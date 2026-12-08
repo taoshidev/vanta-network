@@ -8,7 +8,7 @@ import unittest
 
 from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.enums.order_type_enum import OrderType
-from vali_objects.vali_config import TradePair
+from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.enums.order_source_enum import OrderSource
 from vali_objects.vali_dataclasses.order import Order
 from vali_objects.vali_dataclasses.order_signal import Signal
@@ -89,6 +89,61 @@ class TestBracketFields(unittest.TestCase):
                 Signal.validate_intake("ok", market(bracket_orders=[bad]))
         with self.assertRaises(Exception):
             market(bracket_orders=["x"])
+
+
+
+class TestIntakeValues(unittest.TestCase):
+
+    def test_top_level_values_must_be_finite(self):
+        for field in ("limit_price", "stop_loss", "take_profit", "stop_price"):
+            for bad in (float("nan"), float("inf"), float("-inf")):
+                sig = market().model_copy(update={field: bad})
+                with self.assertRaises(ValueError, msg=f"{field}={bad}"):
+                    Signal.validate_intake("ok", sig)
+        for field in ("leverage", "value", "quantity", "bracket_pct"):
+            sig = market().model_copy(update={field: float("nan")})
+            with self.assertRaises(ValueError, msg=field):
+                Signal.validate_intake("ok", sig)
+        Signal.validate_intake("ok", market(limit_price=100.0, stop_loss=90.0, take_profit=110.0))
+
+    def test_bracket_values_must_be_finite(self):
+        for bad in (float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                Signal.validate_intake("ok", market(bracket_orders=[{"stop_loss": bad}]))
+            with self.assertRaises(ValueError):
+                Signal.validate_intake("ok", market(bracket_orders=[{"stop_loss": 1.0, "value": bad}]))
+
+    def test_trailing_value_must_be_finite(self):
+        sig = market().model_copy(update={"trailing_stop": {"trailing_value": float("inf")}})
+        with self.assertRaises(ValueError):
+            Signal.validate_intake("ok", sig)
+
+    def test_bracket_pct_range(self):
+        Signal.validate_intake("ok", market(bracket_orders=[{"stop_loss": 1.0, "bracket_pct": 0.5}]))
+        for bad in (-0.1, 1.5):
+            with self.assertRaises(ValueError):
+                Signal.validate_intake("ok", market(bracket_orders=[{"stop_loss": 1.0, "bracket_pct": bad}]))
+
+    def test_bracket_count_cap(self):
+        n = ValiConfig.MAX_BRACKET_ORDERS_PER_ORDER
+        Signal.validate_intake("ok", market(bracket_orders=[{"stop_loss": 1.0} for _ in range(n)]))
+        with self.assertRaises(ValueError):
+            Signal.validate_intake("ok", market(bracket_orders=[{"stop_loss": 1.0} for _ in range(n + 1)]))
+
+
+class TestRateLimiterPrune(unittest.TestCase):
+
+    def test_expired_entries_are_dropped(self):
+        from unittest.mock import patch
+        from shared_objects.rate_limiter import RateLimiter
+        rl = RateLimiter(max_requests_per_window=10, rate_limit_window_duration_seconds=60)
+        with patch("shared_objects.rate_limiter.time.time", return_value=1000.0):
+            for i in range(50):
+                rl.is_allowed(f"k{i}")
+        self.assertEqual(len(rl.requests_history), 50)
+        with patch("shared_objects.rate_limiter.time.time", return_value=1200.0):
+            rl.is_allowed("new")
+        self.assertEqual(set(rl.requests_history), {"new"})
 
 
 if __name__ == "__main__":

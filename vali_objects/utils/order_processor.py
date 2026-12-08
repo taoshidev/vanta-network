@@ -9,6 +9,7 @@ from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.enums.order_source_enum import OrderSource
 from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.trade_pair import NATIVE_CRYPTO_TO_HL_TRADE_PAIR, TradePair
+from vali_objects.vali_config import ValiConfig
 from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
 from vali_objects.utils.market_order.market_order_client import MarketOrderClient
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
@@ -220,6 +221,13 @@ class OrderProcessor:
         order_size = OrderSize(leverage=signal.leverage, value=signal.value, quantity=signal.quantity)
         trade_pair = _validate_required(signal.trade_pair, TradePair)
         order_type = _validate_required(signal.order_type, OrderType)
+        if signal.bracket_orders:
+            total_unfilled = self.limit_order_client.count_unfilled_orders_for_hotkey(hotkey)
+            if total_unfilled + len(signal.bracket_orders) > ValiConfig.MAX_UNFILLED_LIMIT_ORDERS:
+                raise SignalException(
+                    f"miner has too many unfilled limit orders "
+                    f"[{total_unfilled}] + [{len(signal.bracket_orders)}] > [{ValiConfig.MAX_UNFILLED_LIMIT_ORDERS}]"
+                )
         result = self.market_order_client.execute_order(
             hotkey,
             order_uuid,

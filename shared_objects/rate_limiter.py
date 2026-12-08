@@ -20,6 +20,17 @@ class RateLimiter:
         # A dictionary to track the request history for each miner. The key is the miner's hotkey, and the value is a tuple
         # containing the start timestamp of the current rate limit window and the number of requests made in this window.
         self.requests_history = {}
+        self._last_prune_s = 0.0
+
+    def _prune(self, current_time_s):
+        """Drop entries whose window has ended, at most once per window."""
+        if current_time_s - self._last_prune_s < self.rate_limit_window_duration_seconds:
+            return
+        self._last_prune_s = current_time_s
+        window = self.rate_limit_window_duration_seconds
+        self.requests_history = {
+            k: v for k, v in self.requests_history.items() if current_time_s - v[0] <= window
+        }
 
     def is_allowed(self, miner_hotkey):
         """
@@ -34,6 +45,7 @@ class RateLimiter:
           - wait_time_seconds is the time the miner should wait before making another request if the rate limit is exceeded.
         """
         current_time_s = time.time()
+        self._prune(current_time_s)
         window_start_timestamp, request_count = self.requests_history.get(miner_hotkey, (0, 0))
 
         # Determine if the current request is within the rate limit window.
