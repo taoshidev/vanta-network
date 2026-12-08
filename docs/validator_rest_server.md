@@ -111,6 +111,38 @@ print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=h
 
 **Errors:** `401` when no credential is valid (no key or an unknown one, a missing signature header, a malformed value, a timestamp outside the window, a bad signature); `403` when a valid credential does not cover the hotkey (an entity key or a signer reading another hotkey, a key below the endpoint's tier); `503` when an entity key can't be checked because entity management is unavailable.
 
+### Signed Coldkey Requests
+
+`POST /entity/register`, `POST /request-api-key`, `POST /entity/create-subaccount`, `POST /entity/set-endpoint` and `POST /asset-selection` are signed by the coldkey instead of an API key. The body carries the request's fields plus `nonce` (string, new for every request), `timestamp` (integer, ms) and `signature` (hex sr25519 signature by the coldkey, without a `0x` prefix). The signed message is `json.dumps(payload, sort_keys=True)` of the endpoint's listed fields plus an `action` string; the `action` is signed but not sent in the body.
+
+| Endpoint | `action` | Signed fields besides `action` |
+|---|---|---|
+| `POST /entity/register` | `entity_register` | `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
+| `POST /request-api-key` | `request_api_key` | `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
+| `POST /entity/create-subaccount` | `create_subaccount` | `account_size`, `asset_class`, `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp`, plus the optional fields listed under [Create Subaccount](#create-subaccount) that are sent |
+| `POST /entity/set-endpoint` | `set_endpoint` | `endpoint_url`, `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
+| `POST /asset-selection` | `asset_selection` | `asset_selection`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` |
+
+```python
+import json, secrets, time
+import bittensor as bt
+
+coldkey = bt.wallet(name="my_wallet").coldkey
+body = {
+    "entity_coldkey": coldkey.ss58_address,
+    "entity_hotkey": "5GhDr3xy...abc",
+    "nonce": secrets.token_urlsafe(),
+    "timestamp": int(time.time() * 1000),
+}
+message = json.dumps({"action": "entity_register", **body}, sort_keys=True).encode("utf-8")
+body["signature"] = coldkey.sign(message).hex()
+```
+
+- Each nonce is accepted once per coldkey, hotkey and action within the 5-minute window of the validator's `NonceManager`; the timestamp must fall inside that window.
+- `401`: a bad signature, a reused nonce or a timestamp outside the window.
+- `400`: a missing field (the error names vanta-cli >= 3.3.0, `ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION`), a malformed SS58 key, a signature that is not hex, or a timestamp that is not an integer.
+- vanta-cli 3.3.0 and the entity miner gateway sign requests this way.
+
 ### Command Line Options
 
 ```
@@ -720,6 +752,27 @@ Returns the portfolio-level performance ledger for a single miner. Requires any 
 
 > **Breaking change from V2 bundle format:** Previously the response was nested as `{ hotkey: { "portfolio": { "cps": [...] }, "BTCUSD": { "cps": [...] }, ... } }`. The ledger is now portfolio-only and returned flat as `{ hotkey: { "cps": [...], ... } }`.
 
+### Rebuild Miner Account
+
+`POST /miner-account/rebuild/<hotkey>`
+
+Rebuilds a miner's account state from its position history. In preview mode (the default) it returns the rebuilt state without saving it.
+
+**Authentication:** An admin API key (tier 500, `ValiConfig.ADMIN_API_TIER`).
+
+**Request Body** (optional, a JSON object):
+- `preview` (boolean, default `true`): `false` saves the rebuilt state
+- `open_ms_after` (integer or `null`): include only positions opened after this timestamp (ms)
+
+A body that is not a JSON object, a `preview` that is not a boolean or an `open_ms_after` that is neither an integer nor `null` is a `400`. The response carries `preview`, `position_count`, `original_account` and `rebuilt_account`; `404` when the hotkey has no account.
+
+```bash
+curl -X POST http://localhost:48888/miner-account/rebuild/<hotkey> \
+  -H "Authorization: Bearer YOUR_ADMIN_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"open_ms_after": 1700000000000, "preview": true}'
+```
+
 
 ## Collateral Management
 
@@ -877,7 +930,9 @@ Process an asset class selection.
   "asset_selection": "forex",
   "miner_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
   "miner_hotkey": "5FrLxJsyJ5x9n2rmxFwosFraxFCKcXZDngEP9H7qjkKgHLcK",
-  "signature": "0x1234567890abcdef..."
+  "nonce": "a-single-use-string",
+  "timestamp": 1733300000000,
+  "signature": "1234567890abcdef..."
 }
 ```
 
@@ -891,10 +946,11 @@ Process an asset class selection.
 ```
 
 **Parameters:**
-- `asset_selection` (string): Miner's asset class selection
+- `asset_selection` (string): Miner's asset class selection; must be a string
 - `miner_coldkey` (string): Miner's coldkey SS58 address
 - `miner_hotkey` (string): Miner's hotkey SS58 address
-- `signature` (string): Request signature
+- `nonce` (string) and `timestamp` (int, ms): single use (see [Signed Coldkey Requests](#signed-coldkey-requests))
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `action` (`"asset_selection"`, signed but not sent), `asset_selection`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`
 
 ## Account Opening
 
@@ -1196,6 +1252,7 @@ The entity management endpoints enable entity miners to register, create subacco
 **Access Requirements:**
 - All entity management endpoints require **tier 200 API access**
 - Standard API keys (tier 0-100) will receive a 403 Forbidden response
+- `POST /entity/register`, `POST /request-api-key`, `POST /entity/create-subaccount` and `POST /entity/set-endpoint` take a coldkey signature instead of an API key (see [Signed Coldkey Requests](#signed-coldkey-requests))
 - An entity's own key reads only its entity and subaccounts on the read endpoints (`GET /entity/<entity_hotkey>`, the subaccount dashboards and `/subaccounts/<synthetic_hotkey>/limits`, as on every [one-hotkey endpoint](#reading-one-hotkeys-data)); the entity hotkey's signature is accepted there too
 
 ### Key Concepts
@@ -1212,10 +1269,16 @@ The entity management endpoints enable entity miners to register, create subacco
 
 Register a new entity miner that can create and manage subaccounts.
 
+**Authentication:** Coldkey signature (no API key required), see [Signed Coldkey Requests](#signed-coldkey-requests).
+
 **Request Body:**
 ```json
 {
-  "entity_hotkey": "5GhDr3xy...abc"
+  "entity_coldkey": "5FxY...",
+  "entity_hotkey": "5GhDr3xy...abc",
+  "nonce": "a-single-use-string",
+  "timestamp": 1733300000000,
+  "signature": "1234567890abcdef..."
 }
 ```
 
@@ -1229,16 +1292,25 @@ Register a new entity miner that can create and manage subaccounts.
 ```
 
 **Parameters:**
+- `entity_coldkey` (string, required): The coldkey SS58 address that owns `entity_hotkey`
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
-- `collateral_amount` (float, optional): Collateral amount in alpha tokens (default: 0.0)
+- `nonce` (string, required) and `timestamp` (int, ms, required): single use
+- `signature` (string, required): Coldkey signature over the sorted JSON of `{action: "entity_register", entity_coldkey, entity_hotkey, nonce, timestamp}`
 
 **Example:**
 ```bash
 curl -X POST http://localhost:48888/entity/register \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"entity_hotkey": "5GhDr3xy...abc"}'
+  -d '{
+    "entity_coldkey": "5FxY...",
+    "entity_hotkey": "5GhDr3xy...abc",
+    "nonce": "a-single-use-string",
+    "timestamp": 1733300000000,
+    "signature": "1234567890abcdef..."
+  }'
 ```
+
+`vanta entity register` builds and signs this request.
 
 ### Request Entity API Key
 
@@ -1253,11 +1325,13 @@ Returns (or creates) the validator API key for a registered entity. This key gra
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
+  "nonce": "<single_use_string>",
+  "timestamp": 1733300000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is produced by signing `{"entity_coldkey": "...", "entity_hotkey": "..."}` (JSON, sorted keys) with the coldkey — the same signing scheme as `/entity/register`.
+The signature is produced by signing the sorted JSON of `{action: "request_api_key", entity_coldkey, entity_hotkey, nonce, timestamp}` with the coldkey; the `action` is signed but not sent (see [Signed Coldkey Requests](#signed-coldkey-requests)).
 
 **Response (200):**
 ```json
@@ -1271,8 +1345,9 @@ The signature is produced by signing `{"entity_coldkey": "...", "entity_hotkey":
 | Code | Cause |
 |------|-------|
 | 400 | Missing or invalid field |
-| 401 | Signature verification failed or coldkey does not own hotkey |
-| 403 | Entity hotkey is not registered |
+| 401 | Signature verification failed, reused nonce, or timestamp outside the window |
+| 403 | Coldkey does not own hotkey |
+| 404 | Entity hotkey is not registered |
 
 **Example:**
 ```bash
@@ -1281,7 +1356,9 @@ curl -X POST http://localhost:48888/request-api-key \
   -d '{
     "entity_coldkey": "5FxY...",
     "entity_hotkey": "5GhDr3xy...abc",
-    "signature": "0x..."
+    "nonce": "a-single-use-string",
+    "timestamp": 1733300000000,
+    "signature": "1234567890abcdef..."
   }'
 ```
 
@@ -1304,8 +1381,10 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
   "account_size": 50000,
   "asset_class": "crypto",
   "drawdown_criteria": "trailing",
-  "signature": "0x...",
-  "version": "2.0.0"
+  "nonce": "a-single-use-string",
+  "timestamp": 1733300000000,
+  "signature": "1234567890abcdef...",
+  "version": "3.3.0"
 }
 ```
 
@@ -1318,8 +1397,10 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
   "asset_class": "hl_all",
   "hl_address": "0xabcd1234...ef56",
   "payout_address": "0xAbCd...1234",
-  "signature": "0x...",
-  "version": "2.0.0"
+  "nonce": "a-single-use-string",
+  "timestamp": 1733300000000,
+  "signature": "1234567890abcdef...",
+  "version": "3.3.0"
 }
 ```
 
@@ -1328,7 +1409,8 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
 - `entity_coldkey` (string, required): The entity's coldkey SS58 address
 - `account_size` (float, required): Account size in USD. Must be positive.
 - `asset_class` (string, required): `"crypto"`, `"forex"`, `"equities"`, or `"commodities"` for standard subaccounts. HL-linked subaccounts (with `hl_address`) use `"hl_all"`.
-- `signature` (string, required): Coldkey signature over the sorted-JSON of `{account_size, asset_class, entity_coldkey, entity_hotkey}` (plus `hl_address` and optionally `payout_address` for HL subaccounts), plus each of `intraday_drawdown_threshold`, `bucket`, `pro_account_size` and `eod_hwm_threshold` that is sent. An omitted option is left out of the signed payload, not signed as null, so a request without any of them signs the legacy field set. `drawdown_criteria` is not part of the signed payload.
+- `nonce` (string, required) and `timestamp` (int, ms, required): single use (see [Signed Coldkey Requests](#signed-coldkey-requests))
+- `signature` (string, required): Coldkey signature over the sorted-JSON of `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, nonce, timestamp}` (the `action` is signed but not sent), plus `hl_address` and optionally `payout_address` for HL subaccounts, `collateral_exempt` when true, and each of `intraday_drawdown_threshold`, `bucket`, `pro_account_size`, `eod_hwm_threshold`, `drawdown_criteria`, `leverage_tier` and `client_ref` that is sent. An omitted option is left out of the signed payload, not signed as null.
 - `hl_address` (string, optional): Hyperliquid wallet address (`0x` + 40 hex chars). Presence selects the HL subaccount path.
 - `payout_address` (string, optional, HL only): EVM address for USDC payouts (`0x` + 40 hex chars).
 - `drawdown_criteria` (string, optional): `"trailing"` (default) or `"static"` — see [Static vs. Trailing Drawdown Rules](#static-vs-trailing-drawdown-rules). Fixed for the life of the subaccount once created. HL-linked subaccounts always get `"trailing"` regardless of what's passed. Instant Funded buckets (`SUBACCOUNT_FUNDED`, `PRO_CHALLENGE_FROM_STANDARD`) accept only `"trailing"` for standard subaccounts.
@@ -1570,15 +1652,18 @@ Register the entity miner's public REST gateway URL with the validator. The vali
   "entity_hotkey": "5GhDr3xy...abc",
   "entity_coldkey": "5FxY...",
   "endpoint_url": "https://my-gateway.example.com",
-  "signature": "0x..."
+  "nonce": "a-single-use-string",
+  "timestamp": 1733300000000,
+  "signature": "1234567890abcdef..."
 }
 ```
 
 **Parameters:**
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
 - `entity_coldkey` (string, required): The entity's coldkey SS58 address
-- `endpoint_url` (string, required): Publicly reachable URL of the entity miner gateway
-- `signature` (string, required): Coldkey signature over sorted-JSON of `{endpoint_url, entity_coldkey, entity_hotkey}`
+- `endpoint_url` (string, required): Publicly reachable URL of the entity miner gateway; must be a string
+- `nonce` (string, required) and `timestamp` (int, ms, required): single use (see [Signed Coldkey Requests](#signed-coldkey-requests))
+- `signature` (string, required): Coldkey signature over sorted-JSON of `{action: "set_endpoint", endpoint_url, entity_coldkey, entity_hotkey, nonce, timestamp}` (the `action` is signed but not sent)
 
 **Response:**
 ```json
@@ -1666,6 +1751,8 @@ curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
 `GET /entities`
 
 Retrieve all registered entities in the system.
+
+**Authentication:** Tier 200 API key. Below the admin tier (`ValiConfig.ADMIN_API_TIER`, 500), a key whose alias is a registered entity hotkey (an entity's own key) lists only that entity.
 
 **Response:**
 ```json
@@ -2553,6 +2640,8 @@ This section is only included if the subaccount is eliminated.
 
 Manually eliminate a subaccount. This permanently disables trading for the subaccount.
 
+**Authentication:** An admin API key (tier 500, `ValiConfig.ADMIN_API_TIER`) or the API key of the entity that owns the subaccount (tier 200, its alias the entity hotkey, as issued by [`POST /request-api-key`](#request-entity-api-key)). Any other tier 200 key gets `403`.
+
 **Request Body:**
 ```json
 {
@@ -2572,13 +2661,13 @@ Manually eliminate a subaccount. This permanently disables trading for the subac
 
 **Parameters:**
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
-- `subaccount_id` (int, required): The subaccount ID to eliminate
-- `reason` (string, optional): Reason for elimination (default: "manual_elimination")
+- `subaccount_id` (int, required): The subaccount ID to eliminate, a non-negative JSON integer (a string is rejected with 400)
+- `reason` (string, optional): Reason for elimination, at most 256 characters (default: "manual_elimination")
 
 **Example:**
 ```bash
 curl -X POST http://localhost:48888/entity/subaccount/eliminate \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
+  -H "Authorization: Bearer YOUR_ENTITY_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{
     "entity_hotkey": "5GhDr3xy...abc",
@@ -2598,6 +2687,8 @@ curl -X POST http://localhost:48888/entity/subaccount/eliminate \
 `POST /entity/subaccount/payout`
 
 Calculate payout for a subaccount based on debt ledger checkpoints within a specified time range. This endpoint aggregates performance data from the debt ledger to determine earnings over a period.
+
+**Authentication:** Tier 200 API key. An entity's key gets a result only for its own subaccounts and `403` for any other, checked as a [one-hotkey read](#reading-one-hotkeys-data) of the subaccount's synthetic hotkey; admin and other tier 200 keys read any subaccount.
 
 **Request Body:**
 ```json
@@ -2672,20 +2763,18 @@ curl -X POST http://localhost:48888/entity/subaccount/payout \
 
 ### Entity Trading Workflow
 
-**1. Register as an entity miner:**
+**1. Register as an entity miner** (coldkey-signed, see [Signed Coldkey Requests](#signed-coldkey-requests)):
 ```bash
 curl -X POST http://localhost:48888/entity/register \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"entity_hotkey": "5GhDr..."}'
+  -d '{"entity_coldkey": "5FxY...", "entity_hotkey": "5GhDr...", "nonce": "a-single-use-string", "timestamp": 1733300000000, "signature": "1234567890abcdef..."}'
 ```
 
-**2. Create subaccounts:**
+**2. Create subaccounts** (coldkey-signed):
 ```bash
 curl -X POST http://localhost:48888/entity/create-subaccount \
-  -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"entity_hotkey": "5GhDr..."}'
+  -d '{"entity_coldkey": "5FxY...", "entity_hotkey": "5GhDr...", "account_size": 50000.0, "asset_class": "crypto", "nonce": "another-single-use-string", "timestamp": 1733300000000, "signature": "1234567890abcdef..."}'
 ```
 
 **3. Place orders using synthetic hotkeys:**
@@ -2707,32 +2796,34 @@ curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
 ### Entity Management with Python
 
 ```python
+import json, secrets, time
+import bittensor as bt
 import requests
 
-API_KEY = "YOUR_TIER_200_API_KEY"
+API_KEY = "YOUR_ENTITY_API_KEY"
 BASE_URL = "http://localhost:48888"
 HEADERS = {
     "Authorization": f"Bearer {API_KEY}",
     "Content-Type": "application/json"
 }
+coldkey = bt.wallet(name="my_wallet").coldkey
+
+def signed(action, fields):
+    body = {**fields, "nonce": secrets.token_urlsafe(), "timestamp": int(time.time() * 1000)}
+    message = json.dumps({"action": action, **body}, sort_keys=True).encode("utf-8")
+    body["signature"] = coldkey.sign(message).hex()
+    return body
+
+keys = {"entity_coldkey": coldkey.ss58_address, "entity_hotkey": "5GhDr3xy...abc"}
 
 # Register entity
-response = requests.post(
-    f"{BASE_URL}/entity/register",
-    headers=HEADERS,
-    json={
-        "entity_hotkey": "5GhDr3xy...abc",
-        "collateral_amount": 5000.0,
-        "max_subaccounts": 10
-    }
-)
+response = requests.post(f"{BASE_URL}/entity/register", json=signed("entity_register", keys))
 print(f"Entity registered: {response.json()}")
 
 # Create subaccount
 response = requests.post(
     f"{BASE_URL}/entity/create-subaccount",
-    headers=HEADERS,
-    json={"entity_hotkey": "5GhDr3xy...abc"}
+    json=signed("create_subaccount", {**keys, "account_size": 50000.0, "asset_class": "crypto"})
 )
 subaccount = response.json()["subaccount"]
 synthetic_hotkey = subaccount["synthetic_hotkey"]
@@ -2777,7 +2868,7 @@ All entity endpoints may return the following error responses:
   "error": "Unauthorized access"
 }
 ```
-Missing or invalid API key.
+Missing or invalid API key, or on a [coldkey-signed request](#signed-coldkey-requests) a bad signature, a reused nonce or a timestamp outside the window.
 
 **403 Forbidden:**
 ```json
@@ -2785,7 +2876,7 @@ Missing or invalid API key.
   "error": "Your API key does not have access to tier 200 data"
 }
 ```
-API key does not have tier 200 access required for entity management, or (`"This API key may only read its own entity and subaccounts"`) an entity's key reading another entity's data.
+API key does not have tier 200 access required for entity management, or (`"This API key may only read its own entity and subaccounts"`) an entity's key reading another entity's data, or (`"This API key may only eliminate its own entity's subaccounts"`) a key below the admin tier eliminating a subaccount of an entity other than its own.
 
 **404 Not Found:**
 ```json

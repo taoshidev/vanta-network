@@ -580,7 +580,10 @@ class EntityManager(ValidatorBroadcastBase):
         payout_scale = (ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER
                         if initial_bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD else None)
 
-        # Validate account size (must be <= MAX_SUBACCOUNT_ACCOUNT_SIZE)
+        # Validate account size (a finite positive number, at most MAX_SUBACCOUNT_ACCOUNT_SIZE)
+        if (isinstance(account_size, bool) or not isinstance(account_size, (int, float))
+                or not math.isfinite(account_size) or account_size <= 0):
+            return False, None, f"Account size {account_size!r} must be a positive number", False
         if account_size > ValiConfig.MAX_SUBACCOUNT_ACCOUNT_SIZE:
             return False, None, (
                 f"Account size ${account_size} exceeds maximum allowed "

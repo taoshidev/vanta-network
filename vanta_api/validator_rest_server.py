@@ -1556,22 +1556,45 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if vanta_cli_error:
                 return jsonify({'error': vanta_cli_error}), 400
 
-            # Validate required fields for signed withdrawal
-            required_fields = ['asset_selection', 'miner_coldkey', 'miner_hotkey', 'signature']
+            # Validate required fields for the signed selection
+            required_fields = ['asset_selection', 'miner_coldkey', 'miner_hotkey', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field}'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+            if not isinstance(data['asset_selection'], str):
+                return jsonify({'error': 'asset_selection must be a string'}), 400
 
-            # Verify the withdrawal signature
-            keypair = Keypair(ss58_address=data['miner_coldkey'])
+            # Verify signature over the action, the selection, the keys, a nonce and a timestamp
+            try:
+                keypair = Keypair(ss58_address=data['miner_coldkey'])
+                Keypair(ss58_address=data['miner_hotkey'])
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
+                                         'signature a hex string and timestamp an integer'}), 400
             message = json.dumps({
+                "action": "asset_selection",
                 "asset_selection": data['asset_selection'],
                 "miner_coldkey": data['miner_coldkey'],
-                "miner_hotkey": data['miner_hotkey']
+                "miner_hotkey": data['miner_hotkey'],
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
-            is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Asset selection request unauthorized'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{data['miner_coldkey']}::{data['miner_hotkey']}::asset_selection",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
 
             # Verify coldkey-hotkey ownership using subtensor
             owns_hotkey = self._verify_coldkey_owns_hotkey(data['miner_coldkey'], data['miner_hotkey'])
@@ -1988,7 +2011,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Supports preview mode (default) which computes the rebuilt state without persisting,
         and an optional open_ms_after filter to only include positions opened after a timestamp.
 
-        Requires tier 200 access.
+        Requires an admin API key (ValiConfig.ADMIN_API_TIER). preview is a boolean (default true) and
+        open_ms_after an integer or null.
 
         Example:
         curl -X POST http://localhost:48888/miner-account/rebuild/<hotkey> \\
@@ -1996,18 +2020,26 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -H "Content-Type: application/json" \\
           -d '{"open_ms_after": 1700000000000, "preview": true}'
         """
-        # Auth check - tier 200 required
+        # Auth check - admin tier required
         api_key = self._get_api_key_safe()
         if not self.is_valid_api_key(api_key):
             return jsonify({'error': 'Unauthorized access'}), 401
-        if not self.can_access_tier(api_key, 200):
-            return jsonify({'error': 'Rebuild endpoint requires tier 200 access'}), 403
+        if not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+            return jsonify({'error': f'Rebuild endpoint requires tier {ValiConfig.ADMIN_API_TIER} access'}), 403
 
         try:
             # Parse request body
-            data = request.get_json(silent=True) or {}
+            data = request.get_json(silent=True)
+            if data is None:
+                data = {}
+            if not isinstance(data, dict):
+                return jsonify({'error': 'Request body must be a JSON object'}), 400
             open_ms_after = data.get('open_ms_after')
             preview = data.get('preview', True)
+            if not isinstance(preview, bool):
+                return jsonify({'error': 'preview must be a boolean'}), 400
+            if open_ms_after is not None and (isinstance(open_ms_after, bool) or not isinstance(open_ms_after, int)):
+                return jsonify({'error': 'open_ms_after must be an integer or null'}), 400
 
             # Snapshot original account
             original_account = self._miner_account_client.get_account(hotkey)
@@ -2732,8 +2764,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "entity_hotkey": "5GhDr...",
             "entity_coldkey": "5FxY...",
-            "max_subaccounts": 500,
-            "signature": "0x..."
+            "nonce": "<random>",
+            "timestamp": 1700000000000,
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
           }'
         """
         # Check if entity client is available
@@ -2760,24 +2793,44 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field}'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
 
-            # Verify signature
-            keypair = Keypair(ss58_address=entity_coldkey)
+            # Verify signature over the action, the keys, a nonce and a timestamp
+            try:
+                keypair = Keypair(ss58_address=entity_coldkey)
+                Keypair(ss58_address=entity_hotkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'entity_coldkey and entity_hotkey must be SS58 addresses, '
+                                         'signature a hex string and timestamp an integer'}), 400
             message = json.dumps({
+                "action": "entity_register",
                 "entity_coldkey": entity_coldkey,
-                "entity_hotkey": entity_hotkey
+                "entity_hotkey": entity_hotkey,
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
-
-            is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Entity registration unauthorized'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}::entity_register",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
 
             # Verify coldkey-hotkey ownership using subtensor
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)
@@ -2814,7 +2867,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "entity_coldkey": "5FxY...",
             "entity_hotkey": "5GhDr...",
-            "signature": "0x..."
+            "nonce": "<random>",
+            "timestamp": 1700000000000,
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'request_api_key', entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
           }'
         """
         if not self._entity_client:
@@ -2828,24 +2883,45 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not data:
                 return jsonify({'error': 'Invalid JSON body'}), 400
 
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'signature']
+            # Validate required fields
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field}'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
 
-            # Verify coldkey signature (same pattern as register_entity)
-            keypair = Keypair(ss58_address=entity_coldkey)
+            # Verify signature over the action, the keys, a nonce and a timestamp
+            try:
+                keypair = Keypair(ss58_address=entity_coldkey)
+                Keypair(ss58_address=entity_hotkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'entity_coldkey and entity_hotkey must be SS58 addresses, '
+                                         'signature a hex string and timestamp an integer'}), 400
             message = json.dumps({
+                "action": "request_api_key",
                 "entity_coldkey": entity_coldkey,
-                "entity_hotkey": entity_hotkey
+                "entity_hotkey": entity_hotkey,
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
-
-            is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Request unauthorized'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}::request_api_key",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
 
             # Verify coldkey owns hotkey
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)
@@ -2962,12 +3038,13 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             is_hl = 'hl_address' in data
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'account_size', 'asset_class', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'account_size', 'asset_class', 'nonce', 'timestamp', 'signature']
             if is_hl:
                 required_fields.append('hl_address')
             missing_fields = [field for field in required_fields if field not in data]
             if missing_fields:
-                return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)}'}), 400
+                return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)} '
+                                         f'(signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -2983,9 +3060,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             bucket = data.get('bucket')
             pro_account_size = data.get('pro_account_size')
             eod_hwm_threshold = data.get('eod_hwm_threshold')
-            # Optional idempotency key. Deliberately NOT part of the signed
-            # payload so that a gateway sending it still verifies against an
-            # older validator, and vice versa. Absent/None => today's behavior (no dedupe).
+            # Optional idempotency key, signed when sent. Absent/None => no dedupe.
             # required_fields must NEVER gain 'client_ref' — it stays optional.
             client_ref = data.get('client_ref')
             if client_ref is not None:
@@ -3008,7 +3083,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # Validate account_size is a positive number
             try:
                 account_size = float(account_size)
-                if account_size <= 0:
+                if not math.isfinite(account_size) or account_size <= 0:
                     return jsonify({'error': 'account_size must be a positive number'}), 400
             except (TypeError, ValueError):
                 return jsonify({'error': 'account_size must be a valid number'}), 400
@@ -3047,12 +3122,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             # Verify signature
             t0 = time.time()
-            keypair = Keypair(ss58_address=entity_coldkey)
+            try:
+                keypair = Keypair(ss58_address=entity_coldkey)
+                Keypair(ss58_address=entity_hotkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'entity_coldkey and entity_hotkey must be SS58 addresses, '
+                                         'signature a hex string and timestamp an integer'}), 400
             sig_dict = {
+                "action": "create_subaccount",
                 "account_size": account_size,
                 "asset_class": asset_class,
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp'],
             }
             if collateral_exempt:
                 sig_dict["collateral_exempt"] = collateral_exempt
@@ -3062,15 +3147,28 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     sig_dict["payout_address"] = payout_address
             # Signed only when sent, so a legacy request without them verifies unchanged
             for name, value in (("intraday_drawdown_threshold", intraday_drawdown_threshold), ("bucket", bucket),
-                                ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold)):
+                                ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold),
+                                ("drawdown_criteria", data.get('drawdown_criteria')), ("leverage_tier", leverage_tier),
+                                ("client_ref", client_ref)):
                 if value is not None:
                     sig_dict[name] = value
             message = json.dumps(sig_dict, sort_keys=True).encode('utf-8')
 
-            is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
             timings['verify_signature'] = int((time.time() - t0) * 1000)
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Subaccount creation unauthorized'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}::create_subaccount",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
 
             collateral_exempt = bool(collateral_exempt)
 
@@ -3175,6 +3273,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         try:
             # Get all entities via RPC
             entities = self._entity_client.get_all_entities()
+            # Below the admin tier, a key whose alias is a registered entity lists only that entity
+            if not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+                alias = self.api_key_to_alias.get(api_key)
+                if alias in entities:
+                    entities = {alias: entities[alias]}
 
             return jsonify({
                 'status': 'success',
@@ -3472,6 +3575,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -H "Authorization: Bearer YOUR_API_KEY" \\
           -H "Content-Type: application/json" \\
           -d '{"entity_hotkey": "5GhDr...", "subaccount_id": 0, "reason": "manual_elimination"}'
+
+        Requires an admin API key (ValiConfig.ADMIN_API_TIER) or the API key of the entity that owns the
+        subaccount (tier 200, its alias the entity hotkey).
         """
         # Check API key authentication
         api_key = self._get_api_key_safe()
@@ -3504,12 +3610,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             entity_hotkey = data['entity_hotkey']
             subaccount_id = data['subaccount_id']
             reason = data.get('reason', 'manual_elimination')
+            if not isinstance(entity_hotkey, str):
+                return jsonify({'error': 'entity_hotkey must be a string'}), 400
+            if not isinstance(reason, str) or len(reason) > 256:
+                return jsonify({'error': 'reason must be a string of at most 256 characters'}), 400
 
-            # Validate subaccount_id is an integer
-            try:
-                subaccount_id = int(subaccount_id)
-            except (ValueError, TypeError):
-                return jsonify({'error': 'subaccount_id must be an integer'}), 400
+            # Only an admin key or the owning entity's key eliminates a subaccount
+            if (not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER)
+                    and self.api_key_to_alias.get(api_key) != entity_hotkey):
+                return jsonify({'error': 'This API key may only eliminate its own entity\'s subaccounts'}), 403
+
+            # Validate subaccount_id is a non-negative integer
+            if isinstance(subaccount_id, bool) or not isinstance(subaccount_id, int) or subaccount_id < 0:
+                return jsonify({'error': 'subaccount_id must be a non-negative integer'}), 400
 
             # Eliminate subaccount via RPC
             success, message = self._entity_client.eliminate_subaccount(
@@ -4253,6 +4366,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             )
 
             if payout_data:
+                # An entity key reads only its own subaccounts; admin and other keys as before
+                auth_error, _ = self._authorize_hotkey_read(payout_data.get('hotkey') or '', tier_required=200)
+                if auth_error:
+                    return auth_error
                 return jsonify({
                     'status': 'success',
                     'data': payout_data,
@@ -4286,7 +4403,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "entity_hotkey": "5GhDr...",
             "entity_coldkey": "5FxY...",
             "endpoint_url": "https://my-gateway.example.com",
-            "signature": "0x..."
+            "nonce": "<random>",
+            "timestamp": 1700000000000,
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'set_endpoint', endpoint_url, entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
           }'
         """
         if not self._entity_client:
@@ -4301,26 +4420,48 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Invalid JSON body'}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'endpoint_url', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'endpoint_url', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field}'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
             endpoint_url = data['endpoint_url']
+            if not isinstance(endpoint_url, str):
+                return jsonify({'error': 'endpoint_url must be a string'}), 400
 
-            # Verify signature
-            keypair = Keypair(ss58_address=entity_coldkey)
+            # Verify signature over the action, the keys, the URL, a nonce and a timestamp
+            try:
+                keypair = Keypair(ss58_address=entity_coldkey)
+                Keypair(ss58_address=entity_hotkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'entity_coldkey and entity_hotkey must be SS58 addresses, '
+                                         'signature a hex string and timestamp an integer'}), 400
             message = json.dumps({
+                "action": "set_endpoint",
                 "endpoint_url": endpoint_url,
                 "entity_coldkey": entity_coldkey,
-                "entity_hotkey": entity_hotkey
+                "entity_hotkey": entity_hotkey,
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
-
-            is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}::set_endpoint",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
 
             # Verify coldkey-hotkey ownership
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)

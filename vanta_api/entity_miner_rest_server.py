@@ -26,6 +26,8 @@ import os
 import queue
 import re
 import threading
+import math
+import secrets
 import time
 import uuid
 from collections import deque
@@ -650,10 +652,15 @@ class EntityMinerRestServer(MinerRestServer):
             entity_coldkey = self._coldkey.ss58_address
 
             # Sign the message (sorted keys)
+            nonce = secrets.token_urlsafe()
+            timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
             message_dict = {
+                "action": "set_endpoint",
                 "endpoint_url": endpoint_url,
                 "entity_coldkey": entity_coldkey,
-                "entity_hotkey": entity_hotkey
+                "entity_hotkey": entity_hotkey,
+                "nonce": nonce,
+                "timestamp": timestamp,
             }
             message = json.dumps(message_dict, sort_keys=True).encode('utf-8')
             signature = self._coldkey.sign(message).hex()
@@ -662,6 +669,8 @@ class EntityMinerRestServer(MinerRestServer):
                 "entity_hotkey": entity_hotkey,
                 "entity_coldkey": entity_coldkey,
                 "endpoint_url": endpoint_url,
+                "nonce": nonce,
+                "timestamp": timestamp,
                 "signature": signature
             }
 
@@ -1144,7 +1153,7 @@ class EntityMinerRestServer(MinerRestServer):
                     'message': f"Invalid asset_class: {asset_class}. Must be one of crypto, forex, equities, commodities, hl_all, all_markets"
                 }), 400
 
-            if account_size <= 0:
+            if not math.isfinite(account_size) or account_size <= 0:
                 return jsonify({'status': 'error', 'message': 'account_size must be positive'}), 400
 
             bucket = request_data.get("bucket")
@@ -1200,11 +1209,16 @@ class EntityMinerRestServer(MinerRestServer):
 
         # 4. Sign message
         try:
+            nonce = secrets.token_urlsafe()
+            timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
             message_dict = {
+                "action": "create_subaccount",
                 "account_size": account_size,
                 "asset_class": asset_class,
                 "entity_coldkey": self._coldkey.ss58_address,
                 "entity_hotkey": self._hotkey.ss58_address,
+                "nonce": nonce,
+                "timestamp": timestamp,
             }
             if collateral_exempt:
                 message_dict["collateral_exempt"] = collateral_exempt
@@ -1212,9 +1226,11 @@ class EntityMinerRestServer(MinerRestServer):
                 message_dict["hl_address"] = hl_address
                 if payout_address is not None:
                     message_dict["payout_address"] = payout_address
-            # Signed only when sent, so a request without them signs the legacy field set
+            # Signed when sent
             for name, value in (("intraday_drawdown_threshold", intraday_drawdown_threshold), ("bucket", bucket),
-                                ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold)):
+                                ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold),
+                                ("drawdown_criteria", drawdown_criteria), ("leverage_tier", leverage_tier),
+                                ("client_ref", client_ref)):
                 if value is not None:
                     message_dict[name] = value
             message = json.dumps(message_dict, sort_keys=True).encode('utf-8')
@@ -1231,8 +1247,10 @@ class EntityMinerRestServer(MinerRestServer):
                 "account_size": account_size,
                 "asset_class": asset_class,
                 "drawdown_criteria": drawdown_criteria,
+                "nonce": nonce,
+                "timestamp": timestamp,
                 "signature": signature,
-                "version": "2.2.1"
+                "version": ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION
             }
             if collateral_exempt:
                 payload["collateral_exempt"] = collateral_exempt
@@ -1243,8 +1261,6 @@ class EntityMinerRestServer(MinerRestServer):
                                 ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold)):
                 if value is not None:
                     payload[name] = value
-            # client_ref rides unsigned alongside drawdown_criteria and is never
-            # added to message_dict, so it never changes the coldkey signature.
             if client_ref is not None:
                 payload["client_ref"] = client_ref
             if is_hl:
@@ -1277,7 +1293,6 @@ class EntityMinerRestServer(MinerRestServer):
                         self._save_hl_mappings()
 
                 if self.slack_notifier:
-                    from datetime import datetime, timezone
                     timestamp = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
                     if is_hl:
                         payout_line = f"Payout Address: {payout_address}\n" if payout_address else ""

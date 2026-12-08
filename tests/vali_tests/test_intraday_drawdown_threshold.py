@@ -5,6 +5,8 @@ PRO_FUNDED, which always runs the pro defaults. A subaccount that chooses none k
 The other rule (static or EOD) is unchanged.
 """
 import json
+import time
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -210,6 +212,8 @@ def validator(keys):
     server._entity_client.create_subaccount.return_value = (True, {"synthetic_hotkey": "hk_0"}, "created")
     server._entity_client.create_hl_subaccount.return_value = (True, {"synthetic_hotkey": "hk_0"}, "created")
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
+    from vanta_api.nonce_manager import NonceManager
+    server.nonce_manager = NonceManager()
     app = Flask(__name__)
     app.config['TESTING'] = True
     app.route("/entity/create-subaccount", methods=["POST"])(server.create_subaccount)
@@ -217,14 +221,15 @@ def validator(keys):
 
 
 def _signed_create_body(keys, hl: bool = False, unsigned: dict | None = None, **options) -> dict:
-    """A create body as the gateway sends it: the legacy field set plus any options, all signed.
-    `unsigned` is merged in after signing, to model a request altered in transit."""
+    """A create body as the gateway sends it: the base field set, a nonce and a timestamp plus any options, all
+    signed with the action. `unsigned` is merged in after signing, to model a request altered in transit."""
     coldkey, hotkey = keys
     signed = {"account_size": 100_000.0, "asset_class": "hl_all" if hl else "crypto",
-              "entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address, **options}
+              "entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address,
+              "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000), **options}
     if hl:
         signed["hl_address"] = HL_ADDRESS
-    message = json.dumps(signed, sort_keys=True).encode("utf-8")
+    message = json.dumps({**signed, "action": "create_subaccount"}, sort_keys=True).encode("utf-8")
     return {**signed, "signature": coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION,
             **(unsigned or {})}
 
@@ -330,7 +335,11 @@ def _gateway_post(client, body):
 
 def _assert_signed_over(keys, payload, *option_names):
     signed = {k: payload[k] for k in ("account_size", "asset_class", "entity_coldkey", "entity_hotkey",
-                                      *option_names)}
+                                      "nonce", "timestamp", *option_names)}
+    signed["action"] = "create_subaccount"
+    for name in ("drawdown_criteria", "leverage_tier", "client_ref"):
+        if payload.get(name) is not None:
+            signed[name] = payload[name]
     if "hl_address" in payload:
         signed["hl_address"] = payload["hl_address"]
     message = json.dumps(signed, sort_keys=True).encode("utf-8")
@@ -359,8 +368,8 @@ def test_gateway_signs_instant_funded_options(gateway, keys):
 
 
 def test_gateway_signs_only_the_legacy_field_set_without_options(gateway, keys):
-    """A request with no creation options signs exactly what a legacy gateway signs, so either
-    gateway verifies against either validator."""
+    """A request with no creation options signs only the base field set, the action, the nonce and the
+    timestamp."""
     resp, post = _gateway_post(gateway, {"account_size": 100_000, "asset_class": "crypto"})
     assert resp.status_code == 200, resp.data
     payload = post.call_args.kwargs["json"]
@@ -435,8 +444,7 @@ def test_validator_rejects_static_instant_funded(validator, keys):
 def test_validator_ignores_static_sent_for_hl_instant_funded(validator, keys):
     """HL-linked subaccounts are always trailing, so a stray static is not a reason to refuse them."""
     server, client = validator
-    body = _signed_create_body(keys, hl=True, **HL_INSTANT_FUNDED)
-    body["drawdown_criteria"] = "static"
+    body = _signed_create_body(keys, hl=True, drawdown_criteria="static", **HL_INSTANT_FUNDED)
     resp = client.post("/entity/create-subaccount", json=body)
     assert resp.status_code == 200, resp.data
     server._entity_client.create_hl_subaccount.assert_called_once()

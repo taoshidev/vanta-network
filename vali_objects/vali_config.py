@@ -115,6 +115,9 @@ class ValiConfig:
 
     # minimum required vanta-cli version
     VANTA_CLI_MINIMUM_VERSION = "2.2.1"
+    # First vanta-cli that signs entity register / request-api-key / create-subaccount / asset-selection
+    # with an action, nonce and timestamp (named in the error a request without them gets)
+    VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION = "3.3.0"
 
     DAYS_IN_YEAR_CRYPTO = 365  # annualization factor
     DAYS_IN_YEAR_FOREX = 252

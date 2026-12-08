@@ -706,6 +706,8 @@ vanta entity register --wallet-name <wallet> --wallet-hotkey <entity>
 vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --network test
 ```
 
+`vanta entity register`, `vanta entity apikey` and subaccount creation need vanta-cli 3.3.0 or later; the validator answers an older client's request with a 400 naming that version.
+
 On success, the entity hotkey is assigned to the `ENTITY` bucket and receives a baseline 4× dust weight in the incentive system.
 
 ### 7. Obtain Validator API Key
@@ -975,11 +977,11 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 | POST | `/entity/register` | Register a new entity (requires coldkey signature + 1,000 Theta)  |
 | POST | `/entity/create-subaccount` | Create a subaccount (requires coldkey signature + collateral)     |
 | GET | `/entity/<entity_hotkey>` | Get entity data and subaccount list                               |
-| GET | `/entities` | List all registered entities                                      |
+| GET | `/entities` | List all registered entities (an entity's key: its own entity only) |
 | GET | `/entity/subaccount/<synthetic_hotkey>` | Get subaccount dashboard data (deprecated, use v2 endpoint below) |
 | GET | `/v2/entity/subaccount/<synthetic_hotkey>` | Get v2 subaccount dashboard data                                  |
-| POST | `/entity/subaccount/payout` | Calculate payout for a subaccount by UUID and time range          |
-| POST | `/entity/subaccount/eliminate` | Manually eliminate a subaccount                                   |
+| POST | `/entity/subaccount/payout` | Calculate payout for a subaccount by UUID and time range (an entity's key: its own subaccounts only) |
+| POST | `/entity/subaccount/eliminate` | Manually eliminate a subaccount (admin key, or the owning entity's own key) |
 
 #### POST /entity/register
 
@@ -987,11 +989,15 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
+  "nonce": "<single_use_string>",
+  "timestamp": 1733300000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is produced by signing `{"entity_coldkey": "...", "entity_hotkey": "..."}` (JSON, sorted keys) with the coldkey.
+The signature is produced by signing `{"action": "entity_register", "entity_coldkey": "...", "entity_hotkey": "...", "nonce": "...", "timestamp": ...}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body.
+
+Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window; a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 naming vanta-cli >= 3.3.0. vanta-cli 3.3.0 and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
 
 #### POST /entity/create-subaccount
 
@@ -1003,11 +1009,13 @@ The signature is produced by signing `{"entity_coldkey": "...", "entity_hotkey":
   "asset_class": "crypto",
   "drawdown_criteria": "trailing",
   "intraday_drawdown_threshold": 0.03,
+  "nonce": "<single_use_string>",
+  "timestamp": 1733300000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature covers `{account_size, admin, asset_class, entity_coldkey, entity_hotkey}` (JSON, sorted keys). `drawdown_criteria` is optional (defaults to `"trailing"` if omitted) and is not currently part of the signed payload. `intraday_drawdown_threshold` (`0.03` or `0.05`; omitted keeps each bucket's default), `bucket`, `pro_account_size` and `eod_hwm_threshold` (see [Instant Funded](#instant-funded)) are optional and each is added to the signed payload when sent; an omitted one is left out, so a request without any of them signs the legacy field set.
+The signature covers `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, nonce, timestamp}` (JSON, sorted keys; `action` is signed but not sent), plus `collateral_exempt` when true. `drawdown_criteria` is optional (defaults to `"trailing"` if omitted). `drawdown_criteria`, `intraday_drawdown_threshold` (`0.03` or `0.05`; omitted keeps each bucket's default), `bucket`, `pro_account_size`, `eod_hwm_threshold` (see [Instant Funded](#instant-funded)), `leverage_tier` and `client_ref` are optional and each is added to the signed payload when sent; an omitted one is left out.
 
 Response:
 
@@ -1268,11 +1276,13 @@ HL-linked subaccount creation (include `hl_address`; `asset_class` is always `"h
   "account_size": 10000.0,
   "hl_address": "0x1234...abcd",
   "payout_address": "0xAbCd...1234",
+  "nonce": "<single_use_string>",
+  "timestamp": 1733300000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature covers `{account_size, admin, asset_class, entity_coldkey, entity_hotkey, hl_address}` (JSON, sorted keys), plus `payout_address` if provided. An optional `intraday_drawdown_threshold` (`0.03` or `0.05`), `bucket` and `eod_hwm_threshold` are added to the signed payload when sent.
+The signature covers `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, hl_address, nonce, timestamp}` (JSON, sorted keys; `action` is signed but not sent), plus `payout_address` if provided. An optional `intraday_drawdown_threshold` (`0.03` or `0.05`), `bucket`, `eod_hwm_threshold`, `drawdown_criteria`, `leverage_tier` and `client_ref` are added to the signed payload when sent.
 
 #### Entity Miner Gateway (port 8088)
 
