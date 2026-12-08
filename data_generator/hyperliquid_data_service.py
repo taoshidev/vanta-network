@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import random
 import threading
 import time
@@ -264,7 +265,11 @@ class HyperliquidDataService(BaseDataService):
         if len(bbo) < 2 or not bbo[0] or not bbo[1]:
             return None
         timestamp_ms = round(bbo_data.get("time", TimeUtil.now_in_millis()), -3)
-        return tp, float(bbo[0]["px"]), float(bbo[1]["px"]), timestamp_ms
+        bid, ask = float(bbo[0]["px"]), float(bbo[1]["px"])
+        # Prices are finite and positive
+        if not (math.isfinite(bid) and math.isfinite(ask) and bid > 0 and ask > 0):
+            return None
+        return tp, bid, ask, timestamp_ms
 
     async def handle_msg_bbo(self, msg):
         """Handle bbo messages: update the validator price feed."""
@@ -355,7 +360,9 @@ class HyperliquidDataService(BaseDataService):
                 timeout=REST_TIMEOUT_S,
             )
             resp.raise_for_status()
-            result.update({coin: float(price) for coin, price in resp.json().items()})
+            # Prices are finite and positive; any other value is left out
+            result.update({coin: p for coin, p in ((coin, float(price)) for coin, price in resp.json().items())
+                           if math.isfinite(p) and p > 0})
         except Exception as e:
             logger.error(f"Hyperliquid REST allMids (default dex) failed: {type(e).__name__}: {e}")
 
@@ -373,7 +380,9 @@ class HyperliquidDataService(BaseDataService):
                     timeout=REST_TIMEOUT_S,
                 )
                 resp.raise_for_status()
-                result.update({coin: float(price) for coin, price in resp.json().items()})
+                # Prices are finite and positive; any other value is left out
+                result.update({coin: p for coin, p in ((coin, float(price)) for coin, price in resp.json().items())
+                               if math.isfinite(p) and p > 0})
             except Exception as e:
                 logger.error(f"Hyperliquid REST allMids (dex={dex}) failed: {type(e).__name__}: {e}")
 
@@ -394,6 +403,9 @@ class HyperliquidDataService(BaseDataService):
                 return None
             best_bid = float(levels[0][0]["px"])
             best_ask = float(levels[1][0]["px"])
+            # Prices are finite and positive
+            if not (math.isfinite(best_bid) and math.isfinite(best_ask) and best_bid > 0 and best_ask > 0):
+                return None
             return best_bid, best_ask
         except Exception as e:
             logger.error(f"Hyperliquid REST l2Book({coin}) failed: {type(e).__name__}: {e}")
@@ -466,7 +478,9 @@ class HyperliquidDataService(BaseDataService):
             if not raw:
                 break  # Give up; caller will treat whatever we've gathered so far as the covered range.
             for c in raw:
-                candles.append(_Candle(int(c["t"]), float(c["c"]), candle_span_ms))
+                close = float(c["c"])
+                if math.isfinite(close) and close > 0:  # prices are finite and positive
+                    candles.append(_Candle(int(c["t"]), close, candle_span_ms))
             last_ts = int(raw[-1]["t"])
             if last_ts < chunk_start:  # Safety: no forward progress, avoid looping forever.
                 break
@@ -511,6 +525,9 @@ class HyperliquidDataService(BaseDataService):
         # Pick the candle whose open time is closest to (and not after) target_ms.
         best = min(candles, key=lambda c: abs(target_ms - int(c["t"])))
         candle_start_ms = int(best["t"])
+        # Prices are finite and positive
+        if not all(math.isfinite(float(best[k])) and float(best[k]) > 0 for k in ("o", "c", "h", "l")):
+            return None
 
         return PriceSource(
             source=f"{HYPERLIQUID_PROVIDER_NAME}_candle",
@@ -645,7 +662,7 @@ class HyperliquidDataService(BaseDataService):
             return None
 
         best_price = float(asks[0]["px"]) if is_buy else float(bids[0]["px"])
-        if best_price <= 0:
+        if not math.isfinite(best_price) or best_price <= 0:
             return None
 
         side = "asks" if is_buy else "bids"
@@ -719,7 +736,7 @@ class HyperliquidDataService(BaseDataService):
             return None
 
         mid = (float(bids[0]["px"]) + float(asks[0]["px"])) / 2.0
-        if mid <= 0:
+        if not math.isfinite(mid) or mid <= 0:
             return None
 
         side = "asks" if is_buy else "bids"

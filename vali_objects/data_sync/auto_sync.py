@@ -17,7 +17,7 @@ from vali_objects.position_management.position_manager_server import PositionMan
 from vali_objects.data_sync.validator_sync_base import ValidatorSyncBase
 from entity_management.entity_server import EntityServer
 
-from vali_objects.vali_config import RPCConnectionMode
+from vali_objects.vali_config import RPCConnectionMode, ValiConfig
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_server import PerfLedgerServer
 import logging
 from shared_objects.log import logger
@@ -68,14 +68,25 @@ class PositionSyncer(ValidatorSyncBase):
         # URL of the zip file
         url = self.fname_to_url(fname)
         try:
-            # Send HTTP GET request to the URL
-            response = requests.get(url)
-            response.raise_for_status()  # Raises an HTTPError for bad responses
+            # Send HTTP GET request to the URL; the download and its decompressed size are bounded
+            # (ValiConfig.CHECKPOINT_MAX_DOWNLOAD_BYTES / CHECKPOINT_MAX_DECOMPRESSED_BYTES)
+            with requests.get(url, timeout=ValiConfig.CHECKPOINT_REQUEST_TIMEOUT_S, stream=True) as response:
+                response.raise_for_status()  # Raises an HTTPError for bad responses
+                compressed = io.BytesIO()
+                for chunk in response.iter_content(chunk_size=1024 * 1024):
+                    compressed.write(chunk)
+                    if compressed.tell() > ValiConfig.CHECKPOINT_MAX_DOWNLOAD_BYTES:
+                        logger.error(f"Checkpoint download exceeds {ValiConfig.CHECKPOINT_MAX_DOWNLOAD_BYTES} bytes")
+                        return None
+            compressed.seek(0)
 
             # Read the content of the gz file from the response
-            with gzip.GzipFile(fileobj=io.BytesIO(response.content)) as gz_file:
+            with gzip.GzipFile(fileobj=compressed) as gz_file:
                 # Decode the gzip content to a string
-                json_bytes = gz_file.read()
+                json_bytes = gz_file.read(ValiConfig.CHECKPOINT_MAX_DECOMPRESSED_BYTES + 1)
+                if len(json_bytes) > ValiConfig.CHECKPOINT_MAX_DECOMPRESSED_BYTES:
+                    logger.error(f"Checkpoint decompresses past {ValiConfig.CHECKPOINT_MAX_DECOMPRESSED_BYTES} bytes")
+                    return None
                 json_str = json_bytes.decode('utf-8')
 
                 # Load JSON data from the string

@@ -511,6 +511,11 @@ class ValiConfig:
     PLAGIARISM_UPDATE_FREQUENCY_MS = 1000 * 60 * 60 # 1 hour
     PLAGIARISM_REVIEW_PERIOD_MS = 1000 * 60 * 60 * 24 * 14 # Time from plagiarism detection to elimination, 2 weeks
     PLAGIARISM_URL = "https://plagiarism.ultron.ts.taoshi.io/plagiarism" # Public domain for getting plagiarism scores
+    PLAGIARISM_REQUEST_TIMEOUT_S = 30
+    # Validator checkpoint download from the auto-sync bucket: (connect, read) timeouts and size caps
+    CHECKPOINT_REQUEST_TIMEOUT_S = (10, 120)
+    CHECKPOINT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+    CHECKPOINT_MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 
     BASE_DIR = base_directory = BASE_DIR
 

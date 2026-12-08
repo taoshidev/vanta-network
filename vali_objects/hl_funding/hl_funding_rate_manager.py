@@ -4,6 +4,7 @@ HLFundingRateManager - Fetches, caches, and persists Hyperliquid funding rates.
 Funding rates are settled hourly on HL. This manager maintains an in-memory cache
 and persists to disk for crash recovery.
 """
+import math
 import json
 import os
 import threading
@@ -79,7 +80,7 @@ class HLFundingRateManager:
                 for r in raw_rates:
                     time_ms = int(r.get("time", 0))
                     rate = float(r.get("fundingRate", 0))
-                    if time_ms > 0:
+                    if time_ms > 0 and math.isfinite(rate):  # a funding rate is a finite number
                         new_records.append({"time_ms": time_ms, "rate": rate})
 
                 if new_records:
