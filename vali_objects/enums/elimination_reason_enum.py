@@ -44,6 +44,7 @@ class EliminationReason(Enum):
     MARTINGALE = "MARTINGALE"
     # ACCOUNT_CLOSED: a miner withdrew into the collateral locked behind its account size, which closes the account
     ACCOUNT_CLOSED = "ACCOUNT_CLOSED"
+    SERVICE_VIOLATION = "SERVICE_VIOLATION"
 
     @property
     def is_intraday_drawdown(self):
