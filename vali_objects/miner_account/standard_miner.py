@@ -206,10 +206,11 @@ def closing_slash_proportion(drawdown: Optional[dict]) -> float:
 
 def elimination_slash_proportion(reason: EliminationReason, elimination_drawdown_pct: Optional[float],
                                  drawdown: Optional[dict]) -> float:
-    """The share of the locked theta an elimination takes: all of it past a drawdown limit (daily loss, static or EOD),
-    the closing share when the account closed, went inactive or left the metagraph, else the drawdown against the
-    maximum total drawdown."""
-    if reason.is_intraday_drawdown or reason.is_eod_drawdown or reason.is_static_drawdown:
+    """The share of the locked theta an elimination takes: all of it past a drawdown limit (daily loss, static or EOD)
+    or for a service violation, the closing share when the account closed, went inactive or left the metagraph, else
+    the drawdown against the maximum total drawdown."""
+    if (reason.is_intraday_drawdown or reason.is_eod_drawdown or reason.is_static_drawdown
+            or reason == EliminationReason.SERVICE_VIOLATION):
         return 1.0
     if reason in LIVE_DRAWDOWN_REASONS:
         return closing_slash_proportion(drawdown)
