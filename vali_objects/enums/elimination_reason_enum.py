@@ -44,6 +44,10 @@ class EliminationReason(Enum):
     MARTINGALE = "MARTINGALE"
     # ACCOUNT_CLOSED: a miner withdrew into the collateral locked behind its account size, which closes the account
     ACCOUNT_CLOSED = "ACCOUNT_CLOSED"
+    # SERVICE_VIOLATION: a breach of the Network Terms (manipulating prices, evaluations, scoring or payouts, or
+    # attacking validator or Vanta infrastructure), written only by an operator through the admin elimination
+    # endpoint. Takes the collateral in full: a standard account's whole locked theta, a regular miner's whole balance
+    # (up to the max theta), as any elimination takes a funded subaccount's remaining margin
     SERVICE_VIOLATION = "SERVICE_VIOLATION"
 
     @property

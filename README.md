@@ -146,18 +146,29 @@ Miners in the challenge period or the main competition, and standard accounts in
 
 After elimination, miners are not immediately deregistered from the network. They will undergo a waiting period, determined by registration timelines and the network's immunity policy, before official deregistration. Upon official deregistration, the miner forfeits registration fees paid.
 
-# Network Terms
+# Network Rules
 
-By registering a hotkey or opening an account on Vanta Network, you agree to these terms.
+Effective 12/08/2026.
 
-- **Manipulation.** Any attempt to manipulate the network (its prices, evaluations, scoring or
-  payouts) gets the hotkey eliminated, deregistered and blacklisted. Examples: trading on price
-  feed errors or stale prices, or coordinating accounts to game an evaluation.
-- **Security abuse.** Any hotkey or coldkey that attempts to gain unauthorized access to, disrupt,
-  or extract data or credentials from a validator or other Vanta infrastructure will be eliminated.
-- **Enforcement.** Eliminated accounts forfeit unpaid rewards and registration fees, and their keys
-  will not be scored if they register again. An eliminated or deregistered hotkey is permanently
-  blacklisted (see below).
+These rules apply to every hotkey and account on Vanta Network. The PEM Terms and Trader Terms incorporate them.
+
+**Exploitation and manipulation.** Any attempt to gain an advantage from a flaw, error, delay or unintended behavior in the network, or to manipulate its prices, evaluations, scoring or rewards, gets the account eliminated and its hotkey blacklisted, whether or not the attempt is profitable. This includes, without limitation:
+- trading on price feed errors, stale or delayed prices, or latency between live market data and validator prices, including trading on price differences caused by delays in network prices;
+- exploiting order timing, cooldowns, execution, fill, slippage, fee or rounding mechanics;
+- exploiting bugs, glitches, outages or data errors in validators, price feeds or other network infrastructure;
+- trading patterns designed to exploit the scoring, ranking or evaluation formulas rather than to trade the market;
+- wash trading, self-trading or other non-bona-fide orders;
+- coordinating accounts or keys to game an evaluation, scoring or rewards.
+
+Violations are identified under published detection criteria, including order markout (the price move in the seconds after a fill), and supporting order and price records. Accounts whose order markout exceeds the published threshold may have a delay of up to [3] seconds applied to their order execution while under review, and are eliminated if the review confirms exploitation.
+
+**Security abuse.** Any hotkey or coldkey that attempts to gain unauthorized access to, disrupt, or extract data or credentials from a validator or other Vanta infrastructure is eliminated and blacklisted.
+
+**Sanctions.** Wallets connected to sanctioned persons or sanctioned regions are not scored.
+
+**PEMs.** A PEM is blacklisted for any of the above, for taking traders' keys or funds, or for continuing misleading claims after notice. Its traders then keep their full rewards.
+
+**Enforcement.** An account eliminated under these rules forfeits rewards not yet paid. An account eliminated for ordinary limits, such as drawdown or failing its evaluation, still receives rewards already settled. Where an account has posted collateral, elimination under these rules forfeits all of it; elimination for ordinary limits slashes it in proportion to drawdown, as before. Forfeited and slashed collateral is burned. Eliminated accounts earn no closing bonus, and blacklisted keys are not scored if they register again.
 
 ### Hotkey Blacklisting
 

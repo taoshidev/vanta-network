@@ -1,6 +1,6 @@
 # Entity Miner
 
-Trading on Vanta Network is subject to the [Network Terms](../README.md#network-terms) (manipulation, hedging and security abuse lead to elimination and blacklisting).
+Trading on Vanta Network is subject to the [Network Terms](../README.md#network-terms) (manipulation and security abuse lead to elimination and blacklisting).
 
 Entity miners are a type of participant in the Vanta Network distinct from regular miners. Rather than operating a single trading account, an entity creates and manages multiple **subaccounts** — each acting as an independent trader competing in the network.
 
