@@ -1327,8 +1327,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # Validate amount is a positive number
             try:
                 amount = float(data['amount'])
-                if amount <= 0:
-                    return jsonify({'error': 'Amount must be a positive number'}), 400
+                if not math.isfinite(amount) or amount <= 0:
+                    return jsonify({'error': 'Amount must be a finite positive number'}), 400
             except (ValueError, TypeError):
                 return jsonify({'error': 'Amount must be a valid number'}), 400
 
@@ -1389,8 +1389,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if close_account is not True and close_account is not False:
                 return jsonify({'error': 'close_account must be a boolean'}), 400
 
+            # Field formats: SS58 keys, a hex signature, an integer timestamp
+            try:
+                keypair = Keypair(ss58_address=data['miner_coldkey'])
+                Keypair(ss58_address=data['miner_hotkey'])
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
+                                         'signature a hex string and timestamp an integer'}), 400
+
             # Verify the withdrawal signature
-            keypair = Keypair(ss58_address=data['miner_coldkey'])
             signed = {
                 "amount": data['amount'],
                 "miner_coldkey": data['miner_coldkey'],
@@ -1401,7 +1410,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if close_account:
                 signed["close_account"] = True
             message = json.dumps(signed, sort_keys=True).encode('utf-8')
-            is_valid = keypair.verify(message, bytes.fromhex(data['signature']))
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Withdrawal request unauthorized'}), 401
 
@@ -1415,7 +1427,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             is_valid, error_msg = self.nonce_manager.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
-                timestamp=int(data['timestamp'])
+                timestamp=timestamp
             )
             if not is_valid:
                 return jsonify({'error': f'{error_msg}'}), 401
@@ -1423,8 +1435,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # Validate amount is a positive number
             try:
                 amount = float(data['amount'])
-                if amount <= 0:
-                    return jsonify({'error': 'Amount must be a positive number'}), 400
+                if not math.isfinite(amount) or amount <= 0:
+                    return jsonify({'error': 'Amount must be a finite positive number'}), 400
             except (ValueError, TypeError):
                 return jsonify({'error': 'Amount must be a valid number'}), 400
 
@@ -2100,6 +2112,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "wipe_positions": false,
             "reopen_force_closed_orders": false
           }'
+
+        The UUID fields are lists of strings and the flags booleans (400 otherwise).
         """
         if self.is_mainnet:
             return jsonify({'error': 'Wipe endpoint is not available on mainnet'}), 403
@@ -2111,7 +2125,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'Wipe endpoint requires tier 300 access'}), 403
 
         try:
-            data = request.get_json(silent=True) or {}
+            data = request.get_json(silent=True)
+            if data is None:
+                data = {}
+            if not isinstance(data, dict):
+                return jsonify({'error': 'Request body must be a JSON object'}), 400
+            # Field formats: lists of position UUID strings and booleans
+            for name in ('position_uuids_to_delete', 'position_uuids_to_archive'):
+                value = data.get(name, [])
+                if not isinstance(value, list) or not all(isinstance(u, str) for u in value):
+                    return jsonify({'error': f'{name} must be a list of strings'}), 400
+            for name in ('wipe_positions', 'reopen_force_closed_orders'):
+                if not isinstance(data.get(name, False), bool):
+                    return jsonify({'error': f'{name} must be a boolean'}), 400
             result = self._position_client.wipe_hotkey(
                 hotkey,
                 position_uuids_to_delete=data.get('position_uuids_to_delete', []),
@@ -2364,7 +2390,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Requires tier 500 access.
 
         Required JSON body:
-          amount: float (theta tokens)
+          amount: float (theta tokens), a finite positive JSON number
+        The hotkey is an SS58 address.
 
         Example:
         curl -X POST http://localhost:48888/admin/force-deposit/<hotkey> \\
@@ -2383,10 +2410,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             amount = data.get('amount')
             if amount is None:
                 return jsonify({'error': 'Missing required field: amount'}), 400
+            if isinstance(amount, bool) or not isinstance(amount, (int, float)) \
+                    or not math.isfinite(amount) or amount <= 0:
+                return jsonify({'error': 'amount must be a finite positive number'}), 400
+            amount = float(amount)
             try:
-                amount = float(amount)
-            except (TypeError, ValueError):
-                return jsonify({'error': 'amount must be a number'}), 400
+                Keypair(ss58_address=hotkey)
+            except Exception:
+                return jsonify({'error': 'hotkey must be an SS58 address'}), 400
 
             self._contract_client.force_deposit(amount, hotkey)
             collateral_balance = self._contract_client.get_miner_collateral_balance(hotkey)
@@ -2579,6 +2610,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Fee history entries are identified by (time_ms, fee_type). Only 'amount' is editable;
         set to 0 to zero out a fee without removing the timestamp anchor used for accrual.
 
+        Editable order fields: price, bid, ask, slippage, quote_usd_rate, usd_base_rate, leverage, value,
+        quantity, realized_pnl, margin_loan, limit_price, stop_loss, take_profit, stop_price (finite numbers;
+        the last four may be null), processed_ms (a non-negative integer), is_hl_taker (a boolean or null)
+        and order_type. Fee amounts are finite numbers and time_ms an integer.
+
         order_type is editable. quantity/value/leverage signs are normalized to the new direction.
         Changing a FLAT order to LONG/SHORT requires a quantity, which lets an accidental close be
         turned into a partial reduce, reopening the position. Rejected with 409 if another open position
@@ -2613,26 +2649,54 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if 'fee_history' in data and (not isinstance(fee_edits, list) or not fee_edits):
             return jsonify({'error': 'fee_history must be a non-empty list'}), 400
 
+        # Field formats: each order edit names an order and edits only the listed fields, with typed values
+        number_fields = {'price', 'bid', 'ask', 'slippage', 'quote_usd_rate', 'usd_base_rate', 'leverage', 'value',
+                         'quantity', 'realized_pnl', 'margin_loan'}
+        nullable_number_fields = {'limit_price', 'stop_loss', 'take_profit', 'stop_price'}
+        editable_fields = number_fields | nullable_number_fields | {'processed_ms', 'is_hl_taker', 'order_type'}
+        for edit in order_edits:
+            if not isinstance(edit, dict) or not isinstance(edit.get('order_uuid'), str) \
+                    or not isinstance(edit.get('edits'), dict) or not edit['edits']:
+                return jsonify({'error': 'Each entry in orders must have an order_uuid string and a non-empty '
+                                         'edits object'}), 400
+            for field, value in edit['edits'].items():
+                if field not in editable_fields:
+                    return jsonify({'error': f'Cannot patch field: {field}; editable fields are '
+                                             f'{sorted(editable_fields)}'}), 422
+                if field in number_fields or (field in nullable_number_fields and value is not None):
+                    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+                        return jsonify({'error': f'{field} must be a finite number'}), 400
+                elif field == 'processed_ms':
+                    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                        return jsonify({'error': 'processed_ms must be a non-negative integer'}), 400
+                elif field == 'is_hl_taker':
+                    if value is not None and not isinstance(value, bool):
+                        return jsonify({'error': 'is_hl_taker must be a boolean or null'}), 400
+        for fee_edit in fee_edits:
+            if not isinstance(fee_edit, dict):
+                return jsonify({'error': 'Each fee_history entry must be an object'}), 400
+            if 'time_ms' in fee_edit and (isinstance(fee_edit['time_ms'], bool)
+                                          or not isinstance(fee_edit['time_ms'], int)):
+                return jsonify({'error': 'fee_history time_ms must be an integer'}), 400
+            if 'amount' in fee_edit and (isinstance(fee_edit['amount'], bool)
+                                         or not isinstance(fee_edit['amount'], (int, float))
+                                         or not math.isfinite(fee_edit['amount'])):
+                return jsonify({'error': 'fee_history amount must be a finite number'}), 400
+
         try:
             position = self._position_client.get_position(hotkey, position_uuid)
             if position is None:
                 return jsonify({'error': f'Position {position_uuid} not found for hotkey {hotkey}'}), 404
 
-            patch_denylist = {'order_uuid', 'trade_pair', 'trade_pair_id'}
             # Validate all order edits before applying any
             order_by_uuid = {o.order_uuid: o for o in position.orders}
             for edit in order_edits:
-                if 'order_uuid' not in edit or 'edits' not in edit:
-                    return jsonify({'error': 'Each entry in orders must have order_uuid and edits'}), 400
-                denied = set(edit['edits']) & patch_denylist
-                if denied:
-                    return jsonify({'error': f'Cannot patch fields: {denied}'}), 422
                 if edit['order_uuid'] not in order_by_uuid:
                     return jsonify({'error': f"Order {edit['order_uuid']} not found in position"}), 404
                 if 'order_type' in edit['edits']:
                     try:
                         new_type = OrderType(edit['edits']['order_type'])
-                    except ValueError:
+                    except (ValueError, TypeError):
                         return jsonify({'error': f"Invalid order_type: {edit['edits']['order_type']}"}), 400
                     edit['edits']['order_type'] = new_type.value
                     # A FLAT order's stored quantity is derived during rebuild (-net_quantity),
@@ -2648,7 +2712,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     return jsonify({'error': 'Each fee_history entry must have time_ms, fee_type, and amount'}), 400
                 try:
                     fee_edit['fee_type'] = FeeType(fee_edit['fee_type'])
-                except ValueError:
+                except (ValueError, TypeError):
                     return jsonify({'error': f"Invalid fee_type: {fee_edit['fee_type']}"}), 400
                 key = (fee_edit['time_ms'], fee_edit['fee_type'])
                 if key not in fee_index:
@@ -3827,8 +3891,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({
                     'error': 'payout_usd is required and must be a number unless remove=true'
                 }), 400
-            if payout_usd < 0:
-                return jsonify({'error': f'payout_usd must not be negative; got {payout_usd}'}), 400
+            if not math.isfinite(payout_usd) or payout_usd < 0:
+                return jsonify({'error': f'payout_usd must be a finite non-negative number; got {payout_usd}'}), 400
 
         try:
             if remove:
