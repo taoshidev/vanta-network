@@ -396,7 +396,7 @@ class EmissionsLedger:
 
         # Create figure with 2 subplots
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 10))
-        fig.suptitle(f'Emissions Analysis for {self.hotkey[:16]}...{self.hotkey[-8:]}', fontsize=14, fontweight='bold')
+        fig.suptitle(f'Emissions Analysis for {self.hotkey}', fontsize=14, fontweight='bold')
 
         # Subplot 1: Chunk Emissions (Bar Chart with dual y-axes)
         ax1_alpha = ax1
@@ -896,7 +896,7 @@ class EmissionsLedgerManager:
             # Update ledger with coldkey if ledger exists
             if hotkey_ss58 in self.emissions_ledgers:
                 self.emissions_ledgers[hotkey_ss58].coldkey = coldkey_str
-                logger.debug(f"Updated ledger for {hotkey_ss58[:16]}... with coldkey {coldkey_str[:16]}...")
+                logger.debug(f"Updated ledger for {hotkey_ss58} with coldkey {coldkey_str}")
 
             return coldkey_str
 
@@ -1109,7 +1109,7 @@ class EmissionsLedgerManager:
             raise ValueError("No valid portfolio ledgers found with checkpoints")
 
         logger.info(
-            f"Using portfolio ledger from {reference_hotkey[:16]}...{reference_hotkey[-8:]} "
+            f"Using portfolio ledger from {reference_hotkey} "
             f"as reference ({len(reference_portfolio_ledger.cps)} checkpoints, "
             f"target_cp_duration_ms: {reference_portfolio_ledger.target_cp_duration_ms}ms)"
         )
@@ -1394,7 +1394,7 @@ class EmissionsLedgerManager:
             if ledger.checkpoints:
                 total_alpha = ledger.get_cumulative_emissions()
                 total_tao = ledger.get_cumulative_emissions_tao()
-                logger.info(f"  {hotkey[:16]}...{hotkey[-8:]}: {total_alpha:.6f} alpha (~{total_tao:.6f} TAO)")
+                logger.info(f"  {hotkey}: {total_alpha:.6f} alpha (~{total_tao:.6f} TAO)")
 
     def _get_uid_to_hotkey_at_block(self, block_hash: str) -> Dict[int, str]:
         """
@@ -1706,7 +1706,7 @@ class EmissionsLedgerManager:
                 if ledger.checkpoints:
                     last_time = ledger.checkpoints[-1].chunk_end_ms
                     last_time_str = datetime.fromtimestamp(last_time / 1000, tz=timezone.utc).strftime('%Y-%m-%d %H:%M UTC')
-                    error_details.append(f"  {hotkey[:16]}...{hotkey[-8:]}: {last_time_str} ({last_time})")
+                    error_details.append(f"  {hotkey}: {last_time_str} ({last_time})")
 
             raise ValueError(
                 f"Cannot save ledgers: final checkpoint times are not synchronized!\n"
@@ -1768,7 +1768,7 @@ class EmissionsLedgerManager:
             # Note: If coldkey is empty, it will be lazily queried from substrate when first needed
             # by _get_coldkey_for_hotkey() and then persisted on next save (one-time migration)
             if not ledger_dict.get("coldkey"):
-                logger.debug(f"Coldkey missing for {hotkey[:16]}... in saved data - will be queried lazily when needed")
+                logger.debug(f"Coldkey missing for {hotkey} in saved data - will be queried lazily when needed")
 
             self.emissions_ledgers[hotkey] = EmissionsLedger.from_dict(ledger_dict, hotkey=hotkey)
 
@@ -2262,7 +2262,7 @@ if __name__ == "__main__":
         plot_path = os.path.join(plots_dir, f"{hotkey}.png")
         try:
             emissions_ledger_manager.plot_emissions(hotkey, save_path=plot_path)
-            logger.info(f"Saved plot for {hotkey[:16]}...{hotkey[-8:]}")
+            logger.info(f"Saved plot for {hotkey}")
         except Exception as e:
             logger.error(f"Error saving plot for {hotkey}: {e}")
 

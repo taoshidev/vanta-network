@@ -655,7 +655,7 @@ class DebtLedgerManager():
             return
 
         logger.info(
-            f"Using portfolio ledger from {reference_hotkey[:16]}...{reference_hotkey[-8:]} "
+            f"Using portfolio ledger from {reference_hotkey} "
             f"as reference ({len(reference_portfolio_ledger.cps)} checkpoints, "
             f"target_cp_duration_ms: {reference_portfolio_ledger.target_cp_duration_ms}ms)"
         )

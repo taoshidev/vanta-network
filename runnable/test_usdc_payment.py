@@ -210,14 +210,13 @@ def cmd_history():
         return
 
     print(f"Payment Ledger ({len(payments)} records):")
-    print(f"{'Status':<12} {'Amount':>10} {'Subaccount':<20} {'Tx Hash':<20} {'Date'}")
-    print("-" * 80)
+    print(f"{'Status':<12} {'Amount':>10} {'Subaccount':<56} {'Tx Hash':<20} {'Date'}")
+    print("-" * 116)
 
     for p in sorted(payments, key=lambda x: x.created_at_ms, reverse=True):
         dt = datetime.fromtimestamp(p.created_at_ms / 1000, tz=timezone.utc)
         tx_short = (p.tx_hash[:16] + "...") if p.tx_hash else "N/A"
-        hotkey_short = p.synthetic_hotkey[:18] + ".." if len(p.synthetic_hotkey) > 20 else p.synthetic_hotkey
-        print(f"{p.status:<12} ${p.amount_usd:>9.2f} {hotkey_short:<20} {tx_short:<20} {dt.strftime('%Y-%m-%d %H:%M')}")
+        print(f"{p.status:<12} ${p.amount_usd:>9.2f} {p.synthetic_hotkey:<56} {tx_short:<20} {dt.strftime('%Y-%m-%d %H:%M')}")
 
     print(f"\nTotal paid (confirmed): ${ledger.get_total_paid():.2f}")
 

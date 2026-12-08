@@ -122,7 +122,7 @@ def write_positions(hotkey_to_dashboard: dict, archived: bool) -> tuple[int, int
             except Exception as e:
                 tp = position_dict.get('trade_pair')
                 tp_id = tp[0] if isinstance(tp, list) else tp
-                logger.warning(f"Skipping position for hotkey {hotkey[-8:]} trade_pair={tp_id}: {e}")
+                logger.warning(f"Skipping position for hotkey {hotkey} trade_pair={tp_id}: {e}")
                 n_skipped += 1
                 continue
             status_dir = "open" if position.is_open_position else "closed"
@@ -132,7 +132,7 @@ def write_positions(hotkey_to_dashboard: dict, archived: bool) -> tuple[int, int
                     position.position_uuid,
                 )
             except ValueError as e:
-                logger.warning(f"Skipping position for hotkey {hotkey[-8:]}: {e}")
+                logger.warning(f"Skipping position for hotkey {hotkey}: {e}")
                 n_skipped += 1
                 continue
             ValiBkpUtils.write_file(file_path, position)

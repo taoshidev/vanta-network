@@ -260,7 +260,7 @@ class DebtLedgerTester:
 
         # Create figure with subplots
         fig, axes = plt.subplots(2, 2, figsize=(18, 12))
-        fig.suptitle(f'Debt Ledger Analysis - {data.get("hotkey", "Unknown")[:16]}...\n'
+        fig.suptitle(f'Debt Ledger Analysis - {data.get("hotkey", "Unknown")}\n'
                     f'Total Checkpoints: {len(checkpoints)} | '
                     f'Total TAO: {df["chunk_tao"].sum():.2f} | '
                     f'Total USD: ${df["chunk_usd"].sum():,.2f}',

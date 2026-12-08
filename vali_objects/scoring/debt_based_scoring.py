@@ -1288,7 +1288,7 @@ class DebtBasedScoring:
         if zero_collateral_miners:
             logger.warning(
                 f"Found {len(zero_collateral_miners)} CHALLENGE miners with ZERO collateral. "
-                f"All will receive 0 weight (priority dereg): {[hk[:16] for hk in zero_collateral_miners]}"
+                f"All will receive 0 weight (priority dereg): {list(zero_collateral_miners)}"
             )
 
         # Phase 2: Fill remaining slots (up to target_zero_weight_count total)
@@ -1391,7 +1391,7 @@ class DebtBasedScoring:
                     weights[hotkey] = 0.0
                     if verbose:
                         logger.debug(
-                            f"  {hotkey[:16]}...{hotkey[-8:]}: "
+                            f"  {hotkey}: "
                             f"pnl_usd=${pnl:.2f} (collateral-aware 0 weight)"
                         )
                 else:
@@ -1401,7 +1401,7 @@ class DebtBasedScoring:
 
                     if verbose:
                         logger.debug(
-                            f"  {hotkey[:16]}...{hotkey[-8:]}: "
+                            f"  {hotkey}: "
                             f"pnl_usd=${pnl:.2f}, norm={normalized:.4f}, "
                             f"weight={weights[hotkey]:.8f}"
                         )
@@ -1529,7 +1529,7 @@ class DebtBasedScoring:
             # Handle None case - use UNKNOWN as default
             if bucket is None:
                 logger.warning(
-                    f"get_miner_bucket returned None for hotkey {hotkey[:16]}...{hotkey[-8:]} in dust calculation. "
+                    f"get_miner_bucket returned None for hotkey {hotkey} in dust calculation. "
                     f"Using {MinerBucket.UNKNOWN.value} as default bucket."
                 )
                 bucket_value = MinerBucket.UNKNOWN.value
@@ -1679,7 +1679,7 @@ class DebtBasedScoring:
             bucket = challengeperiod_client.get_miner_bucket(hotkey)
             if bucket is None:
                 logger.warning(
-                    f"get_miner_bucket returned None for hotkey {hotkey[:16]}...{hotkey[-8:]}. "
+                    f"get_miner_bucket returned None for hotkey {hotkey}. "
                     f"Using {MinerBucket.UNKNOWN.value} as default status."
                 )
                 miner_statuses[hotkey] = MinerBucket.UNKNOWN.value
@@ -1706,7 +1706,7 @@ class DebtBasedScoring:
 
             if verbose:
                 logger.debug(
-                    f"{hotkey[:16]}...{hotkey[-8:]}: "
+                    f"{hotkey}: "
                     f"status={current_status}, "
                     f"debt_weight={debt_weight:.8f}, "
                     f"minimum={minimum_weight:.8f}, "

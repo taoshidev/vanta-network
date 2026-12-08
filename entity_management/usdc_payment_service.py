@@ -316,7 +316,7 @@ class USDCPaymentService:
         if self._slack_notifier:
             self._slack_notifier.send_message(
                 f"USDC Payout Run Complete\n"
-                f"Entity: {entity_hotkey[:16]}...\n"
+                f"Entity: {entity_hotkey}\n"
                 f"Period: {start_time_ms} - {end_time_ms}\n"
                 f"Successful: {result.successful_count}/{result.eligible_count}\n"
                 f"Failed: {result.failed_count}\n"
