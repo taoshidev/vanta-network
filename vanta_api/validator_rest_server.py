@@ -979,12 +979,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         (e.g. CHALLENGE -> MAINCOMP -> ELIMINATED), each with a
         start_time_ms. If the miner is eliminated, the elimination reason is
         attached to that entry.
+
+        Pass ?account=true to also get "standard_account": whether this
+        validator holds a standard account record for the hotkey and, if so,
+        when it opened and when and why it closed. It is added to the 404 as
+        well, so a hotkey with no account record can be told from one whose
+        account exists without a stage. Without it the answer is unchanged.
         """
         access_error, _ = self._authorize_hotkey_read(minerid)
         if access_error is not None:
             return access_error
 
         full_history = request.args.get('history', 'false').lower() == 'true'
+        include_account = request.args.get('account', 'false').lower() == 'true'
 
         try:
             if full_history:
@@ -995,8 +1002,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             logger.error(f"Error retrieving challenge period data for {minerid}: {e}")
             return jsonify({'error': 'Internal server error retrieving challenge period data'}), 500
 
+        account = None
+        if include_account:
+            # Read after the stage: an opening writes the record before the stage, so an opening landing between the
+            # two reads is not answered as a stage without an account
+            try:
+                account = self._standard_account_existence(self._miner_account_client.get_standard_account(minerid))
+            except Exception as e:
+                # Never answered as "no account": a client would take it for a hotkey that never opened one
+                logger.error(f"Error retrieving the account record for {minerid}: {e}")
+                return jsonify({'error': 'Internal server error retrieving the account record'}), 500
+
         if data is None:
-            return jsonify({'error': f'Miner ID {minerid} not found'}), 404
+            not_found = {'error': f'Miner ID {minerid} not found'}
+            if include_account:
+                not_found['standard_account'] = account
+            return jsonify(not_found), 404
 
         entries = data if full_history else [data]
         for entry in entries:
@@ -1015,7 +1036,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             'timestamp': TimeUtil.now_in_millis(),
         }
         response['history' if full_history else 'challenge_period'] = data
+        if include_account:
+            response['standard_account'] = account
         return jsonify(response)
+
+    @staticmethod
+    def _standard_account_existence(record) -> dict:
+        """Whether a standard account record exists, when it opened, and when and why it closed (None while open).
+        Nothing else: the challenge-period route is open to every key tier, and the size, collateral and refund are
+        read through /miner/<hotkey>."""
+        if record is None:
+            return {'exists': False}
+        if not isinstance(record, StandardMinerAccount):
+            raise TypeError(f"Expected a StandardMinerAccount or None, not {type(record).__name__}")
+        return {
+            'exists': True,
+            'opened_at_ms': record.opened_at_ms,
+            'closed_at_ms': record.closed_at_ms if record.is_closed else None,
+            'closed_reason': record.closed_reason if record.is_closed else None,
+        }
 
     def get_eliminations(self):
         api_key = self._get_api_key_safe()
