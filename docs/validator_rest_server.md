@@ -551,6 +551,7 @@ Challenge-period status for a miner or subaccount hotkey. By default returns onl
 
 **Query Parameters:**
 - `history` (optional, default `false`): When `true`, returns the full ordered list of bucket transitions instead of just the current one.
+- `account` (optional, default `false`): When `true`, the response (the 404 included) also carries `standard_account`: whether this validator holds a standard account record for the hotkey (see [the standard account track](miner.md#standard-account-track)) and, if so, when it opened and when and why it closed. Without it the response is unchanged.
 
 **Response — default (current bucket only):**
 ```json
@@ -581,6 +582,44 @@ Challenge-period status for a miner or subaccount hotkey. By default returns onl
 
 Any bucket entry with `bucket: "ELIMINATED"` has a `reason` field joined in from the elimination record.
 
+**Response — `?account=true`** (with either of the above):
+```json
+{
+  "status": "success",
+  "hotkey": "5GhDr3xy...abc",
+  "timestamp": 1764000060000,
+  "challenge_period": {
+    "bucket": "SUBACCOUNT_CHALLENGE",
+    "start_time_ms": 1764000000000,
+    "bucket_start_time": 1764000000000,
+    "reverted_ms": null
+  },
+  "standard_account": {
+    "exists": true,
+    "opened_at_ms": 1764000000000,
+    "closed_at_ms": null,
+    "closed_reason": null
+  }
+}
+```
+
+- `closed_at_ms` is set once the account has closed and is null while it is open. `closed_reason` (an elimination reason) is set with it, except for accounts closed before the reason was recorded, where it is null.
+- Only these fields are returned. The account's size, collateral and refund are in `dashboard.account_size_data.standard_account` of [`/miner/<hotkey>`](#miner-dashboard).
+- `{"exists": false}` means this validator holds no standard account record for the hotkey. That is the case for a miner on the existing rules, an entity subaccount and a hotkey that never opened an account. It is also the case for an opening that has not written its record yet, for example while its collateral burn is still being confirmed (a newly signed `POST /account/open`, with a new nonce, sent to the mothership takes nothing more). On a validator other than the mothership, it is also the case for an account whose opening has not reached this validator yet. Before concluding that an account was never opened, ask the mothership.
+- Both reads describe the validator answering. The record is read after the stage, and an opening writes the record before the stage, so an opening that lands between the two reads is not answered as a stage without an account. An auto-sync writes the stages before the account records, so after one has replaced the stages a stage can be answered with `"exists": false` until the account records are synced.
+
+The same field is added to the 404, so a hotkey with no account record can be told from one whose account exists without a stage. Examples: an opening whose stage is not written yet; an account that had already closed when this validator received its record, so no stage was written for it; a sync from a checkpoint older than the opening, which replaced the stages and kept the newer record:
+```json
+// 404 - no stage; the account record exists
+{
+  "error": "Miner ID 5GhDr3xy...abc not found",
+  "standard_account": {"exists": true, "opened_at_ms": 1764000000000, "closed_at_ms": null, "closed_reason": null}
+}
+
+// 404 - no stage and no account record
+{ "error": "Miner ID 5GhDr3xy...abc not found", "standard_account": {"exists": false} }
+```
+
 **Examples:**
 ```bash
 curl -H "Authorization: Bearer YOUR_API_KEY" \
@@ -588,7 +627,12 @@ curl -H "Authorization: Bearer YOUR_API_KEY" \
 
 curl -H "Authorization: Bearer YOUR_API_KEY" \
      "http://localhost:48888/challenge-period/5GhDr3xy...abc?history=true"
+
+curl -H "Authorization: Bearer YOUR_API_KEY" \
+     "http://localhost:48888/challenge-period/5GhDr3xy...abc?account=true"
 ```
+
+A hotkey signature covers the path without the query string, so the same signature reads the route with or without `?history=true` or `?account=true`.
 
 **Error Responses:**
 ```json
@@ -603,6 +647,9 @@ curl -H "Authorization: Bearer YOUR_API_KEY" \
 
 // 500 - internal error retrieving challenge period data
 { "error": "Internal server error retrieving challenge period data" }
+
+// 500 - with ?account=true, a failed read of the record (an RPC error or a malformed answer), never answered as "exists": false
+{ "error": "Internal server error retrieving the account record" }
 ```
 
 ### Validator Checkpoint 
