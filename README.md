@@ -153,9 +153,6 @@ By registering a hotkey or opening an account on Vanta Network, you agree to the
 - **Manipulation.** Any attempt to manipulate the network (its prices, evaluations, scoring or
   payouts) gets the hotkey eliminated, deregistered and blacklisted. Examples: trading on price
   feed errors or stale prices, or coordinating accounts to game an evaluation.
-- **Hedging.** The network does not tolerate hedging: offsetting positions across accounts you
-  control (hotkeys, subaccounts or accounts under different entities), so that one account passes
-  or profits while another holds the opposite risk. Any keys suspected of hedging are blacklisted.
 - **Security abuse.** Any hotkey or coldkey that attempts to gain unauthorized access to, disrupt,
   or extract data or credentials from a validator or other Vanta infrastructure will be eliminated.
 - **Enforcement.** Eliminated accounts forfeit unpaid rewards and registration fees, and their keys
