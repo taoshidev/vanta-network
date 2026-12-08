@@ -67,7 +67,7 @@ from shared_objects.log import logger
 
 # Allowed characters for a client-supplied idempotency key. A prop_accounts
 # uuid (hex + hyphens) is a strict subset of this.
-_CLIENT_REF_RE = re.compile(r'^[a-z0-9_.:-]{1,64}$')
+_CLIENT_REF_RE = re.compile(r'^[a-z0-9_.:-]{1,64}\Z')
 
 
 class SubaccountInfo(BaseModel):
@@ -927,7 +927,7 @@ class EntityManager(ValidatorBroadcastBase):
             return False, None, f"bucket must be one of {ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS} for Hyperliquid subaccounts", False
 
         # Validate HL address format
-        if not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
+        if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
             return False, None, f"Invalid Hyperliquid address format: {hl_address}. Must be 0x followed by 40 hex characters.", False
         normalized_hl_address = self._normalize_hl_address(hl_address)
 
