@@ -6,7 +6,7 @@
 
 <div align='center'>
 
-[![Discord Chat](https://img.shields.io/discord/1163496128499683389.svg)](https://discord.gg/vantatrading)
+[![Discord Chat](https://img.shields.io/discord/1454234235677184004.svg)](https://discord.gg/vantatrading)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 </div>
@@ -33,6 +33,8 @@
     <li><a href="#vanta-network">Vanta Network</a></li>
     <li><a href="#features">Features</a></li>
     <li><a href="#how-does-it-work">How does it work?</a></li>
+    <li><a href="#eliminations">Eliminations</a></li>
+    <li><a href="#network-terms">Network Terms</a></li>
     <li>
       <a href="#get-started">Get Started</a>
     </li>
@@ -73,10 +75,25 @@ Validators recieve trade signals from Miners. Validators ensure trades are valid
 
 # Vanta Network
 
-This repository contains the code for the Vanta Network developed by Taoshi.
+**Decentralized prop trading on Bittensor Subnet 8.** Vanta Network, built by Taoshi, runs simulated
+funded trading accounts. Validators evaluate every account by the open-source rules in this
+repository, and rewards are paid on chain to the traders who perform. No approvals, no
+middleman: a wallet is all it takes to start.
 
-Vanta receives signals from quant and deep learning machine learning trading systems to deliver the world's
-most complete trading signals across a variety of asset classes.
+- **Traders (miners)** send LONG, SHORT and FLAT orders across 1,000+ markets (crypto, forex,
+  equities, commodities and indices, including Hyperliquid perps) through the Vanta API, CLI
+  or terminal.
+- **Validators** price every order against live market data and track each account's positions,
+  fees, drawdown and performance. An account that breaks a risk limit is eliminated.
+- **Evaluation and funding:** a one-step challenge (10% profit target on equity, no time limit)
+  leads to a funded account of up to \$100,000, with promotion to a pro account of up to \$1,000,000.
+- **Prop firms and platforms (entities)** run many accounts under their own brand through the
+  entity API ([Entity Miner docs](docs/entity_miner.md)).
+- **Rewards** follow each account's realized performance, set weekly from the previous week's PnL
+  and scaled by penalties.
+
+> Trading and capital on Vanta Network are simulated. Rewards are not guaranteed. Nothing here is
+> financial advice.
 
 # Features
 
@@ -89,9 +106,9 @@ most complete trading signals across a variety of asset classes.
 
 ## How does it work?
 
-Vanta is the most challenging & competitive network in the world. Our miners need to provide futures based signals (long/short)
-that are highly efficient and effective across various markets to compete (forex, crypto, equities, commodities). The top miners are
-those that provide the most returns, while never exceeding certain drawdown limits.
+Every account trades simulated capital under the same open-source rules. Validators price each order, charge realistic fees
+and slippage, and eliminate any account that breaks its drawdown limits. The accounts that earn the most within those limits
+earn the most rewards.
 
 ### Rules
 
@@ -128,6 +145,30 @@ Miners in the challenge period or the main competition, and standard accounts in
 ### Post-Elimination
 
 After elimination, miners are not immediately deregistered from the network. They will undergo a waiting period, determined by registration timelines and the network's immunity policy, before official deregistration. Upon official deregistration, the miner forfeits registration fees paid.
+
+# Network Rules
+
+Effective 12/08/2026.
+
+These rules apply to every hotkey and account on Vanta Network. The PEM Terms and Trader Terms incorporate them.
+
+**Exploitation and manipulation.** Any attempt to gain an advantage from a flaw, error, delay or unintended behavior in the network, or to manipulate its prices, evaluations, scoring or rewards, gets the account eliminated and its hotkey blacklisted, whether or not the attempt is profitable. This includes, without limitation:
+- trading on price feed errors, stale or delayed prices, or latency between live market data and validator prices, including trading on price differences caused by delays in network prices;
+- exploiting order timing, cooldowns, execution, fill, slippage, fee or rounding mechanics;
+- exploiting bugs, glitches, outages or data errors in validators, price feeds or other network infrastructure;
+- trading patterns designed to exploit the scoring, ranking or evaluation formulas rather than to trade the market;
+- wash trading, self-trading or other non-bona-fide orders;
+- coordinating accounts or keys to game an evaluation, scoring or rewards.
+
+Violations are identified under published detection criteria, including order markout (the price move in the seconds after a fill), and supporting order and price records. Accounts whose order markout exceeds the published threshold may have a delay of up to [3] seconds applied to their order execution while under review, and are eliminated if the review confirms exploitation.
+
+**Security abuse.** Any hotkey or coldkey that attempts to gain unauthorized access to, disrupt, or extract data or credentials from a validator or other Vanta infrastructure is eliminated and blacklisted.
+
+**Sanctions.** Wallets connected to sanctioned persons or sanctioned regions are not scored.
+
+**PEMs.** A PEM is blacklisted for any of the above, for taking traders' keys or funds, or for continuing misleading claims after notice. Its traders then keep their full rewards.
+
+**Enforcement.** An account eliminated under these rules forfeits rewards not yet paid. An account eliminated for ordinary limits, such as drawdown or failing its evaluation, still receives rewards already settled. Where an account has posted collateral, elimination under these rules forfeits all of it; elimination for ordinary limits slashes it in proportion to drawdown, as before. Forfeited and slashed collateral is burned. Eliminated accounts earn no closing bonus, and blacklisted keys are not scored if they register again.
 
 ### Hotkey Blacklisting
 

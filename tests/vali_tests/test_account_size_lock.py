@@ -515,6 +515,13 @@ class TestClosingElimination(TestBase):
         self.assertEqual(self._slashed_theta(), [])
         self.m._miner_account_client.close_locked_account.assert_not_called()
 
+    def test_a_service_violation_slashes_the_collateral_in_full(self):
+        # As the admin endpoint writes it: no drawdown given
+        self.m.append_elimination_row(LEGACY, EliminationReason.SERVICE_VIOLATION)
+        self.m._contract_client.slash_miner_collateral_proportion.assert_called_once_with(LEGACY, 1.0)
+        self.assertEqual(self.m.eliminations[LEGACY].reason, EliminationReason.SERVICE_VIOLATION.value)
+        self.assertTrue(self.m.eliminations[LEGACY].collateral_slashed)
+
 
 class TestThroughTheServers(TestBase):
 

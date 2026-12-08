@@ -1,5 +1,7 @@
 # Miner
 
+Trading on Vanta Network is subject to the [Network Terms](../README.md#network-terms) (manipulation and security abuse lead to elimination and blacklisting).
+
 Our miners act like traders. To score well and receive incentive, they place **orders** on our system against different trade pairs. The magnitude of each order is determined by its **leverage**, which can be thought of as the percentage of the portfolio used for the transaction. An order with a leverage of 1.0x indicates that the miner is betting against their entire portfolio value.
 
 The first time a miner places an order on a trade pair, they will open a **position** against it. The leverage and directionality of this position determines the miner's expectation of the trade pair's future movement. As long as this position is open, the miner is communicating an expectation of continued trade pair movement in this direction. There are two types of positions: **LONG** and **SHORT**.
@@ -93,7 +95,7 @@ A standard account is paid exactly what it is owed: its realized PnL above the a
 
 - Withdrawing unlocked collateral never slashes and never touches the account.
 - A withdrawal that goes into the locked theta **closes the account for good**: every position must be closed first, all of the collateral comes out, and the locked theta is slashed by min(1, max(today's loss ÷ the daily loss limit, the drawdown ÷ the drawdown limit)) at the stage's limits, the drawdown being the one from the starting balance until the pro challenge and the one from the EOD high-water mark after. For example, down 2% today under a 3% limit and 4% below the starting balance under the 5% limit slashes 80% of the locked theta. `vanta collateral withdraw` shows this before asking you to confirm, the confirmation is signed with the request, and a closed hotkey can never trade again or be reopened. Payouts not yet received are forfeited.
-- An elimination for a daily loss, static drawdown or EOD drawdown breach slashes the whole locked theta. An elimination for inactivity (60 days without an order) or for a hotkey that left the metagraph slashes by the closing formula above, so with no drawdown everything comes back on withdrawal. Any other reason slashes the locked theta in proportion to the drawdown at elimination, as for every miner.
+- An elimination for a daily loss, static drawdown or EOD drawdown breach, or for a breach of the [Network Terms](../README.md#network-terms) (`SERVICE_VIOLATION`), slashes the whole locked theta. An elimination for inactivity (60 days without an order) or for a hotkey that left the metagraph slashes by the closing formula above, so with no drawdown everything comes back on withdrawal. Any other reason slashes the locked theta in proportion to the drawdown at elimination, as for every miner.
 
 ## Market Hours and Order Types
 

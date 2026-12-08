@@ -1,5 +1,7 @@
 # Entity Miner
 
+Trading on Vanta Network is subject to the [Network Terms](../README.md#network-terms) (manipulation and security abuse lead to elimination and blacklisting).
+
 Entity miners are a type of participant in the Vanta Network distinct from regular miners. Rather than operating a single trading account, an entity creates and manages multiple **subaccounts** — each acting as an independent trader competing in the network.
 
 The **entity hotkey** identifies the operator on the validator. Under it, the entity creates **subaccounts** that submit orders and earn incentives. Each subaccount is identified by a **synthetic hotkey** in the format `{entity_hotkey}_{subaccount_id}` (e.g., `5GhDr..._0`, `5GhDr..._1`). These synthetic hotkeys participate in trading exactly like regular miners.

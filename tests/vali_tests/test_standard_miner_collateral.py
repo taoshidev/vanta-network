@@ -110,6 +110,8 @@ class TestClosingSlash(TestBase):
             (EliminationReason.DEREGISTERED, 12.0, EIGHTY_PERCENT, 0.8),
             (EliminationReason.DEREGISTERED, 12.0, None, 0.0),
             (EliminationReason.MARTINGALE, None, None, 0.0),
+            (EliminationReason.SERVICE_VIOLATION, None, None, 1.0),
+            (EliminationReason.SERVICE_VIOLATION, 0.0, EIGHTY_PERCENT, 1.0),
         ):
             with self.subTest(reason=reason):
                 self.assertAlmostEqual(elimination_slash_proportion(reason, drawdown_pct, drawdown), expected)
@@ -677,6 +679,7 @@ class TestEliminationSlash(TestBase):
             (EliminationReason.PLAGIARISM, dict(elimination_drawdown_pct=5.0), 0.5 * LOCKED),
             (EliminationReason.DEREGISTERED, dict(elimination_drawdown_pct=12.0), CLOSING_SLASH),
             (EliminationReason.MARTINGALE, dict(elimination_drawdown_pct=0.0), None),
+            (EliminationReason.SERVICE_VIOLATION, dict(elimination_drawdown_pct=0.0), LOCKED),
             (ACCOUNT_CLOSED, dict(elimination_drawdown_pct=4.0, slash_theta=CLOSING_SLASH), CLOSING_SLASH),
             (ACCOUNT_CLOSED, dict(elimination_drawdown_pct=0.0, slash_theta=0.0), None),
         ]

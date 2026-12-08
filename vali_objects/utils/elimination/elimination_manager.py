@@ -593,6 +593,9 @@ class EliminationManager(CacheController):
                 drawdown_threshold = _drawdown_thresholds.get(reason, 1 - ValiConfig.MAX_TOTAL_DRAWDOWN)  # Other elimination reasons default to max drawdown 10%
                 slash_proportion = (elimination_drawdown_pct or 0) / (drawdown_threshold*100)
                 slash_proportion = max(0.0, min(1.0, slash_proportion))
+                if reason == EliminationReason.SERVICE_VIOLATION:
+                    # A service violation takes the collateral in full, whatever the drawdown
+                    slash_proportion = 1.0
                 logger.info(f"Elimination slash proportion: {slash_proportion}")
                 collateral_slashed = self._slash_for_elimination(
                     hotkey, lambda: self._contract_client.slash_miner_collateral_proportion(hotkey, slash_proportion),
