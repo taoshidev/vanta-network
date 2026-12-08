@@ -6,7 +6,7 @@
 
 <div align='center'>
 
-[![Discord Chat](https://img.shields.io/discord/1163496128499683389.svg)](https://discord.gg/vantatrading)
+[![Discord Chat](https://img.shields.io/discord/1454234235677184004.svg)](https://discord.gg/vantatrading)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 
 </div>
@@ -33,6 +33,8 @@
     <li><a href="#vanta-network">Vanta Network</a></li>
     <li><a href="#features">Features</a></li>
     <li><a href="#how-does-it-work">How does it work?</a></li>
+    <li><a href="#eliminations">Eliminations</a></li>
+    <li><a href="#network-terms">Network Terms</a></li>
     <li>
       <a href="#get-started">Get Started</a>
     </li>
@@ -73,10 +75,25 @@ Validators recieve trade signals from Miners. Validators ensure trades are valid
 
 # Vanta Network
 
-This repository contains the code for the Vanta Network developed by Taoshi.
+**Decentralized prop trading on Bittensor Subnet 8.** Vanta Network, built by Taoshi, runs simulated
+funded trading accounts. Validators evaluate every account by the open-source rules in this
+repository, and rewards are paid on chain to the traders who perform. No approvals, no
+middleman: a wallet is all it takes to start.
 
-Vanta receives signals from quant and deep learning machine learning trading systems to deliver the world's
-most complete trading signals across a variety of asset classes.
+- **Traders (miners)** send LONG, SHORT and FLAT orders across 1,000+ markets (crypto, forex,
+  equities, commodities and indices, including Hyperliquid perps) through the Vanta API, CLI
+  or terminal.
+- **Validators** price every order against live market data and track each account's positions,
+  fees, drawdown and performance. An account that breaks a risk limit is eliminated.
+- **Evaluation and funding:** a one-step challenge (10% profit target on equity, no time limit)
+  leads to a funded account of up to \$100,000, with promotion to a pro account of up to \$1,000,000.
+- **Prop firms and platforms (entities)** run many accounts under their own brand through the
+  entity API ([Entity Miner docs](docs/entity_miner.md)).
+- **Rewards** follow each account's realized performance, set weekly from the previous week's PnL
+  and scaled by penalties.
+
+> Trading and capital on Vanta Network are simulated. Rewards are not guaranteed. Nothing here is
+> financial advice.
 
 # Features
 
@@ -89,9 +106,9 @@ most complete trading signals across a variety of asset classes.
 
 ## How does it work?
 
-Vanta is the most challenging & competitive network in the world. Our miners need to provide futures based signals (long/short)
-that are highly efficient and effective across various markets to compete (forex, crypto, equities, commodities). The top miners are
-those that provide the most returns, while never exceeding certain drawdown limits.
+Every account trades simulated capital under the same open-source rules. Validators price each order, charge realistic fees
+and slippage, and eliminate any account that breaks its drawdown limits. The accounts that earn the most within those limits
+earn the most rewards.
 
 ### Rules
 
@@ -128,6 +145,22 @@ Miners in the challenge period or the main competition, and standard accounts in
 ### Post-Elimination
 
 After elimination, miners are not immediately deregistered from the network. They will undergo a waiting period, determined by registration timelines and the network's immunity policy, before official deregistration. Upon official deregistration, the miner forfeits registration fees paid.
+
+# Network Terms
+
+By registering a hotkey or opening an account on Vanta Network, you agree to these terms.
+
+- **Manipulation.** Any attempt to manipulate the network (its prices, evaluations, scoring or
+  payouts) gets the hotkey eliminated, deregistered and blacklisted. Examples: trading on price
+  feed errors or stale prices, or coordinating accounts to game an evaluation.
+- **Hedging.** The network does not tolerate hedging: offsetting positions across accounts you
+  control (hotkeys, subaccounts or accounts under different entities), so that one account passes
+  or profits while another holds the opposite risk. Any keys suspected of hedging are blacklisted.
+- **Security abuse.** Any hotkey or coldkey that attempts to gain unauthorized access to, disrupt,
+  or extract data or credentials from a validator or other Vanta infrastructure will be eliminated.
+- **Enforcement.** Eliminated accounts forfeit unpaid rewards and registration fees, and their keys
+  will not be scored if they register again. An eliminated or deregistered hotkey is permanently
+  blacklisted (see below).
 
 ### Hotkey Blacklisting
 

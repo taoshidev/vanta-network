@@ -86,7 +86,7 @@ The endpoints that return one hotkey's data take one of two credentials, both se
 | `Vanta-Signature` | hex (optionally `0x`-prefixed) sr25519 signature by that hotkey over `{METHOD}\|{path}\|{timestamp}` |
 
 - `path` is the request path without the query string, e.g. `GET|/miner/5GhDr3xy...abc|1733300000000`. Query parameters are not signed.
-- The timestamp must be within 60 seconds of the validator's clock (`ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS`), so a captured request can't be replayed later.
+- The timestamp must be within 60 seconds of the validator's clock (`ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS`); a signature with a timestamp outside that window is refused.
 - The signer must be the hotkey being read, or the entity hotkey that owns the subaccount being read. A signed read always gets live data.
 - Only the hotkey signs; the coldkey is not needed.
 
@@ -1407,7 +1407,7 @@ Change a standard subaccount's `leverage_tier` (1 to 3) after creation, see [ent
 - `leverage_tier` (int, required): `1`, `2` or `3`
 - `nonce` (string, required): Random string, new for every request. A nonce is accepted once per entity; a repeat is rejected with 401.
 - `timestamp` (int, required): Request time in milliseconds. Requests older than 5 minutes, or more than 1 minute in the future, are rejected with 401.
-- `signature` (string, required): Coldkey signature over the sorted-JSON of `{entity_coldkey, entity_hotkey, leverage_tier, nonce, synthetic_hotkey, timestamp}`. The signed payload names the subaccount and the tier and carries a single-use nonce, so a captured request cannot be replayed or redirected.
+- `signature` (string, required): Coldkey signature over the sorted-JSON of `{entity_coldkey, entity_hotkey, leverage_tier, nonce, synthetic_hotkey, timestamp}`. The signed payload names the subaccount and the tier; each nonce is accepted once within the timestamp window.
 - `version` (string, optional): vanta-cli version string for compatibility checking.
 
 **Response:**
