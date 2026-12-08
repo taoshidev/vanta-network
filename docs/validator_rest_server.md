@@ -3180,6 +3180,10 @@ New Order:
 Approx Timelag (ms): from_queue=49, from_order=1111
 ```
 
+### Subaccount Dashboard Subscriptions
+
+A tier 200 key subscribes to a subaccount's dashboard with `{"type": "subscribe_subaccount", "synthetic_hotkey": "<entity_hotkey>_<id>"}`, optionally with `positions_time_ms`, `limit_orders_time_ms`, `checkpoints_time_ms` and `daily_returns_time_ms` (non-negative integers). An entity's own key (below the admin tier) subscribes only to its own entity's subaccounts (`code: NOT_AUTHORIZED` otherwise). One connection holds at most `ValiConfig.WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION` (10,000) subaccount subscriptions (`code: MAX_SUBSCRIPTIONS_EXCEEDED`). Messages must be JSON objects.
+
 ### API Key Management
 
 Each API key is limited to a maximum of 5 concurrent WebSocket connections. When this limit is reached, the oldest connection will be automatically disconnected to make room for new connections.

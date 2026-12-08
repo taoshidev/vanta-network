@@ -34,6 +34,8 @@ The health endpoint returns additional fields when running as an entity miner:
 
 ## Entity-Specific Endpoints
 
+The `/api/hl/<hl_address>/...` endpoints take `hl_address` as `0x` followed by 40 hex characters; any other value is a 400.
+
 ### Get HL Trader Dashboard
 
 `GET /api/hl/<hl_address>/dashboard`

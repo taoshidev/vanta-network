@@ -13,6 +13,8 @@ These construct the server via object.__new__ and set only the attributes the
 methods under test touch — the same pattern the existing gateway tests use —
 so no RPC servers or api-keys file are needed.
 """
+import asyncio
+import json
 import unittest
 from collections import defaultdict, deque
 from unittest.mock import MagicMock, patch
@@ -226,3 +228,95 @@ class TestRemoveClient(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class _FakeWebSocket:
+    """Replays client messages, then closes; collects what the server sends."""
+
+    def __init__(self, api_key, messages, path="/?auto_subscribe=0"):
+        self.request = MagicMock()
+        self.request.headers = {"Authorization": f"Bearer {api_key}"}
+        self.request.path = path
+        self._messages = list(messages)
+        self.sent = []
+        self.state = State.CLOSED
+
+    async def recv(self):
+        import websockets
+        if not self._messages:
+            raise websockets.exceptions.ConnectionClosed(None, None)
+        return self._messages.pop(0)
+
+    async def send(self, message):
+        self.sent.append(json.loads(message))
+
+    async def close(self):
+        pass
+
+
+class TestSubaccountSubscriptionFormat(unittest.TestCase):
+    """subscribe_subaccount takes a subaccount hotkey and non-negative integer times; a key below the admin
+    tier whose alias is a registered entity subscribes only to that entity's subaccounts; one connection holds
+    at most WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION subscriptions."""
+
+    KEYS = {"entity-key": ("5Entity", 200), "other-entity-key": ("5Other", 200), "operator": ("dashboard", 200),
+            "admin": ("taoshi-admin", 500)}
+
+    def _run(self, api_key, messages):
+        from concurrent.futures import ThreadPoolExecutor
+        from vali_objects.vali_config import ValiConfig  # noqa: F401
+        server = _bare_server()
+        server.api_key_to_alias = {k: alias for k, (alias, _) in self.KEYS.items()}
+        server.is_valid_api_key = lambda key: key in self.KEYS
+        server.get_api_key_tier = lambda key: self.KEYS[key][1]
+        server._entity_client.get_entity_data.side_effect = {"5Entity": {"subaccounts": {}},
+                                                              "5Other": {"subaccounts": {}}}.get
+        server._thread_pool = ThreadPoolExecutor(max_workers=1)
+        server._submit_initial_snapshot = MagicMock()
+        subscribed = {}
+        original_remove = server._remove_client
+
+        def remove(client_id):
+            client = server._clients.get(client_id)
+            if client is not None:
+                subscribed.update(client.dashboard_subscriptions)
+            original_remove(client_id)
+        server._remove_client = remove
+        ws = _FakeWebSocket(api_key, [json.dumps(m) if not isinstance(m, str) else m for m in messages])
+        asyncio.run(server._handle_client(ws))
+        server._thread_pool.shutdown()
+        return [m for m in ws.sent if m.get("action") == "subscribe_subaccount"], subscribed
+
+    @staticmethod
+    def _sub(hotkey, **times):
+        return {"type": "subscribe_subaccount", "synthetic_hotkey": hotkey, **times}
+
+    def test_entity_key_subscribes_to_its_own_subaccounts(self):
+        replies, subscribed = self._run("entity-key", [self._sub("5Entity_0"), self._sub("5Other_0")])
+        self.assertEqual([r["status"] for r in replies], ["success", "error"])
+        self.assertEqual(replies[1]["code"], "NOT_AUTHORIZED")
+        self.assertEqual(list(subscribed), ["5Entity_0"])
+
+    def test_operator_and_admin_keys_subscribe_to_any_subaccount(self):
+        for key in ("operator", "admin"):
+            with self.subTest(key=key):
+                replies, subscribed = self._run(key, [self._sub("5Entity_0"), self._sub("5Other_0")])
+                self.assertEqual([r["status"] for r in replies], ["success", "success"])
+                self.assertEqual(set(subscribed), {"5Entity_0", "5Other_0"})
+
+    def test_field_formats(self):
+        messages = [self._sub("5Entity"), self._sub("5Entity_01"), self._sub(["5Entity_0"]),
+                    self._sub("5Entity_0", positions_time_ms="1"), self._sub("5Entity_0", checkpoints_time_ms=-1),
+                    self._sub("5Entity_0", daily_returns_time_ms=True), "[1, 2]",
+                    {"type": "unsubscribe_subaccount", "synthetic_hotkey": ["x"]}]
+        replies, subscribed = self._run("admin", messages)
+        self.assertEqual([r["status"] for r in replies], ["error"] * 6)
+        self.assertEqual(subscribed, {})
+
+    def test_subscriptions_per_connection_are_capped(self):
+        with patch("vali_objects.vali_config.ValiConfig.WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION", 2):
+            replies, subscribed = self._run("admin", [self._sub("5Entity_0"), self._sub("5Entity_1"),
+                                                      self._sub("5Entity_0"), self._sub("5Entity_2")])
+        self.assertEqual([r["status"] for r in replies], ["success", "success", "success", "error"])
+        self.assertEqual(replies[3]["code"], "MAX_SUBSCRIPTIONS_EXCEEDED")
+        self.assertEqual(set(subscribed), {"5Entity_0", "5Entity_1"})

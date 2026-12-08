@@ -568,11 +568,11 @@ class EntityMinerRestServer(MinerRestServer):
         """
         payload = self._fetch_validator_hl_trader(hl_address)
         now_ms = int(time.time() * 1000)
-        # Lock taken only after the (slow) HTTP fetch above.
-        with self._mapping_lock:
-            self._mapping_last_refresh_ms[hl_address] = now_ms
         if not payload:
             return None
+        # Recorded only for an address the validator knows. Lock taken only after the (slow) HTTP fetch above.
+        with self._mapping_lock:
+            self._mapping_last_refresh_ms[hl_address] = now_ms
 
         active_synthetic = self._extract_synthetic_from_validator_payload(payload)
         if active_synthetic:
@@ -927,6 +927,8 @@ class EntityMinerRestServer(MinerRestServer):
 
     def dashboard_endpoint(self, hl_address):
         """GET /api/hl/<hl_address>/dashboard - Return dashboard data with mapping/TTL reconciliation."""
+        if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
+            return jsonify({'status': 'error', 'message': 'hl_address must be 0x followed by 40 hex characters'}), 400
         normalized_hl = self._normalize_hl_address(hl_address)
         now_ms = int(time.time() * 1000)
         active_synthetic = self._resolve_active_synthetic_hotkey(normalized_hl)
@@ -966,6 +968,8 @@ class EntityMinerRestServer(MinerRestServer):
 
     def events_endpoint(self, hl_address):
         """GET /api/hl/<hl_address>/events?since=<ms> - Return order events (no API key required)."""
+        if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
+            return jsonify({'status': 'error', 'message': 'hl_address must be 0x followed by 40 hex characters'}), 400
         since_ms = request.args.get('since', 0, type=int)
         normalized_hl = self._normalize_hl_address(hl_address)
         active_synthetic = self._resolve_active_synthetic_hotkey(normalized_hl)
@@ -976,6 +980,8 @@ class EntityMinerRestServer(MinerRestServer):
 
     def stream_endpoint(self, hl_address):
         """GET /api/hl/<hl_address>/stream - SSE real-time stream (no API key required)."""
+        if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
+            return jsonify({'status': 'error', 'message': 'hl_address must be 0x followed by 40 hex characters'}), 400
         # Take a stream slot first: an uncapped stream pins a Waitress worker
         # thread indefinitely, and ~32 open streams would stall the whole REST
         # surface (see SSE_MAX_CONCURRENT_STREAMS).
