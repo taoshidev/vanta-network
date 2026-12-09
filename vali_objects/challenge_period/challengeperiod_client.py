@@ -195,9 +195,9 @@ class ChallengePeriodClient(RPCClientBase):
         """Remove a miner from active_miners."""
         return self._server.remove_miners_rpc(hotkeys)
 
-    def revert_elimination(self, hotkey: str) -> bool:
+    def revert_elimination(self, hotkey: str, resume_segment: bool = True) -> bool:
         """Remove the ELIMINATED bucket entry, clear the elimination record, and persist to disk."""
-        return self._server.revert_elimination_rpc(hotkey)
+        return self._server.revert_elimination_rpc(hotkey, resume_segment)
 
     def set_miner_drawdown_stats(self, hotkey: str, updates: dict, force: bool = False) -> Tuple[bool, str, dict | None]:
         """Overwrite fields on a miner's drawdown stats. Returns (success, message, resulting stats)."""

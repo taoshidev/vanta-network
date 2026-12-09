@@ -113,10 +113,6 @@ class EntityData(BaseModel):
     next_subaccount_id: int = Field(default=0, description="Next subaccount ID to assign (monotonic)")
     registered_at_ms: int = Field(description="Timestamp when entity was registered")
     endpoint_url: Optional[str] = Field(default=None, description="Public-facing endpoint URL for this entity miner")
-    collateral_factor_by_week: Dict[str, float] = Field(
-        default_factory=dict,
-        description="Payout week start (Monday 00:00 UTC ms, as str) -> min(1, collateral / required), frozen once "
-                    "the week closed. Scales the entity's weights only, never its subaccounts' payouts")
 
     class Config:
         arbitrary_types_allowed = True
@@ -2150,7 +2146,7 @@ class EntityManager(ValidatorBroadcastBase):
 
         payee is an entity hotkey (every subaccount's earning segments) or a standard miner's own hotkey.
         Rows end by through_ms and carry their effective payout before instant payouts are netted.
-        Returns {'rows', 'first_earning_week_ms', 'collateral_factor_by_week', 'missing'}: missing lists
+        Returns {'rows', 'first_earning_week_ms', 'collateral_factor', 'missing'}: missing lists
         the hotkeys whose rows could not be settled (their weeks are left out, not paid as zero)."""
         entity_data = self.get_entity_data(payee)
         hotkeys = ([info.synthetic_hotkey for info in entity_data.subaccounts.values()]
@@ -2169,12 +2165,10 @@ class EntityManager(ValidatorBroadcastBase):
                 continue
             rows += [{**row, 'hotkey': hotkey, 'orders': []} for row in settled[0]]
         rows.sort(key=lambda w: (w['start_ms'], w['end_ms']))
-        weeks = sorted({TimeUtil.ms_at_start_of_week(row['start_ms']) for row in rows})
-        factors = self.collateral_factors(payee, weeks, through_ms) if entity_data else {}
         return {
             'rows': rows,
             'first_earning_week_ms': self._first_earning_week_ms(hotkeys),
-            'collateral_factor_by_week': factors,
+            'collateral_factor': self._live_collateral_factor(payee) if entity_data else 1.0,
             'missing': missing,
         }
 
@@ -2186,34 +2180,9 @@ class EntityManager(ValidatorBroadcastBase):
                   if MinerBucket.from_status(segment['bucket']).is_subaccount_earning]
         return TimeUtil.ms_at_start_of_week(min(starts)) if starts else None
 
-    def collateral_factors(self, entity_hotkey: str, weeks: List[int], now_ms: int) -> Dict[int, float]:
-        """min(1, collateral / required) per payout week (D23). A closed week takes the factor in force
-        the first time it is read after closing and keeps it, so a later change of collateral never
-        restates history; the week still open reads the factor live."""
-        entity_data = self.get_entity_data(entity_hotkey)
-        if entity_data is None:
-            return {week: 1.0 for week in weeks}
-        open_week_ms = TimeUtil.ms_at_start_of_week(now_ms)
-        frozen = dict(entity_data.collateral_factor_by_week)
-        live = None
-        factors, changed = {}, False
-        for week in weeks:
-            if str(week) in frozen:
-                factors[week] = frozen[str(week)]
-                continue
-            if live is None:
-                live = self._live_collateral_factor(entity_hotkey)
-            factors[week] = live
-            if week < open_week_ms:
-                frozen[str(week)] = live
-                changed = True
-        if changed:
-            with self._get_entity_lock(entity_hotkey):
-                entity_data.collateral_factor_by_week.update(frozen)
-            self._write_entities_from_memory_to_disk()
-        return factors
-
     def _live_collateral_factor(self, entity_hotkey: str) -> float:
+        """min(1, collateral / required) as it stands now. Scales the entity's weights for every week,
+        never its subaccounts' payouts."""
         try:
             required = self._entity_collateral_client.compute_entity_required_collateral(entity_hotkey)
             current = self._entity_collateral_client.get_cached_collateral(entity_hotkey)

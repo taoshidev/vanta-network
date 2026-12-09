@@ -256,8 +256,8 @@ class ChallengePeriodServer(RPCServerBase):
     def sync_challenge_period_data_rpc(self, miner_states_data: dict) -> None:
         return self._manager.sync_challenge_period_data(miner_states_data)
 
-    def revert_elimination_rpc(self, hotkey: str) -> bool:
-        return self._manager.revert_elimination(hotkey)
+    def revert_elimination_rpc(self, hotkey: str, resume_segment: bool = True) -> bool:
+        return self._manager.revert_elimination(hotkey, resume_segment)
 
     def set_miner_drawdown_stats_rpc(self, hotkey: str, updates: dict, force: bool = False) -> Tuple[bool, str, dict | None]:
         return self._manager.set_miner_drawdown_stats(hotkey, updates, force)

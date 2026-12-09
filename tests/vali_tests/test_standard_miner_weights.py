@@ -188,7 +188,7 @@ class TestAWeekOfWeights(TestBase):
                      for settlement in self.settlements.get(hotkey, []) if settlement.end_ms <= through_ms],
             'first_earning_week_ms': min((settlement.start_ms for settlement in self.settlements.get(hotkey, [])),
                                          default=None),
-            'collateral_factor_by_week': {}, 'missing': []}
+            'collateral_factor': 1.0, 'missing': []}
         c._miner_account_client.get_standard_accounts.return_value = {STANDARD: StandardMinerAccount(
             opened_at_ms=self.WEEK, opening_leverage_tier=2, asset_class="crypto", account_size=50_000.0,
             locked_theta=70.0, opening_price_usd=7.857)}

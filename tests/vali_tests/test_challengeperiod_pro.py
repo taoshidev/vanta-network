@@ -1119,9 +1119,9 @@ def test_a_pro_revert_keeps_the_stats_the_latch_and_the_trailing_loss_limit(mana
     assert state.drawdown.last_eod_checked_ms == MIDNIGHT_MS
 
 
-def test_only_pro_funded_gets_both_restorations(manager):
-    """PRO_FUNDED has finished the pro challenge, so a reverted elimination leaves it as though
-    the elimination never happened - the span earns again and the trailing loss limit is kept."""
+def test_only_pro_funded_keeps_the_trailing_loss_limit(manager):
+    """PRO_FUNDED has finished the pro challenge, so a reverted elimination also keeps its
+    end-of-day high water mark."""
     state = _eliminated_state(manager, HOTKEY, MinerBucket.PRO_FUNDED)
 
     with _quiet(manager):
@@ -1131,11 +1131,11 @@ def test_only_pro_funded_gets_both_restorations(manager):
     assert state.drawdown.eod_hwm == pytest.approx(1.07)
 
 
-@pytest.mark.parametrize("bucket", PRO_CHALLENGE_BUCKETS)
-def test_a_pro_challenge_revert_does_not_pay_for_the_eliminated_span(manager, bucket):
-    """Marking the span reverted makes it earn again, so it is withheld from every bucket that has
-    not finished the pro challenge: an account let back in restarts from the elimination rather
-    than being paid for the time it spent there."""
+@pytest.mark.parametrize("bucket", [MinerBucket.SUBACCOUNT_FUNDED, MinerBucket.SUBACCOUNT_ALPHA,
+                                    MinerBucket.PRO_CHALLENGE_FROM_STANDARD])
+def test_an_earning_revert_resumes_the_stint_with_a_fresh_drawdown(manager, bucket):
+    """Every earning bucket is paid as though the elimination never happened, so the span no
+    longer governs its window. Only PRO_FUNDED keeps its drawdown cache."""
     state = _eliminated_state(manager, HOTKEY, bucket)
     eliminated_at_ms = state.entries[-1].start_time_ms
 
@@ -1143,17 +1143,31 @@ def test_a_pro_challenge_revert_does_not_pay_for_the_eliminated_span(manager, bu
         assert manager.revert_elimination(HOTKEY)
 
     assert state.current_bucket == bucket
-    assert not state.entries[1].is_reverted
-    assert state.bucket(eliminated_at_ms) == MinerBucket.ELIMINATED
+    assert state.entries[1].is_reverted
+    assert state.bucket(eliminated_at_ms) == bucket
     assert state.drawdown == DrawdownStats()
 
 
-@pytest.mark.parametrize("bucket", [MinerBucket.SUBACCOUNT_FUNDED, MinerBucket.SUBACCOUNT_CHALLENGE,
+@pytest.mark.parametrize("bucket", [MinerBucket.SUBACCOUNT_FUNDED, MinerBucket.PRO_CHALLENGE_FROM_STANDARD,
+                                    MinerBucket.PRO_FUNDED])
+def test_a_reset_starts_every_bucket_over(manager, bucket):
+    """A reset wipes the account, so nothing of the stint it left carries on."""
+    state = _eliminated_state(manager, HOTKEY, bucket)
+
+    with _quiet(manager):
+        assert manager.revert_elimination(HOTKEY, resume_segment=False)
+
+    assert state.current_bucket == bucket
+    assert not state.entries[1].is_reverted
+    assert state.drawdown == DrawdownStats()
+    assert state.pro_stats == ProStats()
+
+
+@pytest.mark.parametrize("bucket", [MinerBucket.PRO_CHALLENGE_DIRECT, MinerBucket.SUBACCOUNT_CHALLENGE,
                                     MinerBucket.MAINCOMP])
-def test_a_standard_revert_is_unchanged_from_before_the_pro_track(manager, bucket):
-    """Neither restoration applies off the pro track: a standard subaccount or a regular miner
-    reverts exactly the way it did before pro accounts existed - the eliminated span still governs
-    its window, and the drawdown cache is cleared outright."""
+def test_a_non_earning_revert_restarts_from_the_elimination(manager, bucket):
+    """A bucket that is not paid has nothing to resume: the eliminated span still governs its
+    window, and the drawdown cache is cleared outright."""
     state = _eliminated_state(manager, "std_hk", bucket)
     eliminated_at_ms = state.entries[-1].start_time_ms
 

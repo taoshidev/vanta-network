@@ -1031,7 +1031,7 @@ def test_rest_payout_balance_reports_the_table_and_the_comparison():
         json.dumps(body), mimetype="application/json")
     server._entity_client.payout_rows_for_payee.return_value = {
         "rows": [{"start_ms": WEEK, "payout": 10.0}], "first_earning_week_ms": WEEK,
-        "collateral_factor_by_week": {}, "missing": []}
+        "collateral_factor": 1.0, "missing": []}
     server._debt_ledger_client.get_emissions_ledger.return_value = None
     server._debt_ledger_client.get_ledger.return_value = None
     app = Flask(__name__)

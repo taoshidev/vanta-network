@@ -436,7 +436,7 @@ class WeightCalculatorManager(CacheController):
             miner_required_payouts_raw[hotkey] = result['owed_current_week']
 
         # Entities are paid from their subaccounts' payout table (D20): the same per-week rows the payout
-        # endpoint reports, times the entity's collateral factor frozen for each week
+        # endpoint reports, times the entity's current collateral factor
         entity_hotkeys = self._challengeperiod_client.get_hotkeys_by_bucket(MinerBucket.ENTITY)
         entity_miner_required_payouts = {}
         for hotkey in entity_hotkeys:

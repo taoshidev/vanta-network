@@ -912,8 +912,7 @@ class DebtLedgerManager():
 
                 entity_emissions_ledger = self.emissions_ledger_manager.get_ledger(entity_hotkey)
 
-                # The entity collateral ratio in force now, shown on the checkpoints. The weights apply the
-                # factor frozen for each closed week (EntityManager.collateral_factors) instead.
+                # The entity collateral ratio in force now, shown on the checkpoints
                 try:
                     required_collateral = self._entity_collateral_client.compute_entity_required_collateral(entity_hotkey)
                     current_collateral = self._entity_collateral_client.get_cached_collateral(entity_hotkey)

@@ -696,11 +696,6 @@ def test_a_payout_queried_for_the_eliminated_stretch_after_the_revert_reads_it_a
     ]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "revert_elimination only marks the ELIMINATED entry reverted for PRO_FUNDED. Anywhere else the "
-    "restored bucket opens a new segment at the revert time (PRO_CHALLENGE_FROM_STANDARD switches_account, "
-    "so it also starts a new account), which drops the PnL of the week cut short by the elimination "
-    "and restarts the high water mark at zero."))
 def test_a_reverted_pro_challenge_funded_elimination_resumes_its_segment(scenario):
     s = scenario
     s.trade(W(0, 1), W(0, 2), 1_000.0)
@@ -816,14 +811,10 @@ def test_an_instant_payout_before_a_promotion_is_netted_from_the_payout_record(s
 def _entity_view(s: Scenario, collateral=(1.0, 1.0)):
     """The scenario's EntityManager answering for an entity holding HK, with a live collateral factor."""
     em = s.em
-    em.get_entity_data = lambda hk: (SimpleNamespace(subaccounts={1: SimpleNamespace(synthetic_hotkey=HK)},
-                                                     collateral_factor_by_week=em._factors)
+    em.get_entity_data = lambda hk: (SimpleNamespace(subaccounts={1: SimpleNamespace(synthetic_hotkey=HK)})
                                      if hk == "entity" else SimpleNamespace(subaccounts={1: {'id': 1}}))
-    em._factors = {}
     em._entity_collateral_client = SimpleNamespace(compute_entity_required_collateral=lambda _hk: collateral[1],
                                                    get_cached_collateral=lambda _hk: collateral[0])
-    em._get_entity_lock = lambda _hk: contextlib.nullcontext()
-    em._write_entities_from_memory_to_disk = lambda: None
     return em
 
 
@@ -841,27 +832,27 @@ def test_the_payout_table_holds_the_weeks_the_endpoint_pays(scenario):
     by_week = lambda rows: {r['start_ms']: round(r['payout'], 6) for r in rows}
     assert by_week(table['rows']) == by_week(endpoint['weekly_settlements']) == {W(0): 200.0, W(1): 0.0, W(2): 600.0}
     assert table['first_earning_week_ms'] == W(0)
-    assert table['collateral_factor_by_week'] == {W(0): 0.5, W(1): 0.5, W(2): 0.5}
+    assert table['collateral_factor'] == 0.5
 
     from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
     target = DebtBasedScoring.payout_table_target(table, [], W(3))
     assert (target['owed_current_week'], target['overflow'], target['target']) == (300.0, 0.0, 300.0)
 
 
-def test_a_collateral_change_does_not_restate_closed_weeks(scenario):
-    """E33 / D23: a closed week keeps the factor frozen when it was first read after closing."""
+def test_a_collateral_change_applies_to_every_week(scenario):
+    """The collateral factor in force now scales closed weeks too, so a shortfall that is cured is owed again."""
+    from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
     s = scenario
     pro_funded_from_week_1(s)
     s.trade(W(1, 1), W(1, 2), 500.0)
     s.run_until(W(2, 0.5))
-    em = _entity_view(s, collateral=(50.0, 100.0))
-    assert em.payout_rows_for_payee("entity", W(2))['collateral_factor_by_week'] == {W(0): 0.5, W(1): 0.5}
 
-    em._entity_collateral_client = SimpleNamespace(compute_entity_required_collateral=lambda _hk: 100.0,
-                                                   get_cached_collateral=lambda _hk: 100.0)
-    s.trade(W(2, 1), W(2, 2), 100.0)
-    s.run_until(W(3, 0.5))
-    assert em.payout_rows_for_payee("entity", W(3))['collateral_factor_by_week'] == {W(0): 0.5, W(1): 0.5, W(2): 1.0}
+    def owed(collateral):
+        table = _entity_view(s, collateral=collateral).payout_rows_for_payee("entity", W(2))
+        return [week['owed'] for week in DebtBasedScoring.payout_table_target(table, [], W(2))['weeks']]
+
+    assert owed((50.0, 100.0)) == [100.0, 250.0]
+    assert owed((100.0, 100.0)) == [200.0, 500.0]
 
 
 def test_an_override_on_a_closed_week_reaches_the_overflow(scenario):
@@ -935,7 +926,7 @@ def test_a_standard_miner_is_paid_per_segment_like_a_subaccount(standard_miner):
     assert grow.payout_scale == pytest.approx(SCALE) and grow.payout_record['payout_usd'] == pytest.approx(200.0)
     table = s.em.payout_rows_for_payee(HK, W(3))
     assert [(r['start_ms'], r['payout']) for r in table['rows']] == [(W(0), 200.0), (W(1), 0.0), (W(2), 600.0)]
-    assert table['collateral_factor_by_week'] == {}
+    assert table['collateral_factor'] == 1.0
 
     # E28 / E34 for a standard miner: what it is owed is the table, and a raised closed week reaches the overflow
     emissions = [SimpleNamespace(chunk_start_ms=W(0), chunk_emissions_usd=0.0),

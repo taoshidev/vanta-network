@@ -1239,21 +1239,25 @@ class ChallengePeriodManager(CacheController):
         self._save_to_disk()
         return True, f"{hotkey} moved to {bucket.value}"
 
-    def revert_elimination(self, hotkey: str) -> bool:
+    def revert_elimination(self, hotkey: str, resume_segment: bool = True) -> bool:
         """Undo an elimination, leaving the account as though it had never happened.
 
         The ELIMINATED entry is always kept as the record that it happened, and the previous bucket
         is appended on top.
 
-        For PRO_FUNDED it is additionally marked reverted. Bucket history is replayed
-        point-in-time when the penalty and debt ledgers are rebuilt
-        (PenaltyLedgerManager._get_status_for_checkpoint), so a reverted span that still governed
-        its window would reclassify every checkpoint inside it as non-earning and off the pro
-        soft-breach track - forfeiting escrow for an elimination that was undone. Marking it keeps
-        both the audit trail and the original classification. PRO_FUNDED also keeps its end-of-day
-        high water mark, so the trailing loss limit is not silently reset, and pro_stats carries
-        the ratcheted drawdown and the latched soft-breach days so breached weeks stay breached.
+        For an earning bucket it is additionally marked reverted, so the stint resumes as one
+        segment and is paid as though it had stayed active: its frozen weeks, running balance and
+        payout high water mark carry on. Bucket history is also replayed point-in-time when the
+        penalty and debt ledgers are rebuilt (PenaltyLedgerManager._get_status_for_checkpoint), so
+        a reverted span that still governed its window would reclassify every checkpoint inside it
+        as non-earning and off the pro soft-breach track.
 
+        PRO_FUNDED also keeps its end-of-day high water mark, so the trailing loss limit is not
+        silently reset, and pro_stats carries the ratcheted drawdown and the latched soft-breach
+        days so breached weeks stay breached.
+
+        resume_segment=False is a reset, which wipes the account: the bucket starts a new segment
+        with fresh drawdown and pro stats.
         """
         miner_state = self.miner_states.get(hotkey)
         if not miner_state:
@@ -1268,12 +1272,14 @@ class ChallengePeriodManager(CacheController):
 
             now_ms = TimeUtil.now_in_millis()
             prev_bucket = miner_state.entries[-2].bucket
-            restores_pro_account = prev_bucket == MinerBucket.PRO_FUNDED
+            restores_pro_account = resume_segment and prev_bucket == MinerBucket.PRO_FUNDED
 
             # The ELIMINATED entry stays as the record that it happened, but is marked reverted so
             # replaying this history never stamps a checkpoint inside the span with it
-            if restores_pro_account:
+            if resume_segment and prev_bucket.is_subaccount_earning:
                 miner_state.entries[-1].reverted_ms = now_ms
+            if not resume_segment:
+                miner_state.pro_stats = ProStats()
             miner_state.add_bucket_entry(prev_bucket, now_ms)
             logger.info(
                 f"[CHALLENGE] reverted elimination, restored to {miner_state.current_bucket.value}: {miner_state}"

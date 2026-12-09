@@ -2245,7 +2245,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             self._perf_ledger_client.wipe_miners_perf_ledgers([hotkey], wipe_frozen=True)
             self._debt_ledger_client.delete_debt_ledger(hotkey)
             self._elimination_client.remove_elimination(hotkey)
-            self._challenge_period_client.revert_elimination(hotkey)
+            self._challenge_period_client.revert_elimination(hotkey, resume_segment=False)
             if not is_subaccount:
                 self._miner_account_client.reopen_standard_account(hotkey, TimeUtil.now_in_millis())
             self._miner_account_client.reset_account(hotkey)

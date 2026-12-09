@@ -259,7 +259,7 @@ class DebtBasedScoring:
         """A payee's weekly target from the payout table (EntityManager.payout_rows_for_payee): what
         the last closed week owes, plus what emissions have not yet paid of the weeks before it.
 
-            owed[w]  = sum of the week's effective payouts, times the entity collateral factor frozen for it
+            owed[w]  = sum of the week's effective payouts, times the entity's current collateral factor
             target   = owed[W] + overflow, W the last closed week
             overflow = max(0, sum of owed[w] for start <= w < W - emissions received from start + 1 week)
 
@@ -268,12 +268,12 @@ class DebtBasedScoring:
         week changes owed[w] and reaches the overflow on the next cycle. Returns the target, the overflow,
         and per week owed / paid / unpaid."""
         last_week_ms = prev_target_end_ms - MS_IN_WEEK
-        factors = {int(week): float(factor) for week, factor in (table.get('collateral_factor_by_week') or {}).items()}
+        factor = float(table.get('collateral_factor', 1.0))
         owed: dict = defaultdict(float)
         for row in table.get('rows') or []:
             week_ms = TimeUtil.ms_at_start_of_week(row['start_ms'])
             if week_ms <= last_week_ms:
-                owed[week_ms] += row['payout'] * factors.get(week_ms, 1.0)
+                owed[week_ms] += row['payout'] * factor
         first_earning_ms = table.get('first_earning_week_ms')
         start_ms = None
         if emissions_checkpoints and first_earning_ms is not None:
@@ -290,8 +290,7 @@ class DebtBasedScoring:
             if in_window:
                 unpaid_before += owed[week_ms] - paid
             weeks.append({'week_start_ms': week_ms, 'owed': owed[week_ms], 'paid': paid,
-                          'unpaid': owed[week_ms] - paid if in_window or week_ms == last_week_ms else 0.0,
-                          'collateral_factor': factors.get(week_ms, 1.0)})
+                          'unpaid': owed[week_ms] - paid if in_window or week_ms == last_week_ms else 0.0})
         current_week = owed.get(last_week_ms, 0.0)
         overflow = max(0.0, unpaid_before)
         received = (sum(cp.chunk_emissions_usd for cp in emissions_checkpoints if start_ms + MS_IN_WEEK <= cp.chunk_start_ms)
