@@ -754,7 +754,7 @@ Returns the portfolio-level performance ledger for a single miner. Requires any 
 
 ### Rebuild Miner Account
 
-`POST /miner-account/rebuild/<hotkey>`
+`POST /admin/rebuild-account/<hotkey>`
 
 Rebuilds a miner's account state from its position history. In preview mode (the default) it returns the rebuilt state without saving it.
 
@@ -767,7 +767,7 @@ Rebuilds a miner's account state from its position history. In preview mode (the
 A body that is not a JSON object, a `preview` that is not a boolean or an `open_ms_after` that is neither an integer nor `null` is a `400`. The response carries `preview`, `position_count`, `original_account` and `rebuilt_account`; `404` when the hotkey has no account.
 
 ```bash
-curl -X POST http://localhost:48888/miner-account/rebuild/<hotkey> \
+curl -X POST http://localhost:48888/admin/rebuild-account/<hotkey> \
   -H "Authorization: Bearer YOUR_ADMIN_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"open_ms_after": 1700000000000, "preview": true}'
@@ -1412,7 +1412,8 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
 - `account_size` (float, required): Account size in USD. Must be positive.
 - `asset_class` (string, required): `"crypto"`, `"forex"`, `"equities"`, or `"commodities"` for standard subaccounts. HL-linked subaccounts (with `hl_address`) use `"hl_all"`.
 - `nonce` (string, required) and `timestamp` (int, ms, required): single use (see [Signed Coldkey Requests](#signed-coldkey-requests))
-- `signature` (string, required): Coldkey signature over the sorted-JSON of `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, nonce, timestamp}` (the `action` is signed but not sent), plus `hl_address` and optionally `payout_address` for HL subaccounts, `collateral_exempt` when true, and each of `intraday_drawdown_threshold`, `bucket`, `pro_account_size`, `eod_hwm_threshold`, `drawdown_criteria`, `leverage_tier` and `client_ref` that is sent. An omitted option is left out of the signed payload, not signed as null.
+- `signature` (string, required): Coldkey signature over the sorted-JSON of `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, nonce, timestamp}` (the `action` is signed but not sent), plus `hl_address` and optionally `payout_address` for HL subaccounts, and each of `intraday_drawdown_threshold`, `bucket`, `pro_account_size`, `eod_hwm_threshold`, `drawdown_criteria`, `leverage_tier` and `client_ref` that is sent. An omitted option is left out of the signed payload, not signed as null.
+- `collateral_exempt` is not accepted: a request carrying it with any value other than `false` is a 400, and every subaccount created pays its collateral.
 - `hl_address` (string, optional): Hyperliquid wallet address (`0x` + 40 hex chars). Presence selects the HL subaccount path.
 - `payout_address` (string, optional, HL only): EVM address for USDC payouts (`0x` + 40 hex chars).
 - `drawdown_criteria` (string, optional): `"trailing"` (default) or `"static"` — see [Static vs. Trailing Drawdown Rules](#static-vs-trailing-drawdown-rules). Fixed for the life of the subaccount once created. HL-linked subaccounts always get `"trailing"` regardless of what's passed. Instant Funded buckets (`SUBACCOUNT_FUNDED`, `PRO_CHALLENGE_FROM_STANDARD`) accept only `"trailing"` for standard subaccounts.

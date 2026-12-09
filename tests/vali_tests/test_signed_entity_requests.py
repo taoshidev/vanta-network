@@ -75,7 +75,7 @@ class TestSignedEntityRequests(unittest.TestCase):
         app.route("/entity/subaccount/eliminate", methods=["POST"])(s.eliminate_subaccount)
         app.route("/entity/subaccount/payout", methods=["POST"])(s.calculate_subaccount_payout)
         app.route("/entities", methods=["GET"])(s.get_all_entities)
-        app.route("/miner-account/rebuild/<hotkey>", methods=["POST"])(s.rebuild_miner_account)
+        app.route("/admin/rebuild-account/<hotkey>", methods=["POST"])(s.rebuild_miner_account)
         self.client = app.test_client()
         self.keys = {"entity_coldkey": COLDKEY.ss58_address, "entity_hotkey": ENTITY.ss58_address}
 
@@ -168,7 +168,7 @@ class TestSignedEntityRequests(unittest.TestCase):
 
     def test_rebuild_takes_an_admin_key_and_typed_parameters(self):
         self.server._miner_account_client.get_account.return_value = None  # 404 once past the checks
-        path = f"/miner-account/rebuild/{ENTITY.ss58_address}"
+        path = f"/admin/rebuild-account/{ENTITY.ss58_address}"
         self.assertEqual(self._post(path, {"preview": True}, "operator-200").status_code, 403)
         self.assertEqual(self._post(path, {"preview": True}, "admin").status_code, 404)
         for body in ({"preview": "false"}, {"preview": 0}, {"open_ms_after": "1"}, {"open_ms_after": True},

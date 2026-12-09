@@ -69,7 +69,7 @@ Both CPTs are taken at the subaccount's own daily loss limit, so a pro account o
 - It is charged only when the account size actually changes. Moving a subaccount between pro buckets at the size it already trades (an admin move, for example) charges nothing, even if the fee formula has changed since it paid.
 - Only the increase over a promotion fee already charged is billed, so re-entering the pro track at a size already paid for is free.
 - An Instant Funded subaccount created into `PRO_CHALLENGE_FROM_STANDARD` pays it at its fixed 3% daily loss limit, on top of its Instant Funded registration fee.
-- Collateral-exempt subaccounts pay nothing.
+- Collateral-exempt subaccounts pay nothing. Subaccount creation does not accept `collateral_exempt`, so only subaccounts already exempt are.
 - An [auto-promoted](#auto-promotion) subaccount pays nothing, and its move is not checked against the entity's collateral.
 
 | Promotion ($100,000 → $500,000) | Fee |
@@ -1015,7 +1015,7 @@ Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/c
 }
 ```
 
-The signature covers `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, nonce, timestamp}` (JSON, sorted keys; `action` is signed but not sent), plus `collateral_exempt` when true. `drawdown_criteria` is optional (defaults to `"trailing"` if omitted). `drawdown_criteria`, `intraday_drawdown_threshold` (`0.03` or `0.05`; omitted keeps each bucket's default), `bucket`, `pro_account_size`, `eod_hwm_threshold` (see [Instant Funded](#instant-funded)), `leverage_tier` and `client_ref` are optional and each is added to the signed payload when sent; an omitted one is left out.
+The signature covers `{action: "create_subaccount", account_size, asset_class, entity_coldkey, entity_hotkey, nonce, timestamp}` (JSON, sorted keys; `action` is signed but not sent). A request carrying `collateral_exempt` (or `admin`) other than `false` is a 400: every subaccount created pays its collateral. `drawdown_criteria` is optional (defaults to `"trailing"` if omitted). `drawdown_criteria`, `intraday_drawdown_threshold` (`0.03` or `0.05`; omitted keeps each bucket's default), `bucket`, `pro_account_size`, `eod_hwm_threshold` (see [Instant Funded](#instant-funded)), `leverage_tier` and `client_ref` are optional and each is added to the signed payload when sent; an omitted one is left out.
 
 Response:
 

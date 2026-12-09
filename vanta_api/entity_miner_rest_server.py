@@ -1063,8 +1063,7 @@ class EntityMinerRestServer(MinerRestServer):
             "intraday_drawdown_threshold": 0.03 | 0.05,     // Optional, SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES; omitted keeps bucket defaults; only 0.03 for Instant Funded
             "bucket": str,                                   // Optional, SUBACCOUNT_CREATION_BUCKETS; default SUBACCOUNT_CHALLENGE
             "pro_account_size": float,                       // Required for pro buckets only
-            "eod_hwm_threshold": 0.05 | 0.08,                // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; Instant Funded (SUBACCOUNT_FUNDED, PRO_CHALLENGE_FROM_STANDARD) only
-            "collateral_exempt": bool                        // Optional, default false
+            "eod_hwm_threshold": 0.05 | 0.08                 // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; Instant Funded (SUBACCOUNT_FUNDED, PRO_CHALLENGE_FROM_STANDARD) only
         }
 
         Request body (JSON) — HL-linked:
@@ -1074,9 +1073,10 @@ class EntityMinerRestServer(MinerRestServer):
             "payout_address": "0x...", // Optional, EVM address for USDC payouts
             "intraday_drawdown_threshold": 0.03 | 0.05,  // Optional, SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES; omitted keeps bucket defaults
             "bucket": "SUBACCOUNT_CHALLENGE" | "SUBACCOUNT_FUNDED",  // Optional, HL_SUBACCOUNT_CREATION_BUCKETS
-            "eod_hwm_threshold": 0.05 | 0.08,  // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; SUBACCOUNT_FUNDED (Instant Funded) only
-            "collateral_exempt": bool  // Optional, default false
+            "eod_hwm_threshold": 0.05 | 0.08   // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; SUBACCOUNT_FUNDED (Instant Funded) only
         }
+
+        collateral_exempt (or admin) is not accepted: every subaccount pays its collateral.
         """
         import requests as http_requests
         start_time = time.time()
@@ -1134,10 +1134,10 @@ class EntityMinerRestServer(MinerRestServer):
                         'message': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'
                     }), 400
 
-            raw = request_data.get("collateral_exempt", request_data.get("admin", False))
-            if not isinstance(raw, bool):
-                return jsonify({'status': 'error', 'message': 'collateral_exempt must be a boolean'}), 400
-            collateral_exempt = raw
+            # Every subaccount pays its collateral; the exemption is not taken from a request
+            if (request_data.get("collateral_exempt", False) is not False
+                    or request_data.get("admin", False) is not False):
+                return jsonify({'status': 'error', 'message': 'collateral_exempt is not accepted'}), 400
 
             # Optional idempotency key forwarded to the validator. Validated
             # here so a malformed value fails fast; forwarded in the payload
@@ -1226,8 +1226,6 @@ class EntityMinerRestServer(MinerRestServer):
                 "nonce": nonce,
                 "timestamp": timestamp,
             }
-            if collateral_exempt:
-                message_dict["collateral_exempt"] = collateral_exempt
             if is_hl:
                 message_dict["hl_address"] = hl_address
                 if payout_address is not None:
@@ -1258,8 +1256,6 @@ class EntityMinerRestServer(MinerRestServer):
                 "signature": signature,
                 "version": ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION
             }
-            if collateral_exempt:
-                payload["collateral_exempt"] = collateral_exempt
             if leverage_tier is not None:
                 payload["leverage_tier"] = leverage_tier
             # Sent exactly as signed in message_dict above

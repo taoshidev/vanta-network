@@ -456,3 +456,33 @@ def test_gateway_rejects_static_instant_funded(gateway):
     assert resp.status_code == 400
     assert "drawdown_criteria" in json.loads(resp.data)["message"]
     post.assert_not_called()
+
+
+# ── collateral_exempt is not accepted at intake ───────────────────────────────
+
+
+@pytest.mark.parametrize("value", [True, "true", 1])
+def test_validator_refuses_collateral_exempt(validator, keys, value):
+    """Every subaccount created through the validator pays its collateral, signed flag or not."""
+    server, client = validator
+    for signed in (True, False):
+        body = (_signed_create_body(keys, collateral_exempt=value) if signed
+                else _signed_create_body(keys, unsigned={"collateral_exempt": value}))
+        resp = client.post("/entity/create-subaccount", json=body)
+        assert resp.status_code == 400
+        assert "collateral_exempt" in json.loads(resp.data)["error"]
+    server._entity_client.create_subaccount.assert_not_called()
+
+
+def test_validator_creates_with_collateral_charged(validator, keys):
+    server, client = validator
+    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, unsigned={"collateral_exempt": False}))
+    assert resp.status_code == 200, resp.data
+    assert "collateral_exempt" not in server._entity_client.create_subaccount.call_args.kwargs
+
+
+@pytest.mark.parametrize("field", ["collateral_exempt", "admin"])
+def test_gateway_refuses_collateral_exempt(gateway, field):
+    resp, post = _gateway_post(gateway, {"account_size": 100_000, "asset_class": "crypto", field: True})
+    assert resp.status_code == 400
+    post.assert_not_called()

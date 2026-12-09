@@ -370,7 +370,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/development/order", methods=["POST"])(self.process_development_order)
 
         # Account management endpoints
-        self.app.route("/miner-account/rebuild/<hotkey>", methods=["POST"])(self.rebuild_miner_account)
+        self.app.route("/admin/rebuild-account/<hotkey>", methods=["POST"])(self.rebuild_miner_account)
         self.app.route("/wipe/<hotkey>", methods=["POST"])(self.wipe_hotkey)
         self.app.route("/admin/<hotkey>/positions/<position_uuid>", methods=["DELETE"])(self.delete_position)
         self.app.route("/admin/<hotkey>/positions/<position_uuid>", methods=["PATCH"])(self.patch_position)
@@ -2027,7 +2027,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         open_ms_after an integer or null.
 
         Example:
-        curl -X POST http://localhost:48888/miner-account/rebuild/<hotkey> \\
+        curl -X POST http://localhost:48888/admin/rebuild-account/<hotkey> \\
           -H "Authorization: Bearer YOUR_API_KEY" \\
           -H "Content-Type: application/json" \\
           -d '{"open_ms_after": 1700000000000, "preview": true}'
@@ -3114,7 +3114,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             entity_hotkey = data['entity_hotkey']
             account_size = data['account_size']
             asset_class = data['asset_class']
-            collateral_exempt = data.get('collateral_exempt')
             drawdown_criteria = data.get('drawdown_criteria', 'trailing')
             # Standard leverage tier 1 to 3; EntityManager applies the default when omitted
             leverage_tier = data.get('leverage_tier')
@@ -3131,8 +3130,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 if not isinstance(client_ref, str) or not re.match(r'^[A-Za-z0-9_.:-]{1,64}\Z', client_ref):
                     return jsonify({'error': 'client_ref must be 1-64 chars of [A-Za-z0-9_.:-]'}), 400
 
-            if collateral_exempt is not None and not isinstance(collateral_exempt, bool):
-                return jsonify({'error': 'collateral_exempt must be a boolean'}), 400
+            # Every subaccount created here pays its collateral; the exemption is not taken from a request
+            if data.get('collateral_exempt', False) is not False:
+                return jsonify({'error': 'collateral_exempt is not accepted'}), 400
 
             if leverage_tier is not None:
                 if is_hl:
@@ -3203,8 +3203,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp'],
             }
-            if collateral_exempt:
-                sig_dict["collateral_exempt"] = collateral_exempt
             if is_hl:
                 sig_dict["hl_address"] = hl_address
                 if payout_address is not None:
@@ -3234,8 +3232,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not nonce_ok:
                 return jsonify({'error': f'{nonce_error}'}), 401
 
-            collateral_exempt = bool(collateral_exempt)
-
             # Verify coldkey-hotkey ownership using subtensor
             t0 = time.time()
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)
@@ -3247,14 +3243,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             t0 = time.time()
             if is_hl:
                 success, subaccount_info, message = self._entity_client.create_hl_subaccount(
-                    entity_hotkey, account_size, hl_address, asset_class=asset_class, collateral_exempt=collateral_exempt,
+                    entity_hotkey, account_size, hl_address, asset_class=asset_class,
                     payout_address=payout_address, client_ref=client_ref,
                     intraday_drawdown_threshold=intraday_drawdown_threshold, bucket=bucket,
                     eod_hwm_threshold=eod_hwm_threshold,
                 )
             else:
                 success, subaccount_info, message = self._entity_client.create_subaccount(
-                    entity_hotkey, account_size, asset_class, collateral_exempt=collateral_exempt,
+                    entity_hotkey, account_size, asset_class,
                     drawdown_criteria=drawdown_criteria, leverage_tier=leverage_tier,
                     client_ref=client_ref, intraday_drawdown_threshold=intraday_drawdown_threshold,
                     bucket=bucket, pro_account_size=pro_account_size, eod_hwm_threshold=eod_hwm_threshold,
