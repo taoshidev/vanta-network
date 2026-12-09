@@ -152,6 +152,13 @@ class MinerBucket(Enum):
         """True for buckets whose PnL is scaled by standard_account_size / pro_account_size."""
         return self == MinerBucket.PRO_CHALLENGE_FROM_STANDARD
 
+    def holds_prior_payout_from(self, from_bucket: "MinerBucket") -> bool:
+        """True when a loss in this bucket holds back what from_bucket earned in the week of the move."""
+        return (from_bucket, self) in (
+            (MinerBucket.SUBACCOUNT_FUNDED, MinerBucket.PRO_CHALLENGE_FROM_STANDARD),
+            (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, MinerBucket.PRO_FUNDED),
+        )
+
     @property
     def is_subaccount_challenge(self) -> bool:
         """True for a subaccount's challenge bucket on either track."""

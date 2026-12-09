@@ -1905,6 +1905,10 @@ class EntityManager(ValidatorBroadcastBase):
                 'instant_paid_usd': float,    # paid by instant_payouts within the period
                 'deferred_balance': float,    # escrow still held at end_time_ms
                 'deferred_forfeited': float,  # cumulative escrow dropped by leaving the pro track
+                'promotion_balance': float,   # held from the week of a promotion against the loss of
+                                              # the account promoted into (rows: promotion_held /
+                                              # promotion_released / promotion_forfeited / promotion_balance)
+                'promotion_forfeited': float, # cumulative promotion hold dropped when that account closed
                 'off_track': bool,            # current bucket does not hold deferred payouts - true for
                                               # every standard account, not a forfeiture signal (read
                                               # deferred_forfeited for that)
@@ -1957,6 +1961,8 @@ class EntityManager(ValidatorBroadcastBase):
                 'instant_paid_usd': sum(w['instant_paid'] for w in in_period),
                 'deferred_balance': deferred_balance,
                 'deferred_forfeited': sum((w['deferred_forfeited'] for w in rows), 0.0),
+                'promotion_balance': sum({w['segment_start_ms']: w['promotion_balance'] for w in rows}.values()),
+                'promotion_forfeited': sum((w['promotion_forfeited'] for w in rows), 0.0),
                 'off_track': off_track,
             }
         except Exception as e:
@@ -1982,11 +1988,14 @@ class EntityManager(ValidatorBroadcastBase):
           * a closed segment without one pays the weeks it froze;
           * the live segment pays its frozen weeks, and the rest is settled from its own positions,
             resuming from the last frozen row.
-        Returns None when a row's unrealized PnL cannot be determined."""
+        A subaccount that is eliminated now is paid nothing, for any week; its segments are kept, so a
+        reverted elimination pays them again. Returns None when a row's unrealized PnL cannot be determined."""
+        if is_synthetic_hotkey(hotkey) and self._challenge_period_client.get_miner_bucket(hotkey) == MinerBucket.ELIMINATED:
+            return [], 0.0
         segments = self._payout_segments(hotkey, miner_bucket)
         live = next((s for s in reversed(segments) if s['start_ms'] < end_ms), None)
-        all_rows, deferred_balance = [], 0.0
-        for segment in segments:
+        segment_rows, deferred_balance = [], 0.0
+        for index, segment in enumerate(segments):
             if segment['start_ms'] >= end_ms or not MinerBucket.from_status(segment['bucket']).is_subaccount_earning:
                 continue
             record = segment.get('payout_record')
@@ -2021,8 +2030,56 @@ class EntityManager(ValidatorBroadcastBase):
                     row['instant_paid'] = 0.0  # pinned without the cuts: netted below
             rows = self._apply_overrides(rows, segment.get('payout_overrides') or {}, segment, end_ms)
             pinned_cuts = [c for c in cuts if c[0] not in live_cut_ms]
-            all_rows += self._net_instant_payouts(rows, segment, pinned_cuts)
+            segment_rows.append((index, segment, self._net_instant_payouts(rows, segment, pinned_cuts)))
+        self._hold_promotion_week_payouts(segment_rows, end_ms)
+        all_rows = [row for _, _, rows in segment_rows for row in rows]
         return sorted(all_rows, key=lambda w: (w['start_ms'], w['end_ms'])), deferred_balance
+
+    @staticmethod
+    def _hold_promotion_week_payouts(segment_rows: List[Tuple[int, dict, List[dict]]], end_ms: int) -> None:
+        """Hold what a segment earned in the week it was promoted against the loss of the segment it
+        was promoted into (MinerBucket.holds_prior_payout_from), priced at the rate that segment pays.
+
+        The hold is set by the new segment's loss at the end of the move week and taken from the prior
+        segment's rows of that week, latest first. Later rows release it as the loss shrinks; a loss
+        that deepens again takes nothing back. What is still held when the new segment closes is
+        forfeited. Amounts already paid instantly and overridden weeks are not held."""
+        for _, _, rows in segment_rows:
+            for row in rows:
+                row.update(promotion_held=0.0, promotion_released=0.0, promotion_forfeited=0.0, promotion_balance=0.0)
+        for (prior_index, prior, prior_rows), (index, segment, rows) in zip(segment_rows, segment_rows[1:]):
+            if index != prior_index + 1 or not MinerBucket.from_status(segment['bucket']) \
+                    .holds_prior_payout_from(MinerBucket.from_status(prior['bucket'])):
+                continue
+            week_ms = TimeUtil.ms_at_start_of_week(segment['start_ms'])
+            week_end_ms = week_ms + MS_IN_24_HOURS * 7
+            pool_rows = [row for row in prior_rows if row['end_ms'] > week_ms and row['override'] is None]
+            pool = sum(max(0.0, row['payout'] - row['instant_paid']) for row in pool_rows)
+            if pool <= 0:
+                continue
+            closed = segment.get('end_ms') is not None and segment['end_ms'] <= end_ms
+            held = week_held = 0.0
+            for row in rows:
+                payable = min(row['eow_balance'], row['eow_balance'] + row['eow_unrealized'])
+                loss = max(0.0, -payable) * row['payout_scale']
+                if row['start_ms'] < week_end_ms:
+                    held = week_held = min(pool, loss)
+                else:
+                    released = held - min(held, loss)
+                    held -= released
+                    row['promotion_released'] = released
+                    row['payout'] += released
+                    row['effective'] = row['payout']
+                row['promotion_balance'] = held
+            if held and closed:
+                rows[-1]['promotion_forfeited'] = held
+                rows[-1]['promotion_balance'] = 0.0
+            for row in reversed(pool_rows):
+                take = min(week_held, max(0.0, row['payout'] - row['instant_paid']))
+                row['promotion_held'] = take
+                row['payout'] -= take
+                row['effective'] = row['payout']
+                week_held -= take
 
     @staticmethod
     def _apply_overrides(rows: List[dict], overrides: dict, segment: Optional[dict] = None,

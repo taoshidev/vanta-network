@@ -1397,7 +1397,7 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         self.assertEqual([w['frozen_ms'] is not None for w in result['weekly_settlements']], [True, False])
         self.assertAlmostEqual(result['weekly_settlements'][1]['deferred_released'], 140.0)
 
-    def test_a_segment_closed_without_a_record_keeps_its_frozen_weeks(self):
+    def test_an_eliminated_subaccount_is_not_paid_its_frozen_weeks(self):
         week_0_start = self._week_0_start()
         manager = self._manager(current_bucket=MinerBucket.ELIMINATED)
         rows = self._freeze(manager)
@@ -1405,7 +1405,8 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         manager.segments.append({'bucket': MinerBucket.ELIMINATED.value, 'start_ms': week_0_start + 2 * MS_IN_WEEK - 1,
                                  'end_ms': None, 'payout_scale': None, 'payout_record': None})
         result = self._payout_result(manager=manager)
-        self.assertEqual([w['payout'] for w in result['weekly_settlements']], [140.0, 140.0])
+        self.assertEqual(result['weekly_settlements'], [])
+        self.assertEqual(len(manager.segments[0]['closed_weeks']), 2)
 
     def test_non_earning_bucket_returns_empty_settlement_with_deferral_fields(self):
         result = self._payout_result(week_buckets={0: MinerBucket.SUBACCOUNT_CHALLENGE,
@@ -1415,16 +1416,13 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         self.assertEqual(result['deferred_forfeited'], 0.0)
         self.assertTrue(result['off_track'])
 
-    def test_elimination_forfeits_the_live_segment_but_keeps_earlier_records(self):
-        """No record is written when an earning segment is eliminated, so nothing it earned is paid.
-        The record of the segment before it still is."""
+    def test_an_eliminated_subaccount_is_not_paid_its_earlier_records(self):
         result = self._payout_result(
             week_buckets={0: MinerBucket.PRO_CHALLENGE_FROM_STANDARD, 1: MinerBucket.PRO_FUNDED},
             current_bucket=MinerBucket.ELIMINATED,
             payout_scale=0.2,
         )
-        self.assertEqual([w['payout'] for w in result['weekly_settlements']], [28.0])
-        self.assertTrue(result['weekly_settlements'][0]['payout_record'])
+        self.assertEqual(result['weekly_settlements'], [])
 
     def test_pro_challenge_direct_gains_are_never_paid_after_promotion(self):
         """A pro challenge run directly on the pro account earns nothing, and PRO_FUNDED is only

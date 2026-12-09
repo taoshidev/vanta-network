@@ -231,8 +231,12 @@ def assert_no_double_payout_or_holes(result: dict, segments: list[dict]) -> None
         assert sum(r['gross_payout'] for r in own) == pytest.approx(own[-1]['payout_hwm']), \
             f"gross payouts of {segment['bucket']} exceed its high water mark"
         owed = sum(r['gross_payout'] * r['payout_scale'] for r in own)
-        settled = sum(r['payout'] + r['deferred_forfeited'] for r in own) + own[-1]['deferred_balance']
+        settled = sum(r['payout'] + r['promotion_held'] - r['promotion_released'] + r['deferred_forfeited']
+                      for r in own) + own[-1]['deferred_balance']
         assert settled == pytest.approx(owed), f"escrow of {segment['bucket']} does not balance"
+    held = sum(r['promotion_held'] for r in rows)
+    assert held == pytest.approx(sum(r['promotion_released'] + r['promotion_forfeited'] for r in rows)
+                                 + result['promotion_balance']), "the promotion hold does not balance"
 
 
 @pytest.fixture
@@ -347,6 +351,116 @@ def test_a_position_force_closed_by_an_account_switch_is_paid_by_the_segment_it_
     ]
 
 
+# ── Promotion hold: the week of a promotion is paid net of the new account's loss ─
+
+def funded_then_challenge(s: Scenario, funded_pnl: float, challenge_pnl: float) -> None:
+    """SUBACCOUNT_FUNDED makes funded_pnl, moves to the pro account on day 4 of week 0 and makes
+    challenge_pnl there before the week ends."""
+    s.trade(W(0, 1), W(0, 2), funded_pnl)
+    s.run_until(W(0, 4))
+    assert s.cpm.admin_set_bucket(HK, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, W(0, 4))[0]
+    s.trade(W(0, 5), W(0, 6), challenge_pnl)
+
+
+@pytest.mark.parametrize("scenario", [MinerBucket.SUBACCOUNT_FUNDED], indirect=True)
+def test_a_loss_after_the_promotion_holds_the_funded_payout_until_it_is_won_back(scenario):
+    """Funded made 1,000; the challenge is down 2,000, which it would be paid 400 for at its scale.
+    That 400 is held, released as the loss shrinks, and the challenge only earns above zero."""
+    s = scenario
+    funded_then_challenge(s, 1_000.0, -2_000.0)
+    s.run_until(W(1, 0.5))
+
+    result = s.payout(W(1))
+    assert spans(result) == [
+        ("SUBACCOUNT_FUNDED", (0, 0), (0, 4), 600.0),
+        ("PRO_CHALLENGE_FROM_STANDARD", (0, 4), (1, 0), 0.0),
+    ]
+    assert result['weekly_settlements'][0]['promotion_held'] == pytest.approx(400.0)
+    assert (result['payout'], result['promotion_balance']) == (pytest.approx(600.0), pytest.approx(400.0))
+
+    s.trade(W(1, 1), W(1, 2), 1_500.0)   # down 500
+    s.trade(W(2, 1), W(2, 2), 1_500.0)   # up 1,000
+    s.run_until(W(3, 0.5))
+    result = s.payout(W(3))
+    assert [round(r['payout'], 6) for r in result['weekly_settlements']] == [600.0, 0.0, 300.0, 300.0]
+    assert [round(r['promotion_released'], 6) for r in result['weekly_settlements']] == [0.0, 0.0, 300.0, 100.0]
+    assert (result['payout'], result['promotion_balance']) == (pytest.approx(1_200.0), 0.0)
+    assert s.payout(W(3), start_ms=W(1))['payout'] == pytest.approx(600.0)
+
+
+@pytest.mark.parametrize("scenario", [MinerBucket.SUBACCOUNT_FUNDED], indirect=True)
+def test_the_hold_is_capped_at_the_funded_payout_and_a_released_part_is_not_taken_back(scenario):
+    s = scenario
+    funded_then_challenge(s, 300.0, -2_000.0)   # a 400 loss at scale against 300 earned
+    s.trade(W(1, 1), W(1, 2), 1_000.0)          # down 1,000: 200 at scale, 100 released
+    s.trade(W(2, 1), W(2, 2), -1_000.0)         # down 2,000 again
+    s.trade(W(3, 1), W(3, 2), 2_000.0)          # back to zero
+    s.run_until(W(4, 0.5))
+
+    result = s.payout(W(4))
+    assert [round(r['payout'], 6) for r in result['weekly_settlements']] == [0.0, 0.0, 100.0, 0.0, 200.0]
+    assert [round(r['promotion_balance'], 6) for r in result['weekly_settlements']] == [0.0, 300.0, 200.0, 200.0, 0.0]
+
+
+@pytest.mark.parametrize("scenario", [MinerBucket.SUBACCOUNT_FUNDED], indirect=True)
+def test_a_loss_won_back_before_the_week_ends_holds_nothing(scenario):
+    s = scenario
+    funded_then_challenge(s, 1_000.0, -2_000.0)
+    s.trade(W(0, 6.2), W(0, 6.5), 2_000.0)
+    s.run_until(W(1, 0.5))
+
+    result = s.payout(W(1))
+    assert [r['payout'] for r in result['weekly_settlements']] == [1_000.0, 0.0]
+    assert result['promotion_balance'] == 0.0
+
+
+@pytest.mark.parametrize("scenario", [MinerBucket.SUBACCOUNT_FUNDED], indirect=True)
+def test_a_funded_payout_already_paid_instantly_is_not_held(scenario):
+    s = scenario
+    funded_then_challenge(s, 1_000.0, -2_000.0)
+    s.run_until(W(1, 0.5))
+
+    result = s.payout(W(1), instant_payouts=[cut(W(0, 3), 1_000.0)])
+    assert (result['payout'], result['instant_paid_usd'], result['promotion_balance']) == (0.0, 1_000.0, 0.0)
+
+
+def test_a_pro_funded_loss_holds_the_challenge_payout_one_for_one(scenario):
+    s = scenario
+    s.trade(W(0, 1), W(0, 2), 5_000.0)   # 1,000 at the challenge scale
+    s.promote(W(0, 3))
+    s.trade(W(0, 4), W(0, 5), -600.0)
+    s.trade(W(1, 1), W(1, 2), 600.0)
+    s.run_until(W(2, 0.5))
+
+    result = s.payout(W(2))
+    assert spans(result) == [
+        ("PRO_CHALLENGE_FROM_STANDARD", (0, 0), (0, 3), 400.0),
+        ("PRO_FUNDED", (0, 3), (1, 0), 0.0),
+        ("PRO_FUNDED", (1, 0), (2, 0), 600.0),
+    ]
+    assert s.payout(W(1))['promotion_balance'] == pytest.approx(600.0)
+    # The weights read the same rows
+    table = _entity_view(s).payout_rows_for_payee("entity", W(2))
+    assert [round(r['payout'], 6) for r in table['rows']] == [400.0, 0.0, 600.0]
+
+
+def test_a_hold_drops_out_with_an_elimination_and_is_owed_again_once_it_is_reverted(scenario):
+    s = scenario
+    s.trade(W(0, 1), W(0, 2), 5_000.0)
+    s.promote(W(0, 3))
+    s.trade(W(0, 4), W(0, 5), -600.0)
+    s.eliminate(W(1, 2))
+    s.run_until(W(2, 0.5))
+    assert s.payout(W(2))['weekly_settlements'] == []
+
+    s.revert(W(2, 1))
+    s.trade(W(2, 2), W(2, 3), 600.0)
+    s.run_until(W(3, 0.5))
+    result = s.payout(W(3))
+    assert [round(r['payout'], 6) for r in result['weekly_settlements']] == [400.0, 0.0, 0.0, 600.0]
+    assert (result['promotion_balance'], result['promotion_forfeited']) == (0.0, 0.0)
+
+
 # ── Soft breaches ─────────────────────────────────────────────────────────────
 
 def test_a_soft_breach_withholds_the_week_and_the_next_clean_week_releases_it(scenario):
@@ -452,8 +566,8 @@ def test_a_breach_latched_in_the_challenge_never_withholds_pro_funded(scenario):
 # ── Elimination and its revert ────────────────────────────────────────────────
 
 def test_nothing_accrues_while_eliminated(scenario):
-    """Weeks frozen before the elimination are still paid; the partial week it cut short and
-    everything after are not, and the payout does not move while the miner stays eliminated."""
+    """An eliminated subaccount is paid nothing, for any week, by the endpoint or the weights. Its
+    frozen weeks are kept for a revert."""
     s = scenario
     pro_funded_from_week_1(s)
     s.trade(W(1, 1), W(1, 2), 500.0)
@@ -462,12 +576,11 @@ def test_nothing_accrues_while_eliminated(scenario):
     s.eliminate(W(2, 2))
     frozen = list(s.segment(MinerBucket.PRO_FUNDED, W(1)).closed_weeks)
 
-    eliminated_then = s.payout(W(3))
     s.run_until(W(6, 0.5))
-    assert spans(s.payout(W(6))) == spans(eliminated_then) == [
-        ("PRO_CHALLENGE_FROM_STANDARD", (0, 0), (1, 0), 200.0),
-        ("PRO_FUNDED", (1, 0), (2, 0), 500.0),
-    ]
+    for end_ms in (W(1), W(3), W(6)):
+        result = s.payout(end_ms)
+        assert (result['weekly_settlements'], result['payout']) == ([], 0)
+    assert _entity_view(s).payout_rows_for_payee("entity", W(6))['rows'] == []
     assert s.segment(MinerBucket.PRO_FUNDED, W(1)).closed_weeks == frozen
     assert s.segment(MinerBucket.PRO_FUNDED, W(1)).payout_record is None
 
