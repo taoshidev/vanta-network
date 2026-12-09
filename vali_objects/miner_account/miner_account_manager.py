@@ -12,6 +12,7 @@ This module contains ALL account size functionality, previously split across
 ValidatorContractManager. The contract manager now delegates to this module.
 """
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import timezone, datetime, timedelta
 from typing import Dict, Optional, List, Any, Tuple
@@ -23,8 +24,9 @@ from vali_objects.vali_config import TradePairCategory, ValiConfig, RPCConnectio
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
 from vali_objects.miner_account.account_snapshot import AccountSnapshot
-from vali_objects.miner_account.markout import (MARKOUT_ALERT_NAMES, MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS,
-                                                MID_LOOKBACKS_MS, MarkoutTracker, last_mid)
+from vali_objects.miner_account.markout import (MARKOUT_ALERT_NAMES, MARKOUT_ALERT_RETRIES, MARKOUT_ALERT_RETRY_S,
+                                                MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS, MID_LOOKBACKS_MS,
+                                                MarkoutTracker, last_mid)
 from vali_objects.miner_account.speed_bump import SpeedBump
 from vali_objects.miner_account.standard_miner import StandardMinerAccount
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
@@ -934,8 +936,10 @@ class MinerAccountManager(ValidatorBroadcastBase):
     def set_speed_bump(self, hotkey: str, on: bool, source: str, now_ms: Optional[int] = None,
                        refuse_if_off_after_ms: Optional[int] = None) -> Tuple[bool, str, Optional[SpeedBump]]:
         """Turn a miner's or subaccount's speed bump on or off, as the mothership alone does (the others take its
-        broadcast). Returns whether it is now as asked, a message, and the record held. An HL-linked subaccount is
-        refused: its orders are never held. refuse_if_off_after_ms is the markout score's: it counts fills from then,
+        broadcast). Returns whether it is now as asked, a message, and the record held. An admin asking for the state
+        held sends the record again, for a validator that missed it, and changes nothing. An HL-linked subaccount is
+        refused: its orders are never held. So is an entity hotkey: each of its requests is held by the speed bump of
+        the subaccount it is for, so its own would hold nothing. refuse_if_off_after_ms is the markout score's: it counts fills from then,
         so a speed bump turned off after then is one an admin turned off since, which the score must restart for."""
         now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
         if not self.is_mothership:
@@ -946,20 +950,28 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 return False, f"No account for {hotkey}", None
             if account.is_hl_linked:
                 return False, f"{hotkey} is HL-linked and never gets a speed bump", account.speed_bump
+            if account.miner_bucket == MinerBucket.ENTITY:
+                return False, (f"{hotkey} is an entity hotkey: set the speed bump of its subaccounts "
+                               f"({hotkey}_<subaccount_id>) instead"), account.speed_bump
             held = account.speed_bump
             state = "on" if on else "off"
             if account.speed_bump_on == on:
-                return True, f"The speed bump of {hotkey} is already {state}", held
-            if (on and held is not None and refuse_if_off_after_ms is not None
+                if source != "admin" or held is None:
+                    return True, f"The speed bump of {hotkey} is already {state}", held
+                # A validator that was restarting or not yet updated when it changed takes it now
+                bump, message = held, f"The speed bump of {hotkey} is already {state}; sent it to the validators again"
+            elif (on and held is not None and refuse_if_off_after_ms is not None
                     and held.changed_ms > refuse_if_off_after_ms):
                 return False, f"The speed bump of {hotkey} was turned off after the fills asking to turn it on", held
-            # A change always lands after the one held, so every validator takes it
-            bump = SpeedBump(on, max(now_ms, held.changed_ms + 1) if held else now_ms, source)
-            account.speed_bump = bump
-            self._save_accounts_to_disk()
-        logger.info(f"Turned the speed bump of {hotkey} {state} ({source})")
+            else:
+                # A change always lands after the one held, so every validator takes it
+                bump = SpeedBump(on, max(now_ms, held.changed_ms + 1) if held else now_ms, source)
+                account.speed_bump = bump
+                self._save_accounts_to_disk()
+                message = f"Turned the speed bump of {hotkey} {state}"
+        logger.info(f"{message} ({source})")
         self._broadcast_speed_bumps({hotkey: bump})
-        return True, f"Turned the speed bump of {hotkey} {state}", bump
+        return True, message, bump
 
     def _broadcast_speed_bumps(self, bumps: Dict[str, SpeedBump]) -> None:
         def create_synapse():
@@ -1086,15 +1098,24 @@ class MinerAccountManager(ValidatorBroadcastBase):
         """Tell Slack (the main channel) that the account's markout score reached MARKOUT_ALERT_Z, or turned its
         speed bump on."""
         notifier = self._markout_slack
-        if notifier is None:
+        if notifier is None or not getattr(notifier, "enabled", True):  # no webhook: nothing would be sent
             return
 
         def send():
-            try:
-                text = self._markout_alert_text(tracker, hotkey, account, now_ms, speed_bump_on)
-                notifier.send_message(text, level="info", bypass_cooldown=True)
-            except Exception as e:
-                logger.error(f"[MARKOUT] Could not send the Slack alert for {hotkey}: {e}")
+            # A send that failed (the webhook timed out or refused it) is tried again, so that the alert is not lost
+            error = None
+            for attempt in range(1 + MARKOUT_ALERT_RETRIES):
+                if attempt:
+                    time.sleep(MARKOUT_ALERT_RETRY_S)
+                try:
+                    text = self._markout_alert_text(tracker, hotkey, account, now_ms, speed_bump_on)
+                    if notifier.send_message(text, level="info", bypass_cooldown=True):
+                        return
+                    error = "Slack did not take it"
+                except Exception as e:
+                    error = e
+            logger.error(f"[MARKOUT] Could not send the Slack alert for {hotkey} in {1 + MARKOUT_ALERT_RETRIES} "
+                         f"tries: {error}")
 
         if self.running_unit_tests:
             send()
@@ -1183,7 +1204,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     last_save_ms = now_ms
                     self._save_markouts(tracker, now_ms)
             except Exception as e:
-                logger.error(f"[MARKOUT] Scoring failed: {e}")
+                logger.error(f"[MARKOUT] Scoring or saving failed: {e}")
 
     def _save_markouts(self, tracker: MarkoutTracker, now_ms: int) -> None:
         data = tracker.snapshot_if_changed(now_ms)

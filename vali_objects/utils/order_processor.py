@@ -27,7 +27,8 @@ from shared_objects.log import logger
 from shared_objects.rpc.rpc_client_base import RPCCallTimeoutError
 
 def _max_price_age_ms(speed_bumped: bool) -> Optional[int]:
-    """A request the account's speed bump held fills on no price from before it arrived (see ValiConfig.SPEED_BUMP_MS)."""
+    """A request the account's speed bump held fills on no websocket price more than SPEED_BUMP_MS old, on a REST price
+    instead (see ValiConfig.SPEED_BUMP_MS)."""
     return ValiConfig.SPEED_BUMP_MS if speed_bumped else None
 
 

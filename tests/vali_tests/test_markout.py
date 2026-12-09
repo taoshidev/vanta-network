@@ -16,7 +16,8 @@ from shared_objects.rpc.rpc_server_base import RPCServerBase
 from shared_objects.rpc.server_registry import ServerRegistry
 from tests.vali_tests.base_objects.test_base import TestBase
 from vali_objects.enums.miner_bucket_enum import MinerBucket
-from vali_objects.miner_account.markout import HOUR_MS, MARKOUT_LOG_COLUMNS, SETTLE_MS, MarkoutTracker, last_mid
+from vali_objects.miner_account.markout import (HOUR_MS, MARKOUT_ALERT_RETRIES, MARKOUT_LOG_COLUMNS,
+                                                MAX_IPS_PER_ACCOUNT, SETTLE_MS, MarkoutTracker, last_mid)
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from vali_objects.miner_account.miner_account_server import MinerAccountServer
 from vali_objects.miner_account.speed_bump import SpeedBump
@@ -132,6 +133,14 @@ class TestMarkoutTracker(MidsMixin, TestBase):
             each.process_due(T + SPACED + CLOSED, lambda hotkey: None)
             self.assertEqual(each.score(MINER, T + SPACED + CLOSED).clusters, 0)
 
+    def test_a_price_that_is_not_a_number_is_left_out(self):
+        # It would make the sums, and the saved scores, unusable
+        self.fill(self.tracker.record_fill, T, mid=float("nan"))
+        self.tracker.record_fill(MINER, TradePair.BTCUSDC, T + SPACED, 1, float("nan"), NOTIONAL)
+        self.mids[(TradePair.BTCUSDC.trade_pair_id, T + SPACED + HORIZON)] = UP
+        self.process(T + SPACED + CLOSED)
+        self.assertEqual(self.tracker.score(MINER, T + SPACED + CLOSED).clusters, 0)
+
     def test_a_fill_left_out_still_joins_the_fills_around_it(self):
         self.fill(self.tracker.record_fill, T)
         self.fill(self.tracker.record_fill, T + 2000, mid=None)
@@ -224,6 +233,13 @@ class TestMarkoutTracker(MidsMixin, TestBase):
         reloaded.load(tracker.snapshot_if_changed(later_ms))
         self.assertEqual(reloaded.shared_ips(MINER, 0), {"2.2.2.2": []})
         self.assertEqual(reloaded.shared_ips(OTHER, 0), {})
+
+    def test_an_account_keeps_its_most_recent_ips(self):
+        # Its requests cannot grow the IPs kept without end
+        for i in range(MAX_IPS_PER_ACCOUNT + 5):
+            self.tracker.note_request_ip(MINER, f"10.0.0.{i}", T + i * HOUR_MS)
+        self.assertEqual(sorted(self.tracker.shared_ips(MINER, 0)),
+                         sorted(f"10.0.0.{i}" for i in range(5, MAX_IPS_PER_ACCOUNT + 5)))
 
     def test_an_account_reaches_the_alert_once_until_it_falls_back_below(self):
         tracker = self.tracker
@@ -403,6 +419,30 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
         self.manager.process_markouts(self.trade(5, now_ms))
         self.assertEqual(slack.send_message.call_count, 2)
 
+    def test_an_alert_slack_did_not_take_is_tried_again(self):
+        slack = self.manager._markout_slack = MagicMock()
+        slack.send_message.side_effect = [False, RuntimeError("timed out"), True]
+        with patch("vali_objects.miner_account.miner_account_manager.MARKOUT_ALERT_RETRY_S", 0):
+            now_ms = self.trade(9, T)  # 3
+            self.manager.process_markouts(now_ms)
+            self.assertEqual(slack.send_message.call_count, 3)
+            self.assertEqual(len({call.args[0] for call in slack.send_message.call_args_list}), 1)
+
+            # At most MARKOUT_ALERT_RETRIES more times
+            slack.send_message.reset_mock()
+            slack.send_message.side_effect = None
+            slack.send_message.return_value = False
+            now_ms = self.trade(16, now_ms)  # 5: the speed bump turns on
+            self.assertEqual(self.manager.process_markouts(now_ms), [MINER])
+            self.assertEqual(slack.send_message.call_count, 1 + MARKOUT_ALERT_RETRIES)
+
+            # Slack without a webhook would send nothing, so nothing is tried
+            slack.send_message.reset_mock()
+            slack.enabled = False
+            self.manager._alert_markout(self.manager._markouts, MINER, self.manager.accounts.get(MINER), now_ms,
+                                        speed_bump_on=False)
+            slack.send_message.assert_not_called()
+
     def test_an_alert_says_who_the_account_is_and_who_shares_its_ips_and_coldkey(self):
         slack = self.manager._markout_slack = MagicMock()
         self.manager.accounts[MINER].miner_bucket = MinerBucket.MAINCOMP
@@ -497,12 +537,15 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
         self.assertEqual(self.manager._live_mid_at(TradePair.BTCUSDC, T), 100.5)
         windows.get_ws_price_sources_in_window.assert_called_once_with(TradePair.BTCUSDC, T - 5_000, T)
 
-        # No quote in the last seconds: the last in the minute before
+        # No quote in the last seconds: the last since WEBSOCKET_PRICE_MAX_AGE_MS before the fill, 3s before T
         windows.get_ws_price_sources_in_window.reset_mock()
-        windows.get_ws_price_sources_in_window.side_effect = [[], [PriceSource(start_ms=T - 30_000, close=99.0)]]
+        windows.get_ws_price_sources_in_window.side_effect = [[], [PriceSource(start_ms=T - 10_000, close=99.0)]]
         self.assertEqual(self.manager._live_mid_at(TradePair.BTCUSDC, T), 99.0)
         self.assertEqual([call.args for call in windows.get_ws_price_sources_in_window.call_args_list],
-                         [(TradePair.BTCUSDC, T - 5_000, T), (TradePair.BTCUSDC, T - 60_000, T)])
+                         [(TradePair.BTCUSDC, T - 5_000, T), (TradePair.BTCUSDC, T - 11_000, T)])
+        # None since then: the feed had stopped, so the mid at the horizon is not known and the fill is not scored
+        windows.get_ws_price_sources_in_window.side_effect = [[], []]
+        self.assertIsNone(self.manager._live_mid_at(TradePair.BTCUSDC, T))
 
     def test_the_account_server_starts_the_score_with_its_daemon(self):
         slack = MagicMock()

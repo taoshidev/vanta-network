@@ -664,9 +664,6 @@ class Validator(ValidatorBase):
             synthetic_hotkey = f"{miner_hotkey}_{subaccount_id}"
             miner_hotkey = synthetic_hotkey  # Use synthetic hotkey for all downstream ops
 
-        if self.is_mothership:
-            self._note_request_ip(miner_hotkey, synapse)
-
         logger.info(f"received signal [{str(order_uuid)[:256]}] [{str(signal_dict)[:2000]}] from miner_hotkey [{miner_hotkey}] using repo version [{str(miner_repo_version)[:64]}].")
         if speed_bumped:
             logger.info(f"[SPEED_BUMP] [{str(order_uuid)[:256]}] of {miner_hotkey} processed {now_ms - received_ms}ms after it arrived")
@@ -674,6 +671,10 @@ class Validator(ValidatorBase):
         if self.should_reject_synapse(miner_hotkey, synapse, SynapseMethod.SIGNAL):
             logger.info(f"Order rejected for {miner_hotkey}: {synapse.error_message}")
             return synapse
+
+        # After the rate limit, so that the requests it turns away note nothing
+        if self.is_mothership:
+            self._note_request_ip(miner_hotkey, synapse)
 
         # Advisory fast-path reject; the authoritative gate is begin_order() below.
         if self.order_sync.is_sync_waiting():

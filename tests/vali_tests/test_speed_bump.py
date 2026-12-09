@@ -70,11 +70,24 @@ class TestSpeedBumpThroughTheManager(TestBase):
         self.assertEqual(self.manager.set_speed_bump(MINER, True, "markout", now_ms=T + HOUR), (
             True, f"The speed bump of {MINER} is already on", bump))
         self.manager._broadcast_to_validators.assert_not_called()
+        # An admin asking again sends it again, for a validator that missed it, and changes nothing
+        self.assertEqual(self.manager.set_speed_bump(MINER, True, "admin", now_ms=T + HOUR), (
+            True, f"The speed bump of {MINER} is already on; sent it to the validators again", bump))
+        self.assertEqual(self.sent(), {MINER: bump.to_dict()})
+        self.assertEqual(self.manager.accounts[MINER].speed_bump, bump)
 
         done, _, off = self.manager.set_speed_bump(MINER, False, "admin", now_ms=T + DAY)
         self.assertEqual((done, off), (True, SpeedBump(False, T + DAY, "admin")))
         self.assertEqual(self.sent(), {MINER: off.to_dict()})
         self.assertIs(self.manager.get_dashboard(MINER)["speed_bump"], False)
+        self.manager._broadcast_to_validators.reset_mock()
+        self.assertEqual(self.manager.set_speed_bump(MINER, False, "admin", now_ms=T + 2 * DAY)[2], off)
+        self.assertEqual(self.sent(), {MINER: off.to_dict()})
+        # An account that never had one has nothing to send
+        self.manager._broadcast_to_validators.reset_mock()
+        self.assertEqual(self.manager.set_speed_bump(SUBACCOUNT, False, "admin", now_ms=T), (
+            True, f"The speed bump of {SUBACCOUNT} is already off", None))
+        self.manager._broadcast_to_validators.assert_not_called()
 
     def test_a_change_lands_after_the_one_held_whatever_the_clock(self):
         self.manager.set_speed_bump(MINER, True, "markout", now_ms=T)
@@ -94,6 +107,15 @@ class TestSpeedBumpThroughTheManager(TestBase):
         self.assertFalse(done)
         self.assertIn("HL-linked", message)
         self.assertIsNone(self.manager.accounts[HL_SUBACCOUNT].speed_bump)
+        self.manager._broadcast_to_validators.assert_not_called()
+
+    def test_an_entity_hotkey_is_refused(self):
+        # Each request of an entity is held by its subaccount's speed bump, so the entity's own would hold nothing
+        self.manager.get_or_create("entity_hotkey").miner_bucket = MinerBucket.ENTITY
+        done, message, _ = self.manager.set_speed_bump("entity_hotkey", True, "admin", now_ms=T)
+        self.assertFalse(done)
+        self.assertIn("entity_hotkey_<subaccount_id>", message)
+        self.assertIsNone(self.manager.accounts["entity_hotkey"].speed_bump)
         self.manager._broadcast_to_validators.assert_not_called()
 
     def test_each_subaccount_has_its_own(self):

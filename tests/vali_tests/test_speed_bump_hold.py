@@ -206,6 +206,20 @@ class TestTheHandler(unittest.TestCase):
             kwargs = self.process.call_args.kwargs
             self.assertEqual((kwargs["received_ms"], kwargs["speed_bumped"]), (1_000, speed_bumped))
 
+    def test_the_mothership_notes_the_ip_of_a_request_the_rate_limit_lets_through(self):
+        self.validator.is_mothership = True
+        with patch.object(self.validator, "_note_request_ip") as note:
+            for rejected in (True, False):
+                note.reset_mock()
+                self.validator.should_reject_synapse.return_value = rejected
+                synapse = SimpleNamespace(dendrite=SimpleNamespace(hotkey=HELD), subaccount_id=None,
+                                          repo_version="test", miner_order_uuid=f"order_ip_{rejected}",
+                                          error_message="",
+                                          signal={"trade_pair": "BTCUSDC", "order_type": "LONG", "leverage": 0.1,
+                                                  "execution_type": "MARKET"})
+                self.validator._receive_signal_sync(synapse, received_ms=1_000)
+                self.assertEqual(note.call_count, 0 if rejected else 1)
+
 
 if __name__ == '__main__':
     unittest.main()

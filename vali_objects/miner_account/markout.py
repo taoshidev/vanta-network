@@ -28,15 +28,23 @@ MARKOUT_SOURCES = frozenset({OrderSource.ORGANIC})
 # The mid at a fill's horizon is read this long after it, so that the quotes stamped up to the horizon have arrived
 SETTLE_MS = 2000
 # How far before the horizon the last quote is looked for: the last few seconds first, as a busy pair has many
-# quotes, then up to a minute (quotes are kept 5 minutes). Without one the fill is not scored.
-MID_LOOKBACKS_MS = (5_000, 60_000)
+# quotes, then back to WEBSOCKET_PRICE_MAX_AGE_MS before the fill, the oldest quote a fill is normally priced on. An
+# older last quote means the feed had stopped, so the mid at the horizon is not known. Without one the fill is not
+# scored.
+MID_LOOKBACKS_MS = (5_000, ValiConfig.MARKOUT_HORIZON_MS + ValiConfig.WEBSOCKET_PRICE_MAX_AGE_MS)
+# The most IPs an account keeps, its most recent, so that its requests cannot grow the IPs kept without end
+MAX_IPS_PER_ACCOUNT = 20
 HOUR_MS = 60 * 60 * 1000
 # The mothership's scoring thread: how often it scores due fills, and how often it saves the scores
 MARKOUT_INTERVAL_S = 0.5
 MARKOUT_SAVE_INTERVAL_MS = 60_000
+# A Slack alert that could not be sent is tried again up to this many times, this many seconds apart
+MARKOUT_ALERT_RETRIES = 3
+MARKOUT_ALERT_RETRY_S = 10
 # The markout log has a file a UTC day, a row a fill: ref_mid is the mid of the quote it was priced on, horizon_mid
-# our mid MARKOUT_HORIZON_MS after it. A fill left out of the score has no markout_usd, and no horizon_mid if no
-# mid was found.
+# our mid MARKOUT_HORIZON_MS after it. A fill without a usable mid has no markout_usd, and no horizon_mid if no mid
+# was found. A fill from before the score restarted (an admin turned the speed bump off) keeps its markout_usd here,
+# though the score leaves it out.
 MARKOUT_LOG_COLUMNS = ("fill_ms", "hotkey", "trade_pair", "side", "ref_mid", "horizon_mid", "notional_usd",
                        "markout_usd")
 # How many other accounts a Slack alert names on each of the account's IPs; it counts the rest
@@ -174,11 +182,14 @@ class MarkoutTracker:
             logger.warning(f"[MARKOUT] No mid for {fill.trade_pair.trade_pair_id} at the horizon of a fill of "
                            f"{fill.hotkey}: {e}")
             return None, None
-        if not mid or mid <= 0:
+        # A price that is not a number (NaN, inf) would make the sums, and the saved scores, unusable
+        if not mid or not math.isfinite(mid) or mid <= 0:
             return None, None
-        if fill.ref_mid <= 0 or abs(mid / fill.ref_mid - 1) > ValiConfig.MARKOUT_MAX_MOVE:
+        if (not math.isfinite(fill.ref_mid) or fill.ref_mid <= 0
+                or abs(mid / fill.ref_mid - 1) > ValiConfig.MARKOUT_MAX_MOVE):
             return mid, None
-        return mid, fill.side * (mid - fill.ref_mid) / fill.ref_mid * fill.notional
+        markout = fill.side * (mid - fill.ref_mid) / fill.ref_mid * fill.notional
+        return mid, markout if math.isfinite(markout) else None
 
     def _close(self, hotkey: str) -> None:
         """Add the account's open cluster to its hour, unless none of its fills had a markout. Caller holds _lock."""
@@ -252,12 +263,15 @@ class MarkoutTracker:
             return True
 
     def note_request_ip(self, hotkey: str, ip: str, ms: int) -> None:
-        """Note that a request of the account came from ip at ms (kept to the hour)."""
+        """Note that a request of the account came from ip at ms (kept to the hour). The account keeps its
+        MAX_IPS_PER_ACCOUNT most recent IPs."""
         hour = ms - ms % HOUR_MS
         with self._lock:
             ips = self._ips.setdefault(hotkey, {})
             if ips.get(ip, -1) < hour:
                 ips[ip] = hour
+                if len(ips) > MAX_IPS_PER_ACCOUNT:
+                    del ips[min(ips, key=ips.get)]
                 self._dirty = True
 
     def shared_ips(self, hotkey: str, since_ms: int) -> Dict[str, List[str]]:
