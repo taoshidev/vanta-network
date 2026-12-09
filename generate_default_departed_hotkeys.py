@@ -198,7 +198,7 @@ def main():
         departed_dict[hotkey] = {
             "detected_ms": elim_time_ms
         }
-        print(f"  • {hotkey[:16]}... (eliminated: {reason}, {TimeUtil.millis_to_formatted_date_str(elim_time_ms)})")
+        print(f"  • {hotkey} (eliminated: {reason}, {TimeUtil.millis_to_formatted_date_str(elim_time_ms)})")
 
     # Prepare the file data
     from vali_objects.utils.elimination.elimination_server import DEPARTED_HOTKEYS_KEY

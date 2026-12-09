@@ -285,6 +285,8 @@ class TestAssetSelectionEndpoint(TestBase):
         server._miner_account_client.is_registered_after_cutoff.return_value = False
         server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
         server.check_vanta_cli_version = MagicMock(return_value=None)
+        from vanta_api.nonce_manager import NonceManager
+        server.nonce_manager = NonceManager()
         app = Flask(__name__)
         app.config["TESTING"] = True
         app.route("/asset-selection", methods=["POST"])(server.asset_selection)
@@ -292,9 +294,13 @@ class TestAssetSelectionEndpoint(TestBase):
 
     def _select(self, asset_class="commodities"):
         import json
+        import time
+        import uuid
         fields = {"asset_selection": asset_class, "miner_coldkey": self.coldkey.ss58_address,
-                  "miner_hotkey": self.hotkey.ss58_address}
-        signature = self.coldkey.sign(json.dumps(fields, sort_keys=True).encode("utf-8")).hex()
+                  "miner_hotkey": self.hotkey.ss58_address, "nonce": uuid.uuid4().hex,
+                  "timestamp": int(time.time() * 1000)}
+        signature = self.coldkey.sign(json.dumps({**fields, "action": "asset_selection"},
+                                                 sort_keys=True).encode("utf-8")).hex()
         response = self.client.post("/asset-selection", json={**fields, "signature": signature,
                                                                "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION})
         self.assertEqual(response.status_code, 200)

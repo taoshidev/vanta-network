@@ -1,6 +1,8 @@
 """`vanta entity`: Entity management commands."""
+from datetime import datetime, timezone
 import getpass
 import json
+import secrets
 from typing import Annotated, Optional
 
 import typer
@@ -90,9 +92,15 @@ def register(
     # Step 5: Prepare and sign registration request
     console.print("\n[cyan]Signing entity registration request...[/cyan]")
 
+    # The nonce and timestamp make the request single use
+    nonce = secrets.token_urlsafe()
+    timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
     registration_data = {
+        "action": "entity_register",
         "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address
+        "entity_hotkey": hotkey.ss58_address,
+        "nonce": nonce,
+        "timestamp": timestamp
     }
 
     # Create message to sign (sorted JSON)
@@ -105,6 +113,8 @@ def register(
     payload = {
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
+        "nonce": nonce,
+        "timestamp": timestamp,
         "signature": signature
     }
 
@@ -255,11 +265,17 @@ def create_subaccount(
     # Step 7: Prepare and sign subaccount creation request
     console.print("\n[cyan]Signing subaccount creation request...[/cyan]")
 
+    # The nonce and timestamp make the request single use
+    nonce = secrets.token_urlsafe()
+    timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
     subaccount_data = {
+        "action": "create_subaccount",
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
         "account_size": account_size,
-        "asset_class": asset_class
+        "asset_class": asset_class,
+        "nonce": nonce,
+        "timestamp": timestamp
     }
 
     # Create message to sign (sorted JSON)
@@ -274,6 +290,8 @@ def create_subaccount(
         "entity_hotkey": hotkey.ss58_address,
         "account_size": account_size,
         "asset_class": asset_class,
+        "nonce": nonce,
+        "timestamp": timestamp,
         "signature": signature
     }
 
@@ -373,9 +391,15 @@ def apikey(
 
     console.print("\n[cyan]Signing API key request...[/cyan]")
 
+    # The nonce and timestamp make the request single use
+    nonce = secrets.token_urlsafe()
+    timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
     request_data = {
+        "action": "request_api_key",
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
+        "nonce": nonce,
+        "timestamp": timestamp,
     }
     message = json.dumps(request_data, sort_keys=True)
     signature = coldkey.sign(message.encode("utf-8")).hex()
@@ -383,6 +407,8 @@ def apikey(
     payload = {
         "entity_coldkey": coldkey.ss58_address,
         "entity_hotkey": hotkey.ss58_address,
+        "nonce": nonce,
+        "timestamp": timestamp,
         "signature": signature,
     }
 

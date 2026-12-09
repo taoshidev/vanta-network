@@ -971,8 +971,8 @@ class TestSSEStreamCaps(TestBase):
         gw = self._make_gateway(slots=1)
         self.assertTrue(gw._sse_stream_slots.acquire(blocking=False))  # occupy the only slot
         try:
-            with gw.app.test_request_context("/api/hl/0xabc/stream"):
-                resp, status = gw.stream_endpoint("0xabc")
+            with gw.app.test_request_context("/api/hl/0x00000000000000000000000000000000000000ab/stream"):
+                resp, status = gw.stream_endpoint("0x00000000000000000000000000000000000000ab")
                 self.assertEqual(status, 503)
                 from vanta_api.entity_miner_rest_server import EntityMinerRestServer
                 self.assertEqual(
@@ -985,8 +985,8 @@ class TestSSEStreamCaps(TestBase):
         gw = self._make_gateway(slots=1)
         gw.SSE_MAX_LIFETIME_S = 0      # every stream is immediately over-lifetime
         gw.SSE_HEARTBEAT_S = 0.01
-        with gw.app.test_request_context("/api/hl/0xabc/stream"):
-            resp = gw.stream_endpoint("0xabc")
+        with gw.app.test_request_context("/api/hl/0x00000000000000000000000000000000000000ab/stream"):
+            resp = gw.stream_endpoint("0x00000000000000000000000000000000000000ab")
         chunks = list(resp.response)   # drain the generator to termination
         self.assertTrue(any("max stream lifetime" in c for c in chunks), chunks)
         # Slot released and subscriber removed once the stream ends.
@@ -999,8 +999,8 @@ class TestSSEStreamCaps(TestBase):
         gw.SSE_MAX_LIFETIME_S = 3600
         gw.SSE_MAX_IDLE_S = 0          # any gap with no events closes the stream
         gw.SSE_HEARTBEAT_S = 0.01
-        with gw.app.test_request_context("/api/hl/0xabc/stream"):
-            resp = gw.stream_endpoint("0xabc")
+        with gw.app.test_request_context("/api/hl/0x00000000000000000000000000000000000000ab/stream"):
+            resp = gw.stream_endpoint("0x00000000000000000000000000000000000000ab")
         chunks = list(resp.response)
         self.assertTrue(any("idle stream closed" in c for c in chunks), chunks)
         self.assertTrue(gw._sse_stream_slots.acquire(blocking=False))
@@ -1011,8 +1011,8 @@ class TestSSEStreamCaps(TestBase):
         gw.SSE_MAX_LIFETIME_S = 3600
         gw.SSE_MAX_IDLE_S = 0.2
         gw.SSE_HEARTBEAT_S = 0.01
-        with gw.app.test_request_context("/api/hl/0xabc/stream"):
-            resp = gw.stream_endpoint("0xabc")
+        with gw.app.test_request_context("/api/hl/0x00000000000000000000000000000000000000ab/stream"):
+            resp = gw.stream_endpoint("0x00000000000000000000000000000000000000ab")
         # Push one event into the (single) subscriber queue, then drain.
         (subscriber_queue,) = set(next(iter(gw._sse_subscribers.values())))
         subscriber_queue.put({"type": "dashboard", "data": {"x": 1}})
@@ -1023,6 +1023,30 @@ class TestSSEStreamCaps(TestBase):
 
 
 # ==================== Async Slack Notification Tests ====================
+
+class TestHlAddressFormat(TestBase):
+    """The public /api/hl/<hl_address>/... endpoints take a 0x address of 40 hex characters; anything else is a
+    400 that reaches no validator fetch and records no refresh time."""
+
+    def test_malformed_address_is_400(self):
+        gw = TestSSEStreamCaps._make_gateway(self)
+        gw._fetch_validator_hl_trader = MagicMock(return_value=None)
+        for endpoint in (gw.dashboard_endpoint, gw.events_endpoint, gw.stream_endpoint):
+            for address in ("0xabc", "0x" + "a1" * 20 + "\n", "../admin", "0x" + "g1" * 20):
+                with self.subTest(endpoint=endpoint.__name__, address=address):
+                    with gw.app.test_request_context("/"):
+                        _, status = endpoint(address)
+                    self.assertEqual(status, 400)
+        gw._fetch_validator_hl_trader.assert_not_called()
+
+    def test_unknown_address_records_no_refresh_time(self):
+        gw = TestSSEStreamCaps._make_gateway(self)
+        gw._fetch_validator_hl_trader = MagicMock(return_value=None)
+        address = "0x" + "a1" * 20
+        with gw.app.test_request_context("/"):
+            gw.dashboard_endpoint(address)
+        self.assertNotIn(address, gw._mapping_last_refresh_ms)
+
 
 class TestAsyncSlackNotify(TestBase):
     """Slack webhook POSTs (up to ~10s) must not run on the request thread."""

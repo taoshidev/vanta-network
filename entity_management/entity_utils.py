@@ -6,6 +6,7 @@ Entity utility functions for synthetic hotkey parsing and validation.
 These are static utility functions that can be called without RPC overhead.
 """
 import math
+import re
 from typing import Tuple, Optional
 from shared_objects.log import logger
 from vali_objects.vali_config import ValiConfig
@@ -21,6 +22,10 @@ def is_synthetic_hotkey(hotkey: str) -> bool:
     Edge case: If an entity hotkey itself contains an underscore, we check
     if the part after the last underscore is a valid integer to distinguish
     synthetic hotkeys from entity hotkeys with underscores.
+
+    Format: a non-empty entity part, then "_", then the subaccount id written as a
+    non-negative ASCII decimal integer without a sign, spaces or leading zeros
+    ("0", "1", "42"; not "+1", " 1", "01", "1_0" or "-1").
 
     Args:
         hotkey: The hotkey to check
@@ -42,19 +47,16 @@ def is_synthetic_hotkey(hotkey: str) -> bool:
         is_synthetic_hotkey("just_text")
             False
     """
-    if "_" not in hotkey:
+    if not isinstance(hotkey, str) or "_" not in hotkey:
         return False
 
     # Try to parse as synthetic hotkey
     parts = hotkey.rsplit("_", 1)
-    if len(parts) != 2:
+    if len(parts) != 2 or not parts[0]:
         return False
 
-    try:
-        int(parts[1])  # Check if last part is a valid integer
-        return True
-    except ValueError:
-        return False
+    # The subaccount id is a non-negative decimal integer in its canonical form
+    return re.fullmatch(r"0|[1-9][0-9]*", parts[1]) is not None
 
 
 def parse_synthetic_hotkey(synthetic_hotkey: str) -> Tuple[Optional[str], Optional[int]]:

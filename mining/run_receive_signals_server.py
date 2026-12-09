@@ -1,6 +1,7 @@
 import warnings
 import json
 import os
+import time
 import traceback
 import uuid
 from flask import Flask, request, jsonify
@@ -245,11 +246,17 @@ def create_subaccount_endpoint():
         print(f"Wallet initialized - Hotkey: {hotkey.ss58_address}, Coldkey: {coldkey.ss58_address}")
 
         # Build message for signature (MUST use sort_keys=True!)
+        # The nonce and timestamp make the request single use
+        nonce = uuid.uuid4().hex
+        timestamp = int(time.time() * 1000)
         message_dict = {
+            "action": "create_subaccount",
             "account_size": account_size,
             "asset_class": asset_class,
             "entity_coldkey": coldkey.ss58_address,
-            "entity_hotkey": hotkey.ss58_address
+            "entity_hotkey": hotkey.ss58_address,
+            "nonce": nonce,
+            "timestamp": timestamp
         }
         message = json.dumps(message_dict, sort_keys=True).encode('utf-8')
 
@@ -263,8 +270,10 @@ def create_subaccount_endpoint():
             "entity_coldkey": coldkey.ss58_address,
             "account_size": account_size,
             "asset_class": asset_class,
+            "nonce": nonce,
+            "timestamp": timestamp,
             "signature": signature,
-            "version": "2.0.0"
+            "version": "3.3.0"
         }
 
         # Send request to validator

@@ -93,7 +93,7 @@ def _resolve_collisions(collisions, dry_run: bool, running_unit_tests: bool) -> 
             native_tp_id = native_pos.trade_pair.trade_pair_id
 
             print(
-                f"[MERGE] hotkey={hotkey[:8]}... "
+                f"[MERGE] hotkey={hotkey} "
                 f"{native_tp_id}/{native_pos.position_uuid} ({len(native_pos.orders)} orders) "
                 f"-> {new_tp.trade_pair_id}/{hl_pos.position_uuid} ({len(hl_pos.orders)} orders)"
             )
@@ -155,7 +155,7 @@ def _migrate_positions(dry_run: bool, running_unit_tests: bool) -> tuple[int, in
                 old_path = ValiBkpUtils.join_file(old_dir, position.position_uuid)
 
                 print(
-                    f"[POSITION] hotkey={hotkey[:8]}... uuid={position.position_uuid} "
+                    f"[POSITION] hotkey={hotkey} uuid={position.position_uuid} "
                     f"{old_tp_id} -> {new_tp.trade_pair_id} ({status.name.lower()})"
                 )
 
@@ -214,7 +214,7 @@ def _migrate_limit_orders(dry_run: bool, running_unit_tests: bool) -> tuple[int,
                         order = Order.model_validate_json(file_string)
 
                         print(
-                            f"[LIMIT_ORDER] hotkey={hotkey[:8]}... uuid={order.order_uuid} "
+                            f"[LIMIT_ORDER] hotkey={hotkey} uuid={order.order_uuid} "
                             f"{old_tp_id} -> {new_tp.trade_pair_id} ({status_str})"
                         )
 

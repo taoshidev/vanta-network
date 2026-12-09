@@ -164,14 +164,11 @@ def deposit(
             if stake_info.netuid != netuid:
                 continue
 
-            # Format the hotkey address to show first 8 and last 6 characters
-            formatted_hotkey = f"{stake_info.hotkey_ss58[:8]}...{stake_info.hotkey_ss58[-6:]}"
-
             # Highlight the target netuid row
             netuid_style = "bold green" if stake_info.netuid == netuid else "magenta"
 
             stake_table.add_row(
-                formatted_hotkey,
+                stake_info.hotkey_ss58,
                 f"[{netuid_style}]{stake_info.netuid}[/{netuid_style}]",
                 f"{float(stake_info.stake):.4f}",
                 f"{float(stake_info.locked):.4f}",

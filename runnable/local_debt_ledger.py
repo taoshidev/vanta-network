@@ -416,7 +416,7 @@ if __name__ == "__main__":
     logger.info("="*60)
     for hotkey, ledger in debt_ledger_manager._server_proxy.debt_ledgers.items():
         num_checkpoints = len(ledger.checkpoints) if ledger.checkpoints else 0
-        logger.info(f"Miner {hotkey[:12]}...: {num_checkpoints} debt checkpoints")
+        logger.info(f"Miner {hotkey}: {num_checkpoints} debt checkpoints")
 
     # Generate plots if requested and in single hotkey mode
     if SHOULD_PLOT and TEST_SINGLE_HOTKEY:

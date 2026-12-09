@@ -115,6 +115,9 @@ class ValiConfig:
 
     # minimum required vanta-cli version
     VANTA_CLI_MINIMUM_VERSION = "2.2.1"
+    # First vanta-cli that signs entity register / request-api-key / create-subaccount / asset-selection
+    # with an action, nonce and timestamp (named in the error a request without them gets)
+    VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION = "3.3.0"
 
     DAYS_IN_YEAR_CRYPTO = 365  # annualization factor
     DAYS_IN_YEAR_FOREX = 252
@@ -360,7 +363,7 @@ class ValiConfig:
     # longest real apply (lock wait + RPC self-heal cycles + price fetches).
     ORDER_UUID_CLAIM_TTL_MS = 300_000  # 5 minutes
     # Format of an incoming order uuid (each item of a FLAT_ALL / LIMIT_CANCEL list, and each bracket
-    # order uuid), enforced at intake by Signal.validate_order_uuids.
+    # order uuid), enforced at intake by Signal.validate_intake.
     ORDER_UUID_PATTERN = r"^[A-Za-z0-9_\-:.]{1,128}$"
     # Lease on the cross-process sync gate (sync_waiting on CommonDataServer): the sync side
     # (core) renews it via a heartbeat while its sync runs; if core is hard-killed mid-sync the
@@ -508,6 +511,11 @@ class ValiConfig:
     PLAGIARISM_UPDATE_FREQUENCY_MS = 1000 * 60 * 60 # 1 hour
     PLAGIARISM_REVIEW_PERIOD_MS = 1000 * 60 * 60 * 24 * 14 # Time from plagiarism detection to elimination, 2 weeks
     PLAGIARISM_URL = "https://plagiarism.ultron.ts.taoshi.io/plagiarism" # Public domain for getting plagiarism scores
+    PLAGIARISM_REQUEST_TIMEOUT_S = 30
+    # Validator checkpoint download from the auto-sync bucket: (connect, read) timeouts and size caps
+    CHECKPOINT_REQUEST_TIMEOUT_S = (10, 120)
+    CHECKPOINT_MAX_DOWNLOAD_BYTES = 512 * 1024 * 1024
+    CHECKPOINT_MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024 * 1024
 
     BASE_DIR = base_directory = BASE_DIR
 
@@ -521,6 +529,8 @@ class ValiConfig:
     ENTITY_ELIMINATION_CHECK_INTERVAL = 300  # 5 minutes (in seconds) - for challenge period + elimination checks
     MAX_REGISTERED_ENTITIES = 10  # Maximum number of entities that can register
     ENTITY_MAX_SUBACCOUNTS = 10_000  # Default maximum subaccounts per entity (Phase 1)
+    # Most subaccount dashboard subscriptions one websocket connection holds (an entity's own, or chosen ones)
+    WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION = ENTITY_MAX_SUBACCOUNTS
     ENTITY_DATA_DIR = "validation/entities/"  # Entity data persistence directory
     FIXED_SUBACCOUNT_SIZE = 10000.0  # Fixed account size for subaccounts (USD) - placeholder
     SUBACCOUNT_COLLATERAL_AMOUNT = 1000.0  # Placeholder collateral amount per subaccount
@@ -1003,7 +1013,7 @@ class ValiConfig:
     HL_PORT_REST_FAILURE_THRESHOLD = 3
     HL_PORT_HEALTH_PROBE_INTERVAL_S = 30.0
     HL_PORT_HEALTH_MAX_COOLDOWN_S = 600.0
-    HL_ADDRESS_REGEX = r"^0x[a-fA-F0-9]{40}$"
+    HL_ADDRESS_REGEX = r"^0x[a-fA-F0-9]{40}\Z"
     HL_BACKUP_POLL_INTERVAL_S = 10.0
     HL_BACKUP_POLL_RATE_BUDGET = 60
     HL_BACKUP_POLL_LOOKBACK_MS = 60 * 60 * 1000 # TODO: change to 2 min
@@ -1036,6 +1046,11 @@ class ValiConfig:
     DRAWDOWN_SLASH_PROPORTION = 1.0
 
     MAX_UNFILLED_LIMIT_ORDERS = 100
+    # bracket_orders entries allowed on one order (each becomes an unfilled bracket order)
+    MAX_BRACKET_ORDERS_PER_ORDER = 10
+    # Orders per minute from one signing hotkey across all its accounts (an entity sends for every subaccount);
+    # each account also keeps its own limit of 10 per minute.
+    ORDER_SENDER_RATE_LIMIT_PER_MINUTE = 1200
     LIMIT_ORDER_FILL_INTERVAL_MS = 10 * 1000 # 10 seconds
     LIMIT_ORDER_PRICE_BUFFER_MS = 30 * 1000
 

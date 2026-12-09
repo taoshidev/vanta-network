@@ -358,7 +358,7 @@ def process_miner_with_main_logic(
         )
         
         if not filtered_positions_by_hotkey or hotkey not in filtered_positions_by_hotkey:
-            logger.info(f"⏭️  No positions or eliminated for {hotkey[:12]}... on {current_date_str}")
+            logger.info(f"⏭️  No positions or eliminated for {hotkey} on {current_date_str}")
             current_ms -= MS_IN_24_HOURS
             continue
         
@@ -793,7 +793,7 @@ class PositionFilterAnalyzer:
         for hotkey, positions in all_positions.items():
             # Skip eliminated miners entirely to avoid unnecessary position processing
             if elimination_tracker and elimination_tracker.is_hotkey_eliminated_at_date(hotkey, target_date_ms):
-                logger.debug(f"Skipping eliminated miner {hotkey[:12]} for {date_str}")
+                logger.debug(f"Skipping eliminated miner {hotkey} for {date_str}")
                 continue
                 
             stats.total_positions_before_filter += len(positions)
@@ -1810,7 +1810,7 @@ def main():
                 # Show sample of what will be skipped
                 sample_pairs = list(existing_hotkey_date_pairs)[:3]
                 for hotkey, date in sample_pairs:
-                    logger.info(f"  Will skip: {hotkey[:12]}... on {date}")
+                    logger.info(f"  Will skip: {hotkey} on {date}")
                 if len(existing_hotkey_date_pairs) > 3:
                     logger.info(f"  ... and {len(existing_hotkey_date_pairs) - 3} more pairs")
         else:

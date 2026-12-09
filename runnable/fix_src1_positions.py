@@ -88,7 +88,7 @@ class PositionFixer:
                     src1_positions[hotkey].append(position)
                     self.positions_found += 1
                     
-                    logger.debug(f"Found position {position.position_uuid} for {hotkey[:12]}... with src=1 order")
+                    logger.debug(f"Found position {position.position_uuid} for {hotkey} with src=1 order")
                     
                 # Apply limit if specified
                 if limit and self.positions_found >= limit:
@@ -271,7 +271,7 @@ WHERE order_uuid = '{order_data['order_uuid']}';
         
         for i, comp in enumerate(sorted_comparisons, 1):
             print(f"\n📊 Position {i}/{len(sorted_comparisons)}")
-            print(f"   Hotkey: {comp['hotkey'][:16]}...")
+            print(f"   Hotkey: {comp['hotkey']}")
             print(f"   Position UUID: {comp['position_uuid']}")
             print(f"   Trade Pair: {comp['trade_pair']}")
             print("   " + "-"*80)
@@ -319,7 +319,7 @@ WHERE order_uuid = '{order_data['order_uuid']}';
         all_comparisons = []  # Store comparisons for detailed output
         
         for hotkey, positions in src1_positions.items():
-            logger.info(f"📋 Processing {len(positions)} positions for {hotkey[:12]}...")
+            logger.info(f"📋 Processing {len(positions)} positions for {hotkey}")
             
             for position in positions:
                 success, update_data, error = self.fix_position(position)

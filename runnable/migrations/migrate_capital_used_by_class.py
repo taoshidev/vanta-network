@@ -94,7 +94,7 @@ def main(dry_run: bool = False, running_unit_tests: bool = False) -> bool:
                 unchanged += 1
                 continue
 
-            print(f"  {hotkey[:8]}...: {old_value} -> {per_class_str}")
+            print(f"  {hotkey}: {old_value} -> {per_class_str}")
             last_record["capital_used_by_class"] = per_class_str
             updated += 1
 

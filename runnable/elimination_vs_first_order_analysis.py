@@ -481,8 +481,7 @@ def main():
         mismatched_miners = []
         
         for hotkey, first_order_date, elimination_date, hours_diff, days_diff, elimination_reason in both_data_results:
-            # Truncate hotkey for display
-            display_hotkey = hotkey[:47] + "..." if len(hotkey) > 50 else hotkey
+            display_hotkey = hotkey
             # Handle None elimination reason and truncate for display
             if elimination_reason is None:
                 display_reason = "Unknown"
@@ -545,7 +544,7 @@ def main():
         for hotkey in sorted(only_eliminated):
             elimination_ms = elimination_timestamps[hotkey]
             elimination_date = TimeUtil.millis_to_formatted_date_str(elimination_ms)
-            display_hotkey = hotkey[:47] + "..." if len(hotkey) > 50 else hotkey
+            display_hotkey = hotkey
             print(f"{display_hotkey:<50} {elimination_date:<30} {'No orders with src = 1 found':<60}")
         
         print("-"*140)
@@ -566,7 +565,7 @@ def main():
         for hotkey in sorted(only_orders):
             first_order_ms = first_order_timestamps[hotkey]
             first_order_date = TimeUtil.millis_to_formatted_date_str(first_order_ms)
-            display_hotkey = hotkey[:47] + "..." if len(hotkey) > 50 else hotkey
+            display_hotkey = hotkey
             print(f"{display_hotkey:<50} {first_order_date:<30} {'Not eliminated (needs reconciliation)':<60}")
             
             # Generate SQL statement: elimination_ms = first_order_ms + 1, dd is NULL

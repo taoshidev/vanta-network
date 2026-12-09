@@ -19,6 +19,7 @@ from vali_objects.enums.order_type_enum import OrderType, StopCondition
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.exceptions.signal_exception import SignalException
+from vali_objects.vali_config import ValiConfig
 from vali_objects.utils.order_processor import OrderProcessor, OrderProcessingResult
 from vali_objects.vali_config import TradePair
 from vali_objects.vali_dataclasses.order_signal import Signal
@@ -34,6 +35,7 @@ class OrderProcessorTestBase(TestBase):
     def setUp(self) -> None:
         super().setUp()
         self.limit_order_client = Mock()
+        self.limit_order_client.count_unfilled_orders_for_hotkey.return_value = 0
         self.market_order_client = Mock()
         self.miner_account_client = Mock()
         self.processor = OrderProcessor(
@@ -320,6 +322,14 @@ class TestProcessMarketOrder(OrderProcessorTestBase):
 
         self.assertEqual(created_order.bracket_orders, signal.bracket_orders)
         self.limit_order_client.create_sltp_order.assert_called_once_with(self.DEFAULT_MINER_HOTKEY, created_order)
+
+    def test_market_order_brackets_count_toward_maximum(self):
+        self.limit_order_client.count_unfilled_orders_for_hotkey.return_value = ValiConfig.MAX_UNFILLED_LIMIT_ORDERS
+        with self.assertRaises(SignalException):
+            self.processor.process_market_order(
+                self.DEFAULT_MINER_HOTKEY, self._signal(stop_loss=49000.0), "uuid1", self.DEFAULT_NOW_MS
+            )
+        self.market_order_client.execute_order.assert_not_called()
 
     def test_closed_position_does_not_create_sltp(self):
         created_order = Mock(bracket_orders=None)

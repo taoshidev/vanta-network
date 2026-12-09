@@ -113,6 +113,10 @@ class WebSocketServerClient:
     sequence_number: int = 0
     subscribe_broadcasts: bool = False
     dashboard_subscriptions: dict[str, DashboardSubscription] = field(default_factory=dict)
+    # The registered entity the key's alias names, when below the admin tier (looked up on first use);
+    # such a key subscribes only to that entity's subaccounts
+    entity_scope: Optional[str] = None
+    entity_scope_checked: bool = False
     # Guards sequence-number assignment so worker threads can serialize frames
     # off the event loop while keeping per-client ordering monotonic.
     send_lock: Lock = field(default_factory=Lock)
@@ -763,6 +767,9 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
                 try:
                     message = await websocket.recv()
                     data = json.loads(message)
+                    if not isinstance(data, dict):
+                        await websocket.send(json.dumps({"status": "error", "message": "Messages must be JSON objects"}))
+                        continue
                     message_type = data.get("type", "")
 
                     if message_type == "ping":
@@ -808,12 +815,61 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
                         checkpoints_time_ms = data.get("checkpoints_time_ms", 0)
                         daily_returns_time_ms = data.get("daily_returns_time_ms", 0)
 
+                        # Field formats: a subaccount hotkey and non-negative integer times
+                        times_valid = all(
+                            not isinstance(t, bool) and isinstance(t, int) and t >= 0
+                            for t in (positions_time_ms, limit_orders_time_ms, checkpoints_time_ms,
+                                      daily_returns_time_ms))
+                        # An entity key below the admin tier subscribes only to its own entity's subaccounts
+                        scope_error = None
+                        if (synthetic_hotkey and client.tier < ValiConfig.ADMIN_API_TIER
+                                and not client.entity_scope_checked):
+                            alias = self.api_key_to_alias.get(client.api_key)
+                            try:
+                                entity_data = await asyncio.get_running_loop().run_in_executor(
+                                    self._thread_pool, self._entity_client.get_entity_data, alias) if alias else None
+                                client.entity_scope = alias if entity_data else None
+                                client.entity_scope_checked = True
+                            except Exception as e:
+                                logger.error(f"WebSocketServer: Error looking up entity for client {client_id}: {e}")
+                                scope_error = "Entity management not available"
+
                         if not synthetic_hotkey:
                             await websocket.send(json.dumps({
                                 "type": "subscription_status",
                                 "status": "error",
                                 "action": "subscribe_subaccount",
                                 "message": "Missing synthetic_hotkey parameter"
+                            }))
+                        elif not is_synthetic_hotkey(synthetic_hotkey) or not times_valid:
+                            await websocket.send(json.dumps({
+                                "type": "subscription_status",
+                                "status": "error",
+                                "action": "subscribe_subaccount",
+                                "message": "synthetic_hotkey must be a subaccount hotkey and the *_time_ms "
+                                           "fields non-negative integers"
+                            }))
+                        elif scope_error or (client.entity_scope is not None
+                                             and parse_synthetic_hotkey(synthetic_hotkey)[0] != client.entity_scope):
+                            await websocket.send(json.dumps({
+                                "type": "subscription_status",
+                                "status": "error",
+                                "action": "subscribe_subaccount",
+                                "synthetic_hotkey": synthetic_hotkey,
+                                "message": scope_error or "This API key may only subscribe to its own entity's subaccounts",
+                                "code": "NOT_AUTHORIZED"
+                            }))
+                        elif (synthetic_hotkey not in client.dashboard_subscriptions
+                              and len(client.dashboard_subscriptions)
+                              >= ValiConfig.WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION):
+                            await websocket.send(json.dumps({
+                                "type": "subscription_status",
+                                "status": "error",
+                                "action": "subscribe_subaccount",
+                                "synthetic_hotkey": synthetic_hotkey,
+                                "message": f"At most {ValiConfig.WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION} "
+                                           f"subaccount subscriptions per connection",
+                                "code": "MAX_SUBSCRIPTIONS_EXCEEDED"
                             }))
                         else:
                             # Ownership check: entity clients may only subscribe to their own subaccounts
@@ -866,6 +922,8 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
 
                     elif message_type == "unsubscribe_subaccount":
                         synthetic_hotkey = data.get("synthetic_hotkey")
+                        if not isinstance(synthetic_hotkey, str):
+                            synthetic_hotkey = None
                         client.dashboard_subscriptions.pop(synthetic_hotkey, None)
                         logger.info(f"WebSocketServer: Client {client_id} unsubscribed from subaccount {synthetic_hotkey}")
                         await websocket.send(json.dumps({

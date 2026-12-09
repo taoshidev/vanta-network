@@ -742,7 +742,9 @@ class TestStopLimitOrders(TestBase):
         orders = self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
         limit_orders = [o for o in orders if o.src == OrderSource.LIMIT_UNFILLED]
         self.assertEqual(len(limit_orders), 1)
-        self.assertEqual(limit_orders[0].bracket_orders, bracket_orders)
+        child_brackets = limit_orders[0].bracket_orders
+        self.assertEqual([{k: v for k, v in b.items() if k != 'order_uuid'} for b in child_brackets], bracket_orders)
+        self.assertTrue(all(b.get('order_uuid') for b in child_brackets))
 
 
 if __name__ == '__main__':

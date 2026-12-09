@@ -258,7 +258,7 @@ class SlackNotifier:
             bool: True if sent successfully
         """
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        hotkey_display = f"...{self.hotkey[-8:]}" if self.hotkey else "Unknown"
+        hotkey_display = self.hotkey or "Unknown"
         message = (
             f":white_check_mark: *{service_name} Recovered*\n"
             f"*Time:* {timestamp}\n"
@@ -282,7 +282,7 @@ class SlackNotifier:
             bool: True if sent successfully
         """
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        hotkey_display = f"...{self.hotkey[-8:]}" if self.hotkey else "Unknown"
+        hotkey_display = self.hotkey or "Unknown"
         message = (
             f":arrows_counterclockwise: *{service_name} Auto-Restarting*\n"
             f"*Time:* {timestamp}\n"
@@ -307,7 +307,7 @@ class SlackNotifier:
             bool: True if sent successfully
         """
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        hotkey_display = f"...{self.hotkey[-8:]}" if self.hotkey else "Unknown"
+        hotkey_display = self.hotkey or "Unknown"
         message = (
             f":red_circle: *CRITICAL: {service_name} Auto-Restart Failed*\n"
             f"*Time:* {timestamp}\n"
@@ -339,7 +339,7 @@ class SlackNotifier:
             bool: True if sent successfully
         """
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        hotkey_display = f"...{self.hotkey[-8:]}" if self.hotkey else "Unknown"
+        hotkey_display = self.hotkey or "Unknown"
         message = (
             f":rotating_light: *{ledger_type} - Update Failed*\n"
             f"*Time:* {timestamp}\n"
@@ -366,7 +366,7 @@ class SlackNotifier:
             bool: True if sent successfully
         """
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        hotkey_display = f"...{self.hotkey[-8:]}" if self.hotkey else "Unknown"
+        hotkey_display = self.hotkey or "Unknown"
         message = (
             f":white_check_mark: *{ledger_type} - Recovered*\n"
             f"*Time:* {timestamp}\n"
@@ -432,7 +432,7 @@ class SlackNotifier:
                 },
                 {
                     "title": f"{self.node_type} Hotkey | Order UUID",
-                    "value": "..." + summary_data.get("miner_hotkey", "Unknown")[-8:] + f" | {summary_data.get('signal_uuid', 'Unknown')[:12]}...",
+                    "value": summary_data.get("miner_hotkey", "Unknown") + f" | {summary_data.get('signal_uuid', 'Unknown')[:12]}...",
                     "short": True
                 }
             ]
@@ -555,7 +555,7 @@ class SlackNotifier:
 
         message = (
             f"🚨 Miner Demoted for Plagiarism\n\n"
-            f"Miner ...{target_hotkey[-8:]} has been demoted to PLAGIARISM bucket due to detected plagiarism behavior."
+            f"Miner {target_hotkey} has been demoted to PLAGIARISM bucket due to detected plagiarism behavior."
         )
         return self.send_message(message, level="warning")
 
@@ -574,7 +574,7 @@ class SlackNotifier:
 
         message = (
             f"✅ Miner Restored from Plagiarism\n\n"
-            f"Miner ...{target_hotkey[-8:]} has been cleared of plagiarism and restored to the bucket it was in before the review."
+            f"Miner {target_hotkey} has been cleared of plagiarism and restored to the bucket it was in before the review."
         )
         return self.send_message(message, level="success")
 
@@ -591,7 +591,7 @@ class SlackNotifier:
         if not self.enabled:
             return False
 
-        message = f"🚨 Miner Eliminated for Plagiarism\n\nMiner ...{target_hotkey[-8:]}"
+        message = f"🚨 Miner Eliminated for Plagiarism\n\nMiner {target_hotkey}"
         return self.send_message(message, level="warning")
 
     # ========== Metrics (optional, from miner_objects) ==========
@@ -699,7 +699,7 @@ class SlackNotifier:
             if self.vm_ip:
                 fields.append({
                     "title": f"VM IP | {self.node_type} Hotkey",
-                    "value": f"{self.vm_ip} | ...{self.hotkey[-8:]}",
+                    "value": f"{self.vm_ip} | {self.hotkey}",
                     "short": True
                 })
                 fields.append({
@@ -710,7 +710,7 @@ class SlackNotifier:
             else:
                 fields.append({
                     "title": f"{self.node_type} Hotkey",
-                    "value": f"...{self.hotkey[-8:]}",
+                    "value": f"{self.hotkey}",
                     "short": True
                 })
                 fields.append({
@@ -783,7 +783,7 @@ class SlackNotifier:
             str: Formatted alert message
         """
         timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-        hotkey_display = f"...{self.hotkey[-8:]}" if self.hotkey else "Unknown"
+        hotkey_display = self.hotkey or "Unknown"
         return (
             f":rotating_light: *{title}!*\n"
             f"*Time:* {timestamp}\n"
@@ -989,7 +989,7 @@ class SlackNotifier:
                     },
                     {
                         "title": f"🕒 {self.node_type} Hotkey",
-                        "value": f"...{self.hotkey[-8:]}",
+                        "value": f"{self.hotkey}",
                         "short": True
                     },
                     {

@@ -455,12 +455,13 @@ class LimitOrderManager(CacheController):
                     )
                     return {"status": "success", "order_uuid": order_uuid, "replayed": True}
 
-                # Check max unfilled orders limit
+                # Check max unfilled orders limit (the order itself plus the brackets it will create)
                 total_unfilled = self._count_unfilled_orders_for_hotkey(miner_hotkey)
-                if total_unfilled >= ValiConfig.MAX_UNFILLED_LIMIT_ORDERS:
+                n_new = 1 + len(order.bracket_orders or [])
+                if total_unfilled + n_new > ValiConfig.MAX_UNFILLED_LIMIT_ORDERS:
                     raise SignalException(
                         f"miner has too many unfilled limit orders "
-                        f"[{total_unfilled}] >= [{ValiConfig.MAX_UNFILLED_LIMIT_ORDERS}]"
+                        f"[{total_unfilled}] + [{n_new}] > [{ValiConfig.MAX_UNFILLED_LIMIT_ORDERS}]"
                     )
 
             # Get position for validation
@@ -1094,12 +1095,12 @@ class LimitOrderManager(CacheController):
     def _count_unfilled_orders_for_hotkey(self, miner_hotkey):
         """Count total unfilled orders across all trade pairs for a hotkey."""
         count = 0
-        for trade_pair, hotkey_dict in self._limit_orders.items():
-            if miner_hotkey in hotkey_dict:
-                for order in hotkey_dict[miner_hotkey]:
-                    # Count regular limit orders, bracket orders, and stop-limit orders
-                    if order.src in [OrderSource.LIMIT_UNFILLED, OrderSource.BRACKET_UNFILLED, OrderSource.STOP_LIMIT_UNFILLED]:
-                        count += 1
+        # Iterates copies: orders are added and removed under per-trade-pair locks on other threads
+        for hotkey_dict in list(self._limit_orders.values()):
+            for order in list(hotkey_dict.get(miner_hotkey, ())):
+                # Count regular limit orders, bracket orders, and stop-limit orders
+                if order.src in [OrderSource.LIMIT_UNFILLED, OrderSource.BRACKET_UNFILLED, OrderSource.STOP_LIMIT_UNFILLED]:
+                    count += 1
         return count
 
     def _find_orders_to_cancel_by_uuid(self, miner_hotkey, order_uuid):

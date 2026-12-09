@@ -799,12 +799,19 @@ class PerfLedgerManager(CacheController):
 
     def check_liquidated(self, miner_hotkey, portfolio_return, t_ms, tp_to_historical_positions, portfolio_pl: PerfLedger):
         if portfolio_return == 0:
-            logger.warning(f"Portfolio value is {portfolio_return} for miner {miner_hotkey} at {t_ms}. Eliminating miner.")
+            zeroed_positions = [
+                f"{pos.trade_pair.trade_pair_id} {pos.position_uuid} "
+                f"closed@{'NA' if pos.is_open_position else TimeUtil.millis_to_formatted_date_str(pos.orders[-1].processed_ms)}"
+                for v in tp_to_historical_positions.values() for pos in v if pos.return_at_close == 0
+            ]
+            logger.warning(f"Portfolio value is {portfolio_return} for miner {miner_hotkey} at "
+                           f"{TimeUtil.millis_to_formatted_date_str(t_ms)} ({t_ms}). Eliminating miner. "
+                           f"Positions at zero return: {zeroed_positions}")
             #self.hk_to_dd_stats[miner_hotkey]['eliminated'] = True
             for _, v in tp_to_historical_positions.items():
                 for pos in v:
-                    print(
-                        f"    time {TimeUtil.millis_to_formatted_date_str(t_ms)} hk {miner_hotkey[-5:]} {pos.trade_pair.trade_pair_id} return {pos.current_return} return_at_close {pos.return_at_close} closed@{'NA' if pos.is_open_position else TimeUtil.millis_to_formatted_date_str(pos.orders[-1].processed_ms)}")
+                    logger.debug(
+                        f"    time {TimeUtil.millis_to_formatted_date_str(t_ms)} hk {miner_hotkey} {pos.trade_pair.trade_pair_id} return {pos.current_return} return_at_close {pos.return_at_close} closed@{'NA' if pos.is_open_position else TimeUtil.millis_to_formatted_date_str(pos.orders[-1].processed_ms)}")
             return True
         return False
 

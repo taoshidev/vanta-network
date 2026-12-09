@@ -67,7 +67,7 @@ from shared_objects.log import logger
 
 # Allowed characters for a client-supplied idempotency key. A prop_accounts
 # uuid (hex + hyphens) is a strict subset of this.
-_CLIENT_REF_RE = re.compile(r'^[a-z0-9_.:-]{1,64}$')
+_CLIENT_REF_RE = re.compile(r'^[a-z0-9_.:-]{1,64}\Z')
 
 
 class SubaccountInfo(BaseModel):
@@ -580,7 +580,10 @@ class EntityManager(ValidatorBroadcastBase):
         payout_scale = (ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER
                         if initial_bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD else None)
 
-        # Validate account size (must be <= MAX_SUBACCOUNT_ACCOUNT_SIZE)
+        # Validate account size (a finite positive number, at most MAX_SUBACCOUNT_ACCOUNT_SIZE)
+        if (isinstance(account_size, bool) or not isinstance(account_size, (int, float))
+                or not math.isfinite(account_size) or account_size <= 0):
+            return False, None, f"Account size {account_size!r} must be a positive number", False
         if account_size > ValiConfig.MAX_SUBACCOUNT_ACCOUNT_SIZE:
             return False, None, (
                 f"Account size ${account_size} exceeds maximum allowed "
@@ -924,7 +927,7 @@ class EntityManager(ValidatorBroadcastBase):
             return False, None, f"bucket must be one of {ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS} for Hyperliquid subaccounts", False
 
         # Validate HL address format
-        if not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
+        if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
             return False, None, f"Invalid Hyperliquid address format: {hl_address}. Must be 0x followed by 40 hex characters.", False
         normalized_hl_address = self._normalize_hl_address(hl_address)
 

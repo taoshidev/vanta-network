@@ -80,12 +80,19 @@ class PlagiarismManager:
 
         if self._check_plagiarism_refresh(current_time):
             try:
-                response = requests.get(f"{api_base_url}/elimination_scores")
+                response = requests.get(f"{api_base_url}/elimination_scores",
+                                        timeout=ValiConfig.PLAGIARISM_REQUEST_TIMEOUT_S)
                 response.raise_for_status()
                 new_miners = response.json()
 
                 if not isinstance(new_miners, dict):
                     raise ValueError(f"API returned invalid data type: expected dict, got: {new_miners} with type: {type(new_miners)}")
+                # Record format: hotkey string -> {"time": integer ms}; any other record refuses the whole
+                # response, so the current state stays
+                for hotkey, record in new_miners.items():
+                    if (not isinstance(hotkey, str) or not isinstance(record, dict)
+                            or isinstance(record.get("time"), bool) or not isinstance(record.get("time"), int)):
+                        raise ValueError(f"API returned an invalid record for {hotkey!r}: {record!r}")
 
                 logger.info(f"Updating plagiarism api miners from {self.plagiarism_miners} to {new_miners}")
                 self._update_plagiarism_in_memory(current_time, new_miners)
