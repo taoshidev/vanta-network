@@ -708,6 +708,58 @@ class TestMarketOrderManager(TestBase):
         self.assertFalse(next(p for p in refreshed if p.position_uuid == pos.position_uuid).is_closed_position)
 
     # ============================================================================
+    # Test: received_ms (when the request behind an order was received)
+    # ============================================================================
+
+    def test_order_records_received_ms_apart_from_processed_ms(self):
+        now_ms = TimeUtil.now_in_millis()
+        order, _ = self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0,
+                                now_ms=now_ms, received_ms=now_ms - 3000)
+
+        self.assertEqual(order.received_ms, now_ms - 3000)
+        self.assertEqual(order.processed_ms, now_ms)
+        stored = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)
+        self.assertEqual(next(o for p in stored for o in p.orders if o.order_uuid == "order_1").received_ms,
+                         now_ms - 3000)
+
+    def test_order_without_a_request_has_no_received_ms(self):
+        order, _ = self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0)
+        self.assertIsNone(order.received_ms)
+
+    def test_close_positions_records_received_ms_on_every_close(self):
+        now_ms = TimeUtil.now_in_millis()
+        for i, trade_pair in enumerate([TradePair.BTCUSDC, TradePair.ETHUSDC]):
+            self.execute(self.DEFAULT_MINER_HOTKEY, f"open_{i}", OrderType.LONG, 1000.0 + i, value=500.0,
+                         trade_pair=trade_pair, now_ms=now_ms + i)
+
+        self.market_order_manager.close_positions(
+            hotkey=self.DEFAULT_MINER_HOTKEY, close_all=True, now_ms=now_ms + 10000, received_ms=now_ms + 9000
+        )
+
+        positions = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)
+        self.assertEqual(len(positions), 2)
+        for position in positions:
+            self.assertTrue(position.is_closed_position)
+            self.assertEqual(position.orders[-1].received_ms, now_ms + 9000)
+            self.assertIsNone(position.orders[0].received_ms)
+
+    def test_received_ms_survives_saving_and_loading(self):
+        now_ms = TimeUtil.now_in_millis()
+        order, position = self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0,
+                                       now_ms=now_ms, received_ms=now_ms - 3000)
+
+        self.assertEqual(Order.from_dict(order.to_python_dict()).received_ms, now_ms - 3000)
+        self.assertEqual(Position.model_validate_json(str(position)).orders[-1].received_ms, now_ms - 3000)
+
+    def test_order_saved_before_received_ms_loads_without_it(self):
+        order, _ = self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0,
+                                received_ms=123)
+        saved = order.to_python_dict()
+        del saved['received_ms']
+
+        self.assertIsNone(Order.from_dict(saved).received_ms)
+
+    # ============================================================================
     # Test: equity fills from Nasdaq Basic quotes
     # ============================================================================
 

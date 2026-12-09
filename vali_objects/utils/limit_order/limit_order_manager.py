@@ -1230,6 +1230,7 @@ class LimitOrderManager(CacheController):
             trade_pair=order.trade_pair,
             order_uuid=child_uuid,
             processed_ms=now_ms,
+            received_ms=order.received_ms,
             price=0.0,
             order_type=order.order_type,
             leverage=order.leverage,
@@ -1311,6 +1312,7 @@ class LimitOrderManager(CacheController):
                 slippage=slippage,
                 is_hl_taker=is_taker,
                 enforce_cooldown=is_market_order,
+                received_ms=order.received_ms,
             )
 
             if not result:
@@ -1508,6 +1510,7 @@ class LimitOrderManager(CacheController):
                         trade_pair=trade_pair,
                         order_uuid=bracket_data['uuid'],
                         processed_ms=now_ms,
+                        received_ms=parent_order.received_ms,
                         price=bracket_data.get('best_price') or 0.0,
                         order_type=parent_order.order_type,
                         leverage=bracket_data['leverage'],

@@ -86,6 +86,7 @@ class MarketOrderManager():
         is_hl_taker: bool | None = None,
         now_ms: int | None = None,
         enforce_cooldown: bool = True,
+        received_ms: int | None = None,  # when the validator received the request behind this order; None if no request did
     ) -> tuple[Order, Position] | None:
         _start = TimeUtil.now_in_millis()
         now_ms = now_ms or _start
@@ -176,7 +177,7 @@ class MarketOrderManager():
                 execution_type, order_type, order_size,
                 order_uuid, now_ms, price_sources, order_src,
                 fill_price, usd_base_rate, quote_usd_rate,
-                slippage, is_hl_taker, trigger_price,
+                slippage, is_hl_taker, trigger_price, received_ms=received_ms,
             )
             logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} completed in {TimeUtil.now_in_millis() - _start}ms")
             return OrderExecution(order, position, binding_cap)
@@ -234,6 +235,7 @@ class MarketOrderManager():
         slippage: float | None = None,
         is_hl_taker: bool | None = None,
         trigger_price: float | None = None,
+        received_ms: int | None = None,
     ) -> Order:
         """Build and execute an order. Caller must hold the position lock."""
         trade_pair = position.trade_pair
@@ -315,6 +317,7 @@ class MarketOrderManager():
             leverage=leverage,
             price=fill_price,
             processed_ms=now_ms,
+            received_ms=received_ms,
             order_uuid=order_uuid,
             price_sources=price_sources,
             bid=best_price_source.bid or 0,
@@ -375,7 +378,7 @@ class MarketOrderManager():
         return order, binding_cap
 
     def close_positions(self, hotkey: str, position_uuids: list[str] | None = None, close_all: bool = False,
-                        now_ms: int | None = None) -> list[str]:
+                        now_ms: int | None = None, received_ms: int | None = None) -> list[str]:
         """Close every open position of the hotkey (close_all) or the ones named in position_uuids.
 
         Returns the trade_pair_ids whose bracket orders the caller should cancel, as plain strings
@@ -425,6 +428,7 @@ class MarketOrderManager():
                     order_size=OrderSize(),
                     now_ms=now_ms,
                     enforce_cooldown=False,
+                    received_ms=received_ms,
                 )
                 # None: the position was already gone (a stop or another order closed it since the
                 # listing above), and its brackets belong to whatever closed it. Otherwise the

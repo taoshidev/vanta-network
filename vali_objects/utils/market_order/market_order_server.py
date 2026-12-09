@@ -64,6 +64,7 @@ class MarketOrderServer(RPCServerBase):
         is_hl_taker=None,
         now_ms=None,
         enforce_cooldown=True,
+        received_ms=None,
     ):
         from vali_objects.enums.order_source_enum import OrderSource
         if order_src is None:
@@ -84,15 +85,18 @@ class MarketOrderServer(RPCServerBase):
             is_hl_taker=is_hl_taker,
             now_ms=now_ms,
             enforce_cooldown=enforce_cooldown,
+            received_ms=received_ms,
         )
 
-    def close_positions_rpc(self, hotkey, position_uuids=None, close_all=False, now_ms=None) -> list[str]:
+    def close_positions_rpc(self, hotkey, position_uuids=None, close_all=False, now_ms=None,
+                            received_ms=None) -> list[str]:
         """Returns the trade_pair_ids to cancel bracket orders on (see MarketOrderManager.close_positions)."""
         return self._manager.close_positions(
             hotkey=hotkey,
             position_uuids=position_uuids,
             close_all=close_all,
             now_ms=now_ms,
+            received_ms=received_ms,
         )
 
     def clear_order_cooldown_cache_rpc(self):

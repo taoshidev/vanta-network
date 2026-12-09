@@ -554,6 +554,31 @@ class TestStopLimitOrders(TestBase):
         self.assertGreaterEqual(len(filled_position.orders), 1)
         self.assertEqual(filled_position.orders[-1].src, OrderSource.LIMIT_FILLED)
 
+    def test_child_limit_and_its_fill_keep_the_stop_limit_received_ms(self):
+        order = self.create_stop_limit_order(order_type=OrderType.LONG, stop_price=1.0500,
+                                             stop_condition=StopCondition.GTE, limit_price=1.0600, leverage=0.3,
+                                             order_uuid="received_ms_test")
+        order.received_ms = order.processed_ms - 3000
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR, None)
+        self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, order)
+
+        # The stop triggers above the limit, so the child rests
+        self.live_price_fetcher_client.set_test_market_open(True)
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR,
+                                                             self.create_test_price_source(1.0700))
+        self.limit_order_client.check_and_fill_limit_orders()
+        child = next(o for o in self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
+                     if o.src == OrderSource.LIMIT_UNFILLED)
+        self.assertEqual(child.received_ms, order.received_ms)
+
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR,
+                                                             self.create_test_price_source(1.0550))
+        self.limit_order_client.set_last_fill_time(self.DEFAULT_TRADE_PAIR.trade_pair_id, self.DEFAULT_MINER_HOTKEY, 0)
+        self.limit_order_client.check_and_fill_limit_orders()
+        filled = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)[0].orders[-1]
+        self.assertEqual(filled.src, OrderSource.LIMIT_FILLED)
+        self.assertEqual(filled.received_ms, order.received_ms)
+
     # ============================================================================
     # Test: Cancel while unfilled
     # ============================================================================
