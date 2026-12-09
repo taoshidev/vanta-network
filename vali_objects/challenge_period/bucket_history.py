@@ -14,7 +14,9 @@ state has moved on.
   * Payouts - an earning segment's settlement rows are frozen onto it as each payout week closes
     (closed_weeks), and what it is owed is pinned when it leaves the earning bucket (payout_record),
     so the history paid out is never recomputed. An admin may set any segment-week's payout
-    (payout_overrides), kept beside the computed rows so no recompute erases it.
+    (payout_overrides), kept beside the computed rows so no recompute erases it. The one exception
+    is an admin edit of the positions themselves (ChallengePeriodManager.on_positions_changed),
+    which recomputes the weeks from the edit on.
   * `BucketHistoryStore` - holds the summaries, persists them, and reads and writes the files of
     each segment directory (ValiBkpUtils.get_bucket_segment_dir):
 
@@ -372,6 +374,21 @@ class BucketHistoryStore:
             ValiBkpUtils.copy_position_to_dir(position, root)
             count += 1
         return count
+
+    def replace_position(self, segment: BucketSegment, position_uuid: str, position=None) -> bool:
+        """Bring the segment's copy of a position in line with the position as it stands now (None:
+        it no longer exists). A segment without a copy gets none. Returns True when it held one."""
+        root = os.path.join(self.segment_dir(segment), POSITIONS_DIR)
+        if not self._can_write(segment.hotkey) or not os.path.isdir(root):
+            return False
+        held = False
+        for path in ValiBkpUtils.get_all_files_in_dir(root):
+            if os.path.basename(path) == position_uuid:
+                os.remove(path)
+                held = True
+        if held and position is not None:
+            ValiBkpUtils.copy_position_to_dir(position, root)
+        return held
 
     def write_snapshots(self, segment: BucketSegment, snapshot_rows: Iterable[dict]) -> None:
         """Replace the segment's snapshots.jsonl with the given rows."""

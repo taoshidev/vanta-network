@@ -2143,7 +2143,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         try:
             data = request.get_json(silent=True) or {}
-            result = self._position_client.wipe_hotkey(
+            result = self._wipe_positions(
                 hotkey,
                 position_uuids_to_delete=data.get('position_uuids_to_delete', []),
                 position_uuids_to_archive=data.get('position_uuids_to_archive', []),
@@ -2885,6 +2885,31 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             logger.error(traceback.format_exc())
             return jsonify({'error': f'Internal server error: {str(e)}'}), 500
 
+    def _recompute_payouts(self, hotkey: str, position_uuids: list, from_ms: int) -> list:
+        """Have the segment payouts follow a change to positions (ChallengePeriodManager.on_positions_changed).
+        Never fails the request: the change itself is already made."""
+        try:
+            return self._challenge_period_client.on_positions_changed(hotkey, position_uuids, from_ms)
+        except Exception as e:
+            logger.error(f"Error recomputing payouts of {hotkey} after a change to {position_uuids}: {e}")
+            return [{'error': str(e)}]
+
+    def _wipe_positions(self, hotkey: str, **kwargs) -> dict:
+        """PositionManager.wipe_hotkey, then recompute the payouts of whatever it removed or rebuilt."""
+        before = self._position_client.get_positions_for_one_hotkey(hotkey)
+        result = self._position_client.wipe_hotkey(hotkey, **kwargs)
+        after = {p.position_uuid: p for p in self._position_client.get_positions_for_one_hotkey(hotkey)}
+        changed = {}
+        for position in before:
+            now = after.get(position.position_uuid)
+            kept = {o.order_uuid for o in now.orders} if now else set()
+            times = [o.processed_ms for o in position.orders if o.order_uuid not in kept]
+            if now is None or times:
+                changed[position.position_uuid] = min(times, default=position.open_ms)
+        if changed:
+            result['payouts_recomputed'] = self._recompute_payouts(hotkey, list(changed), min(changed.values()))
+        return result
+
     def delete_position(self, hotkey: str, position_uuid: str):
         """
         Delete (or archive) a single position for a miner.
@@ -2905,9 +2930,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         try:
             if archive:
-                result = self._position_client.wipe_hotkey(hotkey, position_uuids_to_archive=[position_uuid])
+                result = self._wipe_positions(hotkey, position_uuids_to_archive=[position_uuid])
             else:
-                result = self._position_client.wipe_hotkey(hotkey, position_uuids_to_delete=[position_uuid])
+                result = self._wipe_positions(hotkey, position_uuids_to_delete=[position_uuid])
             return jsonify({'status': 'success', 'archived': archive, **result})
         except Exception as e:
             logger.error(f"Error deleting position {position_uuid} for hotkey {hotkey}: {e}")
@@ -2997,6 +3022,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 if key not in fee_index:
                     return jsonify({'error': f"Fee not found: time_ms={fee_edit['time_ms']}, fee_type={fee_edit['fee_type']}"}), 404
 
+            # The earliest time the edits apply from
+            changed_ms = [order_by_uuid[edit['order_uuid']].processed_ms for edit in order_edits]
+            changed_ms += [fee_edit['time_ms'] for fee_edit in fee_edits]
+
             # Apply order edits
             for edit in order_edits:
                 order = order_by_uuid[edit['order_uuid']]
@@ -3039,6 +3068,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
                 idx = next(i for i, o in enumerate(position.orders) if o.order_uuid == edit['order_uuid'])
                 position.orders[idx] = new_order
+                changed_ms.append(new_order.processed_ms)
 
             # Apply fee_history edits (zero out amount, preserve timestamp anchor)
             for fee_edit in fee_edits:
@@ -3087,6 +3117,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 'orders_patched': len(order_edits),
                 'fees_patched': len(fee_edits),
                 'is_closed_position': position.is_closed_position,
+                'payouts_recomputed': self._recompute_payouts(hotkey, [position_uuid], min(changed_ms)),
             })
         except Exception as e:
             logger.error(f"Error patching position {position_uuid} for hotkey {hotkey}: {e}")
@@ -3954,7 +3985,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             self._debt_ledger_client.delete_debt_ledger(hotkey)
 
             if reopen_positions:
-                self._position_client.wipe_hotkey(hotkey, reopen_force_closed_orders=True)
+                self._wipe_positions(hotkey, reopen_force_closed_orders=True)
 
             restored_orders = 0
             if reopen_orders:

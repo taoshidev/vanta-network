@@ -31,6 +31,7 @@ from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.miner_account.account_snapshot import DEFAULT_SNAPSHOT_LIMIT, AccountSnapshot
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_config import TradePair, ValiConfig
+from vali_objects.vali_dataclasses.order import Order
 from vali_objects.vali_dataclasses.position import Position
 from vanta_api.validator_rest_server import ValidatorRestServer
 
@@ -713,6 +714,101 @@ def test_closed_weeks_are_only_frozen_for_earning_buckets(subaccount):
     manager._entity_client.calculate_segment_closed_weeks.assert_not_called()
 
 
+# ── Position changes ──────────────────────────────────────────────────────────
+
+MONDAY = TimeUtil.ms_at_start_of_week(T1) + 7 * DAILY_MS  # the first Monday after T1
+
+
+def _week_rows(count: int, payout: float = 1.0) -> list[dict]:
+    return [{"start_ms": MONDAY + i * 7 * DAILY_MS, "end_ms": MONDAY + (i + 1) * 7 * DAILY_MS, "payout": payout}
+            for i in range(count)]
+
+
+def test_a_position_change_refreezes_the_live_segment_from_the_edited_week(subaccount):
+    manager, _ = subaccount
+    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_FUNDED, T1)
+    rows = _week_rows(3)
+    now = rows[-1]["end_ms"] + DAILY_MS
+    segment = _segment(manager, MinerBucket.PRO_FUNDED, T1)
+    segment.closed_weeks = list(rows)
+    manager._closed_weeks_checked[HOTKEY] = TimeUtil.ms_at_start_of_week(now)
+    calculate = manager._entity_client.calculate_segment_closed_weeks
+    refrozen = [{**row, "payout": 2.0} for row in rows[1:]]
+    calculate.return_value = refrozen
+
+    [result] = manager.on_positions_changed(HOTKEY, ["edited"], rows[1]["start_ms"] + DAILY_MS, now)
+
+    assert result["dropped_weeks"] == [rows[1]["start_ms"], rows[2]["start_ms"]]
+    assert calculate.call_args.args[1]["closed_weeks"] == rows[:1]
+    assert segment.closed_weeks == rows[:1] + refrozen
+    assert BucketHistoryStore(running_unit_tests=True).get_segment(HOTKEY, T1).closed_weeks == rows[:1] + refrozen
+
+    # A change inside the open week touches nothing frozen
+    calculate.reset_mock()
+    [result] = manager.on_positions_changed(HOTKEY, ["edited"], now, now)
+    assert result["dropped_weeks"] == [] and segment.closed_weeks == rows[:1] + refrozen
+    calculate.assert_not_called()
+
+
+def test_a_position_change_updates_the_copies_and_repins_the_closed_segment(subaccount):
+    manager, calls = subaccount
+    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, T1)
+    manager._position_client.add(_position("kept", T1 + 1))
+    manager._position_client.add(_position("gone", T1 + 2))
+    assert manager.promote_hotkeys({HOTKEY: MinerBucket.PRO_CHALLENGE_FROM_STANDARD}, T3)  # keeps the account
+    challenge = _segment(manager, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, T1)
+    rows = _week_rows(2)  # T2 is in the second
+    challenge.closed_weeks = list(rows)
+    assert set(_copied(manager, challenge)) == {"kept", "gone"} and challenge.payout_record["payout_usd"] == 20.0
+
+    manager._position_client.live[HOTKEY] = [_position("kept", T1 + 1, T2)]
+    results = manager.on_positions_changed(HOTKEY, ["kept", "gone"], T2, T4)
+
+    assert [(r["bucket"], r["dropped_weeks"]) for r in results] == [
+        ("PRO_CHALLENGE_FROM_STANDARD", [rows[1]["start_ms"]]), ("PRO_FUNDED", [])]
+    assert results[0]["payout_usd"] == challenge.payout_record["payout_usd"] == 10.0
+    assert calls[-1] == ("PRO_CHALLENGE_FROM_STANDARD", ["kept"], T3)
+    assert {uuid: p["close_ms"] for uuid, p in _copied(manager, challenge).items()} == {"kept": T2}
+    assert challenge.closed_weeks == rows[:1]
+
+    # A change after the segment ended leaves its record alone
+    assert [r["bucket"] for r in manager.on_positions_changed(HOTKEY, ["kept"], T3 + 1, T4)] == ["PRO_FUNDED"]
+    assert len(calls) == 2
+
+    # A record that cannot be recomputed stays as it was, frozen weeks included
+    manager._entity_client.calculate_segment_payout_record.side_effect = None
+    manager._entity_client.calculate_segment_payout_record.return_value = None
+    results = manager.on_positions_changed(HOTKEY, ["kept"], T1 + 1, T4)
+    assert "error" in results[0]
+    assert challenge.closed_weeks == rows[:1] and challenge.payout_record["payout_usd"] == 10.0
+
+
+def test_a_position_change_refreezes_a_closed_segment_without_a_record(subaccount):
+    """A segment ended by elimination pays the weeks it froze: they follow the change too."""
+    manager, _ = subaccount
+    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_FUNDED, T1)
+    manager.set_miner_bucket(HOTKEY, MinerBucket.ELIMINATED, T3)
+    segment = _segment(manager, MinerBucket.PRO_FUNDED, T1)
+    rows = _week_rows(2)
+    segment.closed_weeks = list(rows)
+    calculate = manager._entity_client.calculate_segment_closed_weeks
+
+    calculate.return_value = None
+    [result] = manager.on_positions_changed(HOTKEY, ["edited"], T2, T4)
+    assert "error" in result and segment.closed_weeks == rows
+
+    refrozen = [{**rows[1], "payout": 7.0}]
+    calculate.return_value = refrozen
+    [result] = manager.on_positions_changed(HOTKEY, ["edited"], T2, T4)
+    assert "error" not in result and segment.closed_weeks == rows[:1] + refrozen
+    assert calculate.call_args.args[1]["closed_weeks"] == rows[:1] and calculate.call_args.args[2:] == (T3, True)
+
+
+def test_a_position_change_of_a_regular_miner_recomputes_nothing(manager):
+    manager.set_miner_bucket(HOTKEY, MinerBucket.SUBACCOUNT_FUNDED, T1)
+    assert manager.on_positions_changed(HOTKEY, ["edited"], T2, T4) == []
+
+
 # ── Payout overrides ──────────────────────────────────────────────────────────
 
 WEEK = TimeUtil.ms_at_start_of_week(T1) + 7 * DAILY_MS  # a Monday inside a segment starting at T1
@@ -872,6 +968,67 @@ def test_reset_drops_the_frozen_weeks(reset_rest):
     response = client.post(f"/admin/reset/{HOTKEY}", json={})
     assert response.status_code == 200 and response.get_json()["dropped_payout_weeks"] == [T1]
     server._challenge_period_client.admin_drop_closed_weeks.assert_called_once_with(HOTKEY)
+
+
+def _rest_position(uuid: str, open_ms: int, order_times: dict[str, int]):
+    return SimpleNamespace(position_uuid=uuid, open_ms=open_ms,
+                           orders=[SimpleNamespace(order_uuid=o, processed_ms=ms) for o, ms in order_times.items()])
+
+
+def test_rest_removed_and_rebuilt_positions_recompute_the_payouts():
+    server = _admin_server()
+    server._position_client = MagicMock()
+    server._position_client.wipe_hotkey.side_effect = lambda *args, **kwargs: {"actions": []}
+    recompute = server._challenge_period_client.on_positions_changed
+    recompute.return_value = [{"start_ms": T1}]
+    app = Flask(__name__)
+    app.route("/admin/<hotkey>/positions/<position_uuid>", methods=["DELETE"])(server.delete_position)
+    client = app.test_client()
+    same = _rest_position("same", T1, {"o1": T1, "o2": T2})
+    before = [same, _rest_position("rebuilt", T2, {"o3": T2, "o4": T3}), _rest_position("removed", T4, {"o5": T4})]
+    after = [same, _rest_position("rebuilt", T2, {"o3": T2})]
+
+    server._position_client.get_positions_for_one_hotkey.side_effect = [before, after]
+    response = client.delete(f"/admin/{HOTKEY}/positions/removed")
+    assert response.status_code == 200 and response.get_json()["payouts_recomputed"] == [{"start_ms": T1}]
+    server._position_client.wipe_hotkey.assert_called_once_with(HOTKEY, position_uuids_to_delete=["removed"])
+    recompute.assert_called_once_with(HOTKEY, ["rebuilt", "removed"], T3)
+
+    # Nothing changed: nothing to recompute. A failed recompute does not fail the request
+    recompute.reset_mock()
+    server._position_client.get_positions_for_one_hotkey.side_effect = [after, after]
+    assert "payouts_recomputed" not in client.delete(f"/admin/{HOTKEY}/positions/unknown").get_json()
+    recompute.assert_not_called()
+    recompute.side_effect = RuntimeError("down")
+    server._position_client.get_positions_for_one_hotkey.side_effect = [before, after]
+    response = client.delete(f"/admin/{HOTKEY}/positions/removed?archive=true")
+    assert response.status_code == 200 and "error" in response.get_json()["payouts_recomputed"][0]
+
+
+def test_rest_a_patched_position_recomputes_the_payouts_from_its_earliest_edit():
+    server = _admin_server()
+    for name in ("_position_client", "_perf_ledger_client", "_miner_account_client"):
+        setattr(server, name, MagicMock())
+    server._miner_account_client.get_miner_account_size.return_value = None
+    orders = [Order(order_type=OrderType.LONG, leverage=1.0, price=1.0, processed_ms=T2, order_uuid="open",
+                    trade_pair=TradePair.EURUSD),
+              Order(order_type=OrderType.FLAT, leverage=0.0, price=1.1, processed_ms=T3, order_uuid="close",
+                    trade_pair=TradePair.EURUSD)]
+    position = Position(miner_hotkey=HOTKEY, position_uuid="patched", open_ms=T2, trade_pair=TradePair.EURUSD,
+                        position_type=OrderType.LONG, orders=orders, account_size=100_000.0)
+    position.rebuild_position_with_updated_orders()
+    server._position_client.get_position.return_value = position
+    recompute = server._challenge_period_client.on_positions_changed
+    recompute.return_value = []
+    app = Flask(__name__)
+    app.route("/admin/<hotkey>/positions/<position_uuid>", methods=["PATCH"])(server.patch_position)
+
+    response = app.test_client().patch(f"/admin/{HOTKEY}/positions/patched", json={
+        "orders": [{"order_uuid": "close", "edits": {"price": 1.2, "processed_ms": T3 + 5}}]})
+
+    assert response.status_code == 200, response.get_json()
+    assert response.get_json()["payouts_recomputed"] == []
+    recompute.assert_called_once_with(HOTKEY, ["patched"], T3)
 
 
 # ── Segment settlement (EntityManager) ────────────────────────────────────────

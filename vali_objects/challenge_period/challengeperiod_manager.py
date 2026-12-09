@@ -2158,6 +2158,85 @@ class ChallengePeriodManager(CacheController):
                 out.append(row)
         return out
 
+    def on_positions_changed(self, hotkey: str, position_uuids: list[str], from_ms: int,
+                             current_time_ms: int | None = None) -> list[dict]:
+        """Called after positions were edited or removed outside of trading, so the payouts follow.
+
+        Every segment's copy of each position is replaced by the position as it stands now (removed
+        when it is no longer live), and each earning segment that had not ended by from_ms, the
+        earliest time the change applies from, is settled again from that payout week on
+        (_recompute_segment_payout). Overrides stay. Never raises; returns one row per segment recomputed."""
+        if not self._bucket_history.enabled or not position_uuids or not self._pays_through_segments(hotkey):
+            return []
+        now_ms = current_time_ms if current_time_ms is not None else TimeUtil.now_in_millis()
+        out = []
+        with self._promotion_lock(hotkey):
+            try:
+                live = {p.position_uuid: p for p in self._position_client.get_positions_for_one_hotkey(hotkey)}
+            except Exception as e:
+                logger.error(f"[BUCKET_HISTORY] could not read the positions of {hotkey}: {e}", exc_info=True)
+                return []
+            for segment in self._bucket_history.get_segments(hotkey):
+                row = {"bucket": segment.bucket, "start_ms": segment.start_ms}
+                try:
+                    for position_uuid in position_uuids:
+                        self._bucket_history.replace_position(segment, position_uuid, live.get(position_uuid))
+                    if (segment.reverted_ms is not None or (segment.end_ms is not None and segment.end_ms <= from_ms)
+                            or not MinerBucket.from_status(segment.bucket).is_subaccount_earning):
+                        continue
+                    row.update(self._recompute_segment_payout(segment, from_ms, now_ms))
+                except Exception as e:
+                    logger.error(f"[BUCKET_HISTORY] could not recompute {hotkey} {segment.dir_name}: {e}", exc_info=True)
+                    row["error"] = str(e)
+                out.append(row)
+        logger.warning(f"[BUCKET_HISTORY] {hotkey} positions {position_uuids} changed from {from_ms}: {out}")
+        return out
+
+    def _recompute_segment_payout(self, segment: BucketSegment, from_ms: int, now_ms: int) -> dict:
+        """Settle a segment again from the payout week of from_ms: the frozen weeks before it are kept.
+
+          * the live segment drops the later frozen weeks and freezes them again (now, or on a
+            refresh once the last one is final; until then they are settled from the positions);
+          * a closed segment with a payout record has it pinned again;
+          * a closed segment without one pays its frozen weeks, which are frozen again through its end.
+        A recompute that fails leaves the segment as it was."""
+        hotkey = segment.hotkey
+        week_ms = TimeUtil.ms_at_start_of_week(from_ms)
+        frozen = segment.closed_weeks or []
+        kept = [row for row in frozen if row['end_ms'] <= week_ms]
+        result = {"dropped_weeks": sorted({TimeUtil.ms_at_start_of_week(row['start_ms']) for row in frozen[len(kept):]})}
+        if segment.is_live:
+            if len(kept) < len(frozen):
+                segment.closed_weeks = kept or None
+                self._closed_weeks_checked.pop(hotkey, None)
+                self._closed_weeks_attempt_ms.pop(hotkey, None)
+                self._bucket_history.save_segment(segment)
+                self._freeze_closed_weeks([hotkey], now_ms)
+        elif segment.payout_record is not None:
+            if segment.payout_scale is None:
+                segment.payout_scale = self._payout_scale_now(hotkey)
+            segment.closed_weeks = kept or None
+            pinned = False
+            try:
+                pinned = self._store_payout_record(segment, self._closed_segment_positions(segment), segment.end_ms)
+            finally:
+                if not pinned:
+                    segment.closed_weeks = frozen or None
+            if not pinned:
+                result["error"] = "payout record could not be calculated"
+            result["payout_usd"] = segment.payout_record.get("payout_usd")
+        elif len(kept) < len(frozen):
+            if segment.payout_scale is None:
+                segment.payout_scale = self._payout_scale_now(hotkey)
+            rows = self._entity_client.calculate_segment_closed_weeks(
+                hotkey, {**segment.to_dict(), "closed_weeks": kept}, segment.end_ms, True)
+            if isinstance(rows, list):
+                segment.closed_weeks = (kept + rows) or None
+                self._bucket_history.save_segment(segment)
+            else:
+                result["error"] = "closed weeks could not be calculated"
+        return result
+
     def admin_drop_closed_weeks(self, hotkey: str) -> list[int]:
         """Drop the frozen payout weeks of the bucket a reset starts over: the stint the hotkey is in,
         or the one its elimination ended. Earlier segments keep their weeks and payout records, so

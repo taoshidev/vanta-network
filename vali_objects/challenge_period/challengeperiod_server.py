@@ -220,6 +220,9 @@ class ChallengePeriodServer(RPCServerBase):
     def get_unrecorded_segment_payouts_rpc(self, payee: str) -> list[dict]:
         return self._manager.get_unrecorded_segment_payouts(payee)
 
+    def on_positions_changed_rpc(self, hotkey: str, position_uuids: list[str], from_ms: int) -> list[dict]:
+        return self._manager.on_positions_changed(hotkey, position_uuids, from_ms)
+
     def admin_drop_closed_weeks_rpc(self, hotkey: str) -> list[int]:
         return self._manager.admin_drop_closed_weeks(hotkey)
 
