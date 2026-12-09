@@ -2455,6 +2455,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           payout_usd:       the week's payout, finite and >= 0; or
           clear: true       drop the override, so the computed payout applies again
           note:             optional free text
+          emissions_only:   optional, with payout_usd: true changes what the weights owe the payee for the
+                            week and leaves POST /entity/subaccount/payout as computed (default false)
 
         Example:
         curl -X POST "http://localhost:48888/admin/payout-override/<hotkey>" \\
@@ -2482,10 +2484,13 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             return jsonify({'error': 'payout_usd must be a finite number >= 0'}), 400
         if note is not None and not isinstance(note, str):
             return jsonify({'error': 'note must be a string'}), 400
+        emissions_only = data.get('emissions_only', False)
+        if not isinstance(emissions_only, bool) or (emissions_only and clear):
+            return jsonify({'error': 'emissions_only must be a boolean, sent with payout_usd'}), 400
 
         try:
             success, message, overrides = self._challenge_period_client.admin_set_payout_override(
-                hotkey, segment_start_ms, week_start_ms, payout_usd, clear, note)
+                hotkey, segment_start_ms, week_start_ms, payout_usd, clear, note, emissions_only)
             if not success:
                 return jsonify({'error': message}), 400
             body = {'status': 'success', 'hotkey': hotkey, 'segment_start_ms': segment_start_ms,

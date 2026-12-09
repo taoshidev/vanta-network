@@ -2254,9 +2254,11 @@ class ChallengePeriodManager(CacheController):
 
     def admin_set_payout_override(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
                                   payout_usd: float | None = None, clear: bool = False, note: str | None = None,
-                                  now_ms: int | None = None) -> Tuple[bool, str, dict | None]:
+                                  now_ms: int | None = None, emissions_only: bool = False) -> Tuple[bool, str, dict | None]:
         """Set (or clear) the payout of one segment-week. It replaces that row's computed payout only;
-        balance, high-water mark and escrow carry on as computed. Returns (success, message, overrides)."""
+        balance, high-water mark and escrow carry on as computed. emissions_only changes what the weights
+        owe the payee for the week and leaves the subaccount's payout rows as computed.
+        Returns (success, message, overrides)."""
         now_ms = now_ms if now_ms is not None else TimeUtil.now_in_millis()
         if clear == (payout_usd is not None):
             return False, "exactly one of payout_usd or clear is required", None
@@ -2283,6 +2285,8 @@ class ChallengePeriodManager(CacheController):
             overrides.pop(str(week_start_ms), None)
         else:
             overrides[str(week_start_ms)] = {"payout_usd": float(payout_usd), "set_ms": now_ms, "note": note}
+            if emissions_only:
+                overrides[str(week_start_ms)]["emissions_only"] = True
         segment.payout_overrides = overrides or None
         self._bucket_history.save_segment(segment)
         logger.warning(f"[BUCKET_HISTORY] {hotkey} {segment.dir_name} payout override for week {week_start_ms}: "

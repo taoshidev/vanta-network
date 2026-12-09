@@ -1967,7 +1967,7 @@ class EntityManager(ValidatorBroadcastBase):
         return segments
 
     def _payout_rows(self, hotkey: str, end_ms: int, realtime: bool, miner_bucket: Optional[MinerBucket],
-                     debt_ledger) -> Optional[Tuple[List[dict], float]]:
+                     debt_ledger, for_emissions: bool = False) -> Optional[Tuple[List[dict], float]]:
         """Every earning segment's settlement rows through end_ms, oldest first, with payout overrides
         applied, plus the escrow the live segment still holds. Shared by the payout endpoint and the
         weights (payout_rows_for_payee).
@@ -1977,7 +1977,8 @@ class EntityManager(ValidatorBroadcastBase):
           * the live segment pays its frozen weeks, and the rest is settled from its own positions,
             resuming from the last frozen row.
         An elimination forfeits only the week it happened in (_forfeit_elimination_weeks): the segment it
-        ended keeps paying the weeks it froze. Returns None when a row's unrealized PnL cannot be determined."""
+        ended keeps paying the weeks it froze. An emissions_only override applies only with for_emissions
+        (the weights): the payout endpoint keeps the week as computed. Returns None when a row's unrealized PnL cannot be determined."""
         segments = self._payout_segments(hotkey, miner_bucket)
         live = next((s for s in reversed(segments) if s['start_ms'] < end_ms), None)
         segment_rows, deferred_balance = {}, 0.0
@@ -2003,7 +2004,9 @@ class EntityManager(ValidatorBroadcastBase):
                 rows = frozen + tail
             for row in rows:
                 row['segment_start_ms'] = segment['start_ms']
-            segment_rows[index] = self._apply_overrides(rows, segment.get('payout_overrides') or {}, segment, end_ms)
+            overrides = {week: o for week, o in (segment.get('payout_overrides') or {}).items()
+                         if for_emissions or not o.get('emissions_only')}
+            segment_rows[index] = self._apply_overrides(rows, overrides, segment, end_ms)
         self._forfeit_elimination_weeks(segments, segment_rows, end_ms)
         self._hold_promotion_week_payouts(segments, segment_rows, end_ms)
         all_rows = [row for rows in segment_rows.values() for row in rows]
@@ -2137,7 +2140,7 @@ class EntityManager(ValidatorBroadcastBase):
             try:
                 miner_bucket = self._challenge_period_client.get_miner_bucket(hotkey, through_ms)
                 settled = self._payout_rows(hotkey, through_ms, False, miner_bucket,
-                                            self._debt_ledger_client.get_ledger(hotkey))
+                                            self._debt_ledger_client.get_ledger(hotkey), for_emissions=True)
             except Exception as e:
                 logger.error(f"[ENTITY_MANAGER] payout rows of {hotkey} failed: {e}")
                 settled = None

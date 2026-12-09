@@ -138,10 +138,10 @@ class ChallengePeriodClient(RPCClientBase):
 
     def admin_set_payout_override(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
                                   payout_usd: float | None = None, clear: bool = False,
-                                  note: str | None = None) -> Tuple[bool, str, dict | None]:
+                                  note: str | None = None, emissions_only: bool = False) -> Tuple[bool, str, dict | None]:
         """Set or clear one segment-week's payout. Returns (success, message, the segment's overrides)."""
         return self._server.admin_set_payout_override_rpc(hotkey, segment_start_ms, week_start_ms, payout_usd,
-                                                          clear, note)
+                                                          clear, note, emissions_only)
 
     def get_payout_overrides(self, hotkey: str) -> list[dict]:
         """The payout overrides of a miner's segments."""

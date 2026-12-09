@@ -854,7 +854,9 @@ def test_an_override_is_stored_cleared_and_survives_every_recompute(subaccount):
     segment = _segment(manager, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, T1)
     ok, _, overrides = manager.admin_set_payout_override(HOTKEY, T1, WEEK, 0.0, note="paid offline", now_ms=T2)
     assert ok and overrides[str(WEEK)]["payout_usd"] == 0.0 and overrides[str(WEEK)]["note"] == "paid offline"
-    assert manager.admin_set_payout_override(HOTKEY, T1, WEEK + 7 * DAILY_MS, 12.5, now_ms=T3)[0]  # the open week
+    assert manager.admin_set_payout_override(HOTKEY, T1, WEEK + 7 * DAILY_MS, 12.5, now_ms=T3,
+                                             emissions_only=True)[2][str(WEEK + 7 * DAILY_MS)]["emissions_only"]  # the open week
+    assert "emissions_only" not in overrides[str(WEEK)]
 
     manager._entity_client.calculate_segment_closed_weeks.return_value = [{"start_ms": WEEK, "end_ms": WEEK + 1,
                                                                            "payout": 4.0}]
@@ -931,9 +933,11 @@ def test_rest_payout_override_actions(payout_rest):
     override = server._challenge_period_client.admin_set_payout_override
     body = {"segment_start_ms": T1, "week_start_ms": WEEK}
     assert client.post(f"/admin/payout-override/{HOTKEY}", json={**body, "payout_usd": 12.5, "note": "x"}).status_code == 200
-    override.assert_called_with(HOTKEY, T1, WEEK, 12.5, False, "x")
+    override.assert_called_with(HOTKEY, T1, WEEK, 12.5, False, "x", False)
+    assert client.post(f"/admin/payout-override/{HOTKEY}", json={**body, "payout_usd": 5, "emissions_only": True}).status_code == 200
+    override.assert_called_with(HOTKEY, T1, WEEK, 5, False, None, True)
     assert client.post(f"/admin/payout-override/{HOTKEY}", json={**body, "clear": True}).status_code == 200
-    override.assert_called_with(HOTKEY, T1, WEEK, None, True, None)
+    override.assert_called_with(HOTKEY, T1, WEEK, None, True, None, False)
 
 
 @pytest.mark.parametrize("body", [
@@ -942,6 +946,8 @@ def test_rest_payout_override_actions(payout_rest):
     {"segment_start_ms": T1, "week_start_ms": WEEK, "payout_usd": 1, "clear": True},
     {"segment_start_ms": "1", "week_start_ms": WEEK, "payout_usd": 1},
     {"segment_start_ms": T1, "week_start_ms": WEEK, "payout_usd": 1, "note": 5},
+    {"segment_start_ms": T1, "week_start_ms": WEEK, "payout_usd": 1, "emissions_only": "yes"},
+    {"segment_start_ms": T1, "week_start_ms": WEEK, "clear": True, "emissions_only": True},
 ])
 def test_rest_payout_override_rejects_bad_params(payout_rest, body):
     server, client = payout_rest

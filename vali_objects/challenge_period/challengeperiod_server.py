@@ -228,8 +228,9 @@ class ChallengePeriodServer(RPCServerBase):
 
     def admin_set_payout_override_rpc(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
                                       payout_usd: float | None = None, clear: bool = False,
-                                      note: str | None = None) -> Tuple[bool, str, dict | None]:
-        return self._manager.admin_set_payout_override(hotkey, segment_start_ms, week_start_ms, payout_usd, clear, note)
+                                      note: str | None = None, emissions_only: bool = False) -> Tuple[bool, str, dict | None]:
+        return self._manager.admin_set_payout_override(hotkey, segment_start_ms, week_start_ms, payout_usd, clear, note,
+                                                       emissions_only=emissions_only)
 
     def get_payout_overrides_rpc(self, hotkey: str) -> list[dict]:
         return self._manager.get_payout_overrides(hotkey)

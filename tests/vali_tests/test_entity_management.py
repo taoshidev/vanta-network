@@ -1688,6 +1688,18 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         self.assertEqual([(r['computed'], r['override'], r['effective'], r['payout']) for r in rows],
                          [(140.0, 100.0, 100.0, 100.0), (140.0, None, 140.0, 140.0)])
 
+    def test_an_emissions_only_override_reaches_the_weights_and_not_the_payout_endpoint(self):
+        manager = self._manager()
+        self._override(manager, 0, 500.0)
+        manager.segments[-1]['payout_overrides'][str(self._week_0_start())]['emissions_only'] = True
+        rows = self._payout_result(manager=manager)['weekly_settlements']
+        self.assertEqual([(r['override'], r['payout']) for r in rows], [(None, 140.0), (None, 140.0)])
+        hotkey = manager.get_synthetic_hotkey_from_uuid(self.SUBACCOUNT_UUID)
+        from unittest.mock import patch
+        with patch.object(manager, "get_entity_data", return_value=None):
+            table = manager.payout_rows_for_payee(hotkey, self._week_0_start() + 2 * MS_IN_WEEK)
+        self.assertEqual([(r['computed'], r['payout']) for r in table['rows']], [(140.0, 500.0), (140.0, 140.0)])
+
     def test_an_override_on_a_recorded_segment_is_paid(self):
         manager = self._manager(week_buckets={0: MinerBucket.PRO_CHALLENGE_FROM_STANDARD, 1: MinerBucket.PRO_FUNDED},
                                 payout_scale=0.2)
