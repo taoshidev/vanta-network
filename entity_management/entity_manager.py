@@ -2441,6 +2441,8 @@ class EntityManager(ValidatorBroadcastBase):
                 # to_dict() is the on-disk shape; the derived leverage block lives only on the
                 # wire, so v1 merges what to_dashboard() splices in for v2.
                 account_size_data.update(account_obj.leverage_limits())
+                # As on v2, a dashboard shows whether the speed bump is on, not its record
+                account_size_data['speed_bump'] = account_obj.speed_bump_on
                 attach_correlated_exposure_report(account_size_data)
         except Exception as e:
             logger.error(f"[ENTITY_MANAGER] Account size data unavailable for {synthetic_hotkey}: {e}")

@@ -14,7 +14,7 @@ ValidatorContractManager. The contract manager now delegates to this module.
 import threading
 from dataclasses import dataclass, field, replace
 from datetime import timezone, datetime, timedelta
-from typing import Dict, Optional, List, Any
+from typing import Dict, Optional, List, Any, Tuple
 
 import template.protocol
 from entity_management.entity_utils import is_synthetic_hotkey
@@ -23,6 +23,7 @@ from vali_objects.vali_config import TradePairCategory, ValiConfig, RPCConnectio
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
 from vali_objects.miner_account.account_snapshot import AccountSnapshot
+from vali_objects.miner_account.speed_bump import SpeedBump
 from vali_objects.miner_account.standard_miner import StandardMinerAccount
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
@@ -96,6 +97,7 @@ class MinerAccount:
     standard_account: Optional[StandardMinerAccount] = None
     size_lock: Optional[AccountSizeLock] = None  # a miner on the existing rules, from the lock start on
     peak_leverage_use: float = 0.0  # the highest leverage_use() after a fill or a fee since the account was last reset
+    speed_bump: Optional[SpeedBump] = None  # while on, every request is held before it is processed; None = never set
 
     def __post_init__(self):
         """Initialize collateral_records to empty list if None."""
@@ -111,6 +113,10 @@ class MinerAccount:
     def equity(self) -> float:
         """Current equity = balance + unrealized_pnl"""
         return self.balance + self.unrealized_pnl
+
+    @property
+    def speed_bump_on(self) -> bool:
+        return self.speed_bump is not None and self.speed_bump.on
 
     @property
     def is_hl_linked(self) -> bool:
@@ -294,6 +300,7 @@ class MinerAccount:
             'daily_open_snapshot': self.daily_open_snapshot.to_dict() if self.daily_open_snapshot else None,
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
+            'speed_bump': self.speed_bump.to_dict() if self.speed_bump else None,
         }
 
         if include_collateral_records:
@@ -319,6 +326,7 @@ class MinerAccount:
             'leverage_tier': self.leverage_tier,
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
+            'speed_bump': self.speed_bump_on,
             **self.leverage_limits(),
         }
 
@@ -537,6 +545,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     daily_open_snapshot_raw = last_record.get("daily_open_snapshot")
                     standard_account_raw = last_record.get("standard_account")
                     size_lock_raw = last_record.get("size_lock")
+                    speed_bump_raw = last_record.get("speed_bump")
                 else:
                     total_realized_pnl = None
                     capital_used = None
@@ -554,6 +563,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     daily_open_snapshot_raw = None
                     standard_account_raw = None
                     size_lock_raw = None
+                    speed_bump_raw = None
 
                 # Deserialize capital_used_by_class: string keys → TradePairCategory enum.
                 # Missing field (older checkpoint) → empty dict; will be lazy-backfilled by
@@ -629,6 +639,13 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     except Exception as e:
                         logger.error(f"Unreadable account size lock for {hotkey}, loading the account without it: {e}")
 
+                speed_bump = None
+                if speed_bump_raw:
+                    try:
+                        speed_bump = SpeedBump.from_dict(speed_bump_raw)
+                    except Exception as e:
+                        logger.error(f"Unreadable speed bump for {hotkey}, loading the account without it: {e}")
+
                 parsed_accounts[hotkey] = MinerAccount(
                     miner_hotkey=hotkey,
                     total_realized_pnl=total_realized_pnl if total_realized_pnl is not None else 0.0,
@@ -649,6 +666,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     daily_open_snapshot=daily_open_snapshot,
                     standard_account=standard_account,
                     size_lock=size_lock,
+                    speed_bump=speed_bump,
                 )
 
             except Exception as e:
@@ -674,6 +692,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 parsed_accounts = self._parse_accounts_dict(account_sizes_data, asset_data)
                 self._keep_standard_accounts_ahead_of(parsed_accounts)
                 self._keep_account_size_locks_of(parsed_accounts)
+                self._keep_speed_bumps_of(parsed_accounts)
                 self.accounts.clear()
                 self.accounts.update(parsed_accounts)
 
@@ -708,6 +727,14 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 continue
             if account.size_lock is None or (local.size_lock.is_closed and not account.size_lock.is_closed):
                 account.size_lock = local.size_lock
+
+    def _keep_speed_bumps_of(self, incoming: Dict[str, MinerAccount]) -> None:
+        """A synced snapshot may predate a speed bump change seen here: the later change is kept. Caller holds
+        _accounts_lock."""
+        for hotkey, local in self.accounts.items():
+            account = incoming.get(hotkey)
+            if local.speed_bump is not None and account is not None and local.speed_bump.supersedes(account.speed_bump):
+                account.speed_bump = local.speed_bump
 
     # ==================== Account Size Methods ====================
 
@@ -891,6 +918,58 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
         return self._handle_incoming_broadcast(synapse_data=locks_data, sender_hotkey=sender_hotkey,
                                                broadcast_name="AccountSizeLocks", update_callback=adopt)
+
+    # ==================== Speed Bump ====================
+
+    def set_speed_bump(self, hotkey: str, on: bool, source: str,
+                       now_ms: Optional[int] = None) -> Tuple[bool, str, Optional[SpeedBump]]:
+        """Turn a miner's or subaccount's speed bump on or off, as the mothership alone does (the others take its
+        broadcast). Returns whether it is now as asked, a message, and the record held. An HL-linked subaccount is
+        refused: its orders are never held."""
+        now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
+        if not self.is_mothership:
+            return False, "Speed bumps are set on the mothership", None
+        with self._accounts_lock:
+            account = self.accounts.get(hotkey)
+            if account is None:
+                return False, f"No account for {hotkey}", None
+            if account.is_hl_linked:
+                return False, f"{hotkey} is HL-linked and never gets a speed bump", account.speed_bump
+            held = account.speed_bump
+            state = "on" if on else "off"
+            if account.speed_bump_on == on:
+                return True, f"The speed bump of {hotkey} is already {state}", held
+            # A change always lands after the one held, so every validator takes it
+            bump = SpeedBump(on, max(now_ms, held.changed_ms + 1) if held else now_ms, source)
+            account.speed_bump = bump
+            self._save_accounts_to_disk()
+        logger.info(f"Turned the speed bump of {hotkey} {state} ({source})")
+        self._broadcast_speed_bumps({hotkey: bump})
+        return True, f"Turned the speed bump of {hotkey} {state}", bump
+
+    def _broadcast_speed_bumps(self, bumps: Dict[str, SpeedBump]) -> None:
+        def create_synapse():
+            return template.protocol.SpeedBumps(speed_bumps={hotkey: bump.to_dict() for hotkey, bump in bumps.items()})
+
+        self._broadcast_to_validators(synapse_factory=create_synapse, broadcast_name="SpeedBumps",
+                                      context={"hotkeys": list(bumps)})
+
+    def receive_speed_bumps_update(self, bumps_data: dict, sender_hotkey: str = None) -> bool:
+        """Take each speed bump the mothership sent unless a later one is held, so every validator holds the same
+        accounts' requests."""
+        def adopt(data: dict):
+            bumps = {hotkey: SpeedBump.from_dict(fields) for hotkey, fields in data.items()}
+            if not bumps:
+                raise ValueError(f"Invalid speed bump data: {data}")
+            with self._accounts_lock:
+                for hotkey, bump in bumps.items():
+                    account = self.get_or_create(hotkey)
+                    if bump.supersedes(account.speed_bump):
+                        account.speed_bump = bump
+                self._save_accounts_to_disk()
+
+        return self._handle_incoming_broadcast(synapse_data=bumps_data, sender_hotkey=sender_hotkey,
+                                               broadcast_name="SpeedBumps", update_callback=adopt)
 
     def _collateral_size(self, account: MinerAccount, timestamp_ms: Optional[int]) -> float:
         # The minimum collateral rule never binds a standard miner, which posts no minimum: it reads as meeting it

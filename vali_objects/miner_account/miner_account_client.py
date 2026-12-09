@@ -289,6 +289,15 @@ class MinerAccountClient(RPCClientBase):
         """Receive an AccountSizeLocks synapse (for axon attachment)."""
         return self._server.receive_size_locks_rpc(synapse)
 
+    def set_speed_bump(self, hotkey: str, on: bool, source: str) -> tuple:
+        """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record
+        held), the record a SpeedBump or None."""
+        return self._server.set_speed_bump(hotkey, on, source)
+
+    def receive_speed_bumps(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
+        """Receive a SpeedBumps synapse (for axon attachment)."""
+        return self._server.receive_speed_bumps_rpc(synapse)
+
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""
         return self._server.get_collateral_account_size(hotkey, timestamp_ms)

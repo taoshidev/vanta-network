@@ -34,6 +34,7 @@ SYNAPSE_TYPES = [
     protocol.StandardMinerOpening,
     protocol.StandardMinerRecord,
     protocol.AccountSizeLocks,
+    protocol.SpeedBumps,
 ]
 MINER_TYPES = [protocol.SendSignal, protocol.GetPositions]
 BROADCAST_TYPES = [t for t in SYNAPSE_TYPES if t not in MINER_TYPES]

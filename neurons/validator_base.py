@@ -113,6 +113,10 @@ class ValidatorBase:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread_pool, self._miner_account_client.receive_size_locks, synapse)
 
+    async def receive_speed_bumps(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._thread_pool, self._miner_account_client.receive_speed_bumps, synapse)
+
     @timeme
     def blacklist_fn(self, synapse, metagraph) -> Tuple[bool, str]:
         miner_hotkey = synapse.dendrite.hotkey
@@ -306,6 +310,9 @@ class ValidatorBase:
         def asl_blacklist_fn(synapse: template.protocol.AccountSizeLocks) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
+        def sb_blacklist_fn(synapse: template.protocol.SpeedBumps) -> Tuple[bool, str]:
+            return self.broadcast_blacklist_fn(synapse)
+
         # The axon's verify needs a signature-less request refused (see verify_fn); attach checks each one is
         # typed as its synapse and returns None
         async def rs_verify_fn(synapse: template.protocol.SendSignal) -> None:
@@ -333,6 +340,9 @@ class ValidatorBase:
             await self.verify_fn(synapse)
 
         async def asl_verify_fn(synapse: template.protocol.AccountSizeLocks) -> None:
+            await self.verify_fn(synapse)
+
+        async def sb_verify_fn(synapse: template.protocol.SpeedBumps) -> None:
             await self.verify_fn(synapse)
 
         self.axon.attach(
@@ -379,6 +389,11 @@ class ValidatorBase:
             forward_fn=self.receive_size_locks,
             blacklist_fn=asl_blacklist_fn,
             verify_fn=asl_verify_fn
+        )
+        self.axon.attach(
+            forward_fn=self.receive_speed_bumps,
+            blacklist_fn=sb_blacklist_fn,
+            verify_fn=sb_verify_fn
         )
 
         # Serve passes the axon information to the network + netuid we are hosting on.

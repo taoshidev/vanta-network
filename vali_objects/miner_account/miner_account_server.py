@@ -357,6 +357,24 @@ class MinerAccountServer(RPCServerBase):
             logger.error(f"Exception in receive_size_locks: {e}")
         return synapse
 
+    def set_speed_bump(self, hotkey: str, on: bool, source: str) -> tuple:
+        """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record)."""
+        return self._manager.set_speed_bump(hotkey, on, source)
+
+    def receive_speed_bumps_rpc(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
+        """Receive a SpeedBumps synapse (RPC method for the axon handler)."""
+        try:
+            sender_hotkey = synapse.dendrite.hotkey
+            logger.info(f"Received speed bumps from validator hotkey [{sender_hotkey}]")
+            success = self._manager.receive_speed_bumps_update(synapse.speed_bumps, sender_hotkey)
+            synapse.successfully_processed = success
+            synapse.error_message = "" if success else "Failed to process the speed bumps"
+        except Exception as e:
+            synapse.successfully_processed = False
+            synapse.error_message = f"Error processing the speed bumps: {e}"
+            logger.error(f"Exception in receive_speed_bumps: {e}")
+        return synapse
+
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""
         return self._manager.get_collateral_account_size(hotkey, timestamp_ms)
