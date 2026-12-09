@@ -64,13 +64,7 @@ class WeeklyPayoutContext:
     # A breach is stamped on a single checkpoint, so the worst value in the week governs it.
     # weekly_penalty currently only applies to pro_funded, pnl prior to a mid-week promotion is unaffected
     weekly_penalty: float = 1.0
-    # The subaccount's standard/pro payout ratio for this week, *before* the per-bucket gate.
-    # Callers apply the gate themselves - per checkpoint, or per settlement segment - so a
-    # mid-week promotion is still priced per day rather than at one scale for the whole week.
-    payout_scale: float = 1.0
     track: WeekTrack = WeekTrack.NO_DATA
-    # First earning checkpoint of the week - where a checkpoint-indexed caller releases escrow
-    first_earning_ms: Optional[int] = None
 
 
 def apply_deferral(
@@ -340,19 +334,11 @@ class DebtLedger:
         """Convert a stored status string to a MinerBucket, tolerating unknown/legacy values."""
         return MinerBucket.from_status(challenge_period_status)
 
-    def checkpoint_bucket(self, cp: DebtCheckpoint) -> MinerBucket:
-        """The bucket this checkpoint was stamped with."""
-        return self._bucket_from_status(cp.challenge_period_status)
-
-    def weekly_payout_context(self, payout_scale: float = 1.0) -> Dict[int, WeeklyPayoutContext]:
+    def weekly_payout_context(self) -> Dict[int, WeeklyPayoutContext]:
         """Summarize this ledger one payout week at a time, keyed by Monday 00:00 UTC.
 
         A checkpoint stamped exactly at Monday 00:00 covers the 12 hours *ending* then, so it
         belongs to the week that just closed - hence the `- 1` when finding the week start.
-
-        Args:
-            payout_scale: the account's payout multiplier * standard_account_size /
-                pro_account_size (entity_utils.pro_payout_scale), ungated
 
         Returns:
             week_start_ms -> WeeklyPayoutContext, for every week with at least one checkpoint
@@ -362,15 +348,13 @@ class DebtLedger:
             week_start_ms = TimeUtil.ms_at_start_of_week(cp.timestamp_ms - 1)
             week = context.get(week_start_ms)
             if week is None:
-                week = WeeklyPayoutContext(payout_scale=payout_scale)
+                week = WeeklyPayoutContext()
                 context[week_start_ms] = week
 
             bucket = self._bucket_from_status(cp.challenge_period_status)
             week.weekly_penalty = min(week.weekly_penalty, cp.weekly_penalty)
 
             week.track = WeekTrack.ON_TRACK if bucket.soft_breach_applies else WeekTrack.OFF_TRACK
-            if week.first_earning_ms is None and bucket.is_subaccount_earning:
-                week.first_earning_ms = cp.timestamp_ms
 
         return context
 

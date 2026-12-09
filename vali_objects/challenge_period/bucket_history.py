@@ -78,7 +78,7 @@ class BucketSegment:
     # Payout scale of the segment, fixed by its first stats row so a later resize cannot reprice it
     payout_scale: Optional[float] = None
     # What the segment was owed when it left an earning bucket (EntityManager.calculate_segment_payout_record):
-    # {computed_ms, end_ms, payout_usd, gross_payout_usd, settlements, amended_ms}
+    # {computed_ms, end_ms, payout_usd, gross_payout_usd, settlements}
     payout_record: Optional[dict] = None
     # Settlement rows of the payout weeks that closed while the segment was live, oldest first
     # (EntityManager.calculate_segment_closed_weeks), dollars included

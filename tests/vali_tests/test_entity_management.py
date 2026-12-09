@@ -1397,16 +1397,16 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         self.assertEqual([w['frozen_ms'] is not None for w in result['weekly_settlements']], [True, False])
         self.assertAlmostEqual(result['weekly_settlements'][1]['deferred_released'], 140.0)
 
-    def test_an_eliminated_subaccount_is_not_paid_its_frozen_weeks(self):
+    def test_an_eliminated_subaccount_is_paid_its_frozen_weeks(self):
         week_0_start = self._week_0_start()
         manager = self._manager(current_bucket=MinerBucket.ELIMINATED)
         rows = self._freeze(manager)
-        manager.segments[-1].update(closed_weeks=rows, end_ms=week_0_start + 2 * MS_IN_WEEK - 1)
-        manager.segments.append({'bucket': MinerBucket.ELIMINATED.value, 'start_ms': week_0_start + 2 * MS_IN_WEEK - 1,
+        manager.segments[-1].update(closed_weeks=rows, end_ms=week_0_start + 2 * MS_IN_WEEK)
+        manager.segments.append({'bucket': MinerBucket.ELIMINATED.value, 'start_ms': week_0_start + 2 * MS_IN_WEEK,
                                  'end_ms': None, 'payout_scale': None, 'payout_record': None})
         result = self._payout_result(manager=manager)
-        self.assertEqual(result['weekly_settlements'], [])
-        self.assertEqual(len(manager.segments[0]['closed_weeks']), 2)
+        self.assertEqual([w['payout'] for w in result['weekly_settlements']], [w['payout'] for w in rows])
+        self.assertEqual(len(rows), 2)
 
     def test_non_earning_bucket_returns_empty_settlement_with_deferral_fields(self):
         result = self._payout_result(week_buckets={0: MinerBucket.SUBACCOUNT_CHALLENGE,
@@ -1416,13 +1416,13 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         self.assertEqual(result['deferred_forfeited'], 0.0)
         self.assertTrue(result['off_track'])
 
-    def test_an_eliminated_subaccount_is_not_paid_its_earlier_records(self):
+    def test_an_eliminated_subaccount_is_paid_its_earlier_records(self):
         result = self._payout_result(
             week_buckets={0: MinerBucket.PRO_CHALLENGE_FROM_STANDARD, 1: MinerBucket.PRO_FUNDED},
             current_bucket=MinerBucket.ELIMINATED,
             payout_scale=0.2,
         )
-        self.assertEqual(result['weekly_settlements'], [])
+        self.assertEqual([(w['payout_record'], w['payout']) for w in result['weekly_settlements']], [(True, 28.0)])
 
     def test_pro_challenge_direct_gains_are_never_paid_after_promotion(self):
         """A pro challenge run directly on the pro account earns nothing, and PRO_FUNDED is only
@@ -1616,7 +1616,7 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
             'weekly_penalty': weekly_penalty, 'payout': 500.0, 'eow_balance': 500.0, 'payout_hwm': 500.0,
             'deferred_balance': 0.0, 'frozen_ms': 123, 'gross_payout': 500.0, 'deferred': 0.0,
             'deferred_released': 0.0, 'deferred_forfeited': 0.0, 'eow_unrealized': 0.0, 'payout_scale': 1.0,
-            'instant_paid': 0.0, 'payout_record': False, 'orders': [],
+            'payout_record': False, 'orders': [],
         }]
         return self._payout_result(manager=manager)['weekly_settlements']
 
@@ -1708,20 +1708,6 @@ class TestSubaccountPayoutWeeklyPenalty(TestBase):
         self._override(manager, 1, 140.0)
         rows = self._payout_result(manager=manager)['weekly_settlements']
         self.assertEqual([r['payout'] for r in rows], [140.0, 140.0])
-
-    def test_an_instant_payout_is_netted_from_an_override(self):
-        """E31: a cut taken inside an overridden week is taken from the override."""
-        week_0_start = self._week_0_start()
-        manager = self._manager(week_buckets={0: MinerBucket.SUBACCOUNT_FUNDED, 1: MinerBucket.SUBACCOUNT_FUNDED})
-        self._override(manager, 1, 200.0)
-        cut_ms = week_0_start + MS_IN_WEEK + MS_IN_WEEK // 2
-        result = manager.calculate_subaccount_payout(self.SUBACCOUNT_UUID, week_0_start, week_0_start + 2 * MS_IN_WEEK,
-                                                     [{'cut_ms': cut_ms, 'payout_usd': 70.0}])
-        week_1 = [r for r in result['weekly_settlements'] if r['start_ms'] >= week_0_start + MS_IN_WEEK]
-        self.assertAlmostEqual(sum(r['instant_paid'] for r in week_1), 70.0)
-        self.assertAlmostEqual(sum(r['payout'] - r['instant_paid'] for r in week_1), 130.0)
-        self.assertAlmostEqual(result['payout'], 140.0 + 130.0)
-
 
 
 class TestEntityRegistrationMothershipOnly(TestBase):

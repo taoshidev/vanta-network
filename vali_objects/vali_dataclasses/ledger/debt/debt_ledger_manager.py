@@ -4,7 +4,7 @@ import os
 import shutil
 import time
 from datetime import datetime, timezone
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 
 from time_util.time_util import TimeUtil
@@ -13,7 +13,7 @@ from vali_objects.vali_config import RPCConnectionMode
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger import DebtLedger, DebtCheckpoint
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger import PerfLedger
 from vali_objects.enums.miner_bucket_enum import MinerBucket
-from vali_objects.miner_account.standard_miner import PipelineAccountInfo, StandardMinerAccount
+from vali_objects.miner_account.standard_miner import StandardMinerAccount
 from entity_management import entity_utils
 from shared_objects.log import logger
 

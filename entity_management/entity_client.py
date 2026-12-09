@@ -269,9 +269,10 @@ class EntityClient(RPCClientBase):
         """What a bucket segment leaving an earning bucket is owed, pinned on it as its payout record."""
         return self._server.calculate_segment_payout_record_rpc(hotkey, segment, positions, end_ms, realtime)
 
-    def calculate_segment_closed_weeks(self, hotkey: str, segment: dict, now_ms: int) -> Optional[list]:
+    def calculate_segment_closed_weeks(self, hotkey: str, segment: dict, now_ms: int,
+                                       final: bool = False) -> Optional[list]:
         """Settlement rows of the live segment's payout weeks that closed since its last frozen one."""
-        return self._server.calculate_segment_closed_weeks_rpc(hotkey, segment, now_ms)
+        return self._server.calculate_segment_closed_weeks_rpc(hotkey, segment, now_ms, final)
 
     def get_hl_subaccount_limits_data(self, hl_address: str) -> Optional[dict]:
         """
@@ -477,11 +478,9 @@ class EntityClient(RPCClientBase):
         subaccount_uuid: str,
         start_time_ms: int,
         end_time_ms: Optional[int],
-        instant_payouts: Optional[List[dict]] = None,
     ) -> Optional[dict]:
         """
-        Calculate payout for a subaccount, bucket segment by bucket segment. instant_payouts are the
-        on-demand payouts already made, [{cut_ms, payout_usd}].
+        Calculate payout for a subaccount, bucket segment by bucket segment.
 
         Args:
             subaccount_uuid: The subaccount UUID
@@ -495,7 +494,6 @@ class EntityClient(RPCClientBase):
             subaccount_uuid,
             start_time_ms,
             end_time_ms,
-            instant_payouts,
         )
 
     def payout_rows_for_payee(self, payee: str, through_ms: int) -> dict:

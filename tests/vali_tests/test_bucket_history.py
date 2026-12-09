@@ -228,7 +228,8 @@ def test_pro_funded_keeps_the_account_and_its_positions(manager):
     (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, MinerBucket.PRO_FUNDED, True),       # keeps the account
     (MinerBucket.SUBACCOUNT_FUNDED, MinerBucket.SUBACCOUNT_ALPHA, True),            # earning to earning
     (MinerBucket.PRO_FUNDED, MinerBucket.ELIMINATED, False),                        # forfeits instead
-    (MinerBucket.CHALLENGE, MinerBucket.MAINCOMP, False),                           # never earning
+    (MinerBucket.CHALLENGE, MinerBucket.MAINCOMP, True),                            # regular miner promotion
+    (MinerBucket.MAINCOMP, MinerBucket.PLAGIARISM, False),                          # not a promotion
 ])
 def test_an_admin_move_closes_1ms_before_it_lands(manager, source, target, closes):
     manager.set_miner_bucket(HOTKEY, source, T0)
@@ -254,6 +255,8 @@ def test_closes_positions_from_covers_every_earning_boundary():
     assert not MinerBucket.PRO_FUNDED.closes_positions_from(MinerBucket.PRO_FUNDED)      # no move
     assert not MinerBucket.ELIMINATED.closes_positions_from(MinerBucket.SUBACCOUNT_FUNDED)
     assert not MinerBucket.PRO_CHALLENGE_DIRECT.closes_positions_from(MinerBucket.SUBACCOUNT_CHALLENGE)
+    assert MinerBucket.MAINCOMP.closes_positions_from(MinerBucket.CHALLENGE)             # regular miner promotion
+    assert not MinerBucket.MAINCOMP.closes_positions_from(MinerBucket.PROBATION)         # already competing
 
 
 def test_a_closed_segment_keeps_its_snapshot_slice(manager):
@@ -429,6 +432,7 @@ def rest():
     server._get_api_key_safe = MagicMock(return_value="key")
     server.is_valid_api_key = MagicMock(return_value=True)
     server.can_access_tier = MagicMock(return_value=True)
+    server.api_key_to_alias = {}
     server._challenge_period_client = MagicMock()
     server._challenge_period_client.get_bucket_statistics.return_value = {
         "hotkey": HOTKEY, "segments": [{"bucket": "PRO_CHALLENGE_FROM_STANDARD", "start_ms": T2}]}
@@ -470,6 +474,17 @@ def test_rest_requires_tier_100(rest):
     server._challenge_period_client.get_bucket_statistics.assert_not_called()
 
 
+def test_rest_entity_key_reads_only_its_own_subaccounts(rest):
+    server, client = rest
+    entity = "5GrwvaEF5zXb26Fz9rcQpDWS57CtERHpNehXCPcNoHGKutQY"
+    server.api_key_to_alias = {"key": entity}
+    server.can_access_tier = MagicMock(side_effect=lambda key, tier: tier <= 200)
+    server._entity_client = MagicMock()
+    assert client.get(f"/bucket-statistics/{HOTKEY}").status_code == 403
+    server._challenge_period_client.get_bucket_statistics.assert_not_called()
+    assert client.get(f"/bucket-statistics/{entity}_0").status_code == 200
+
+
 def test_rest_reads_a_real_manager(manager, rest):
     server, client = rest
     manager.set_miner_bucket(HOTKEY, MinerBucket.SUBACCOUNT_CHALLENGE, T0)
@@ -495,8 +510,7 @@ def subaccount(manager):
         calls.append((segment["bucket"], sorted(p["position_uuid"] for p in positions), end_ms))
         payout = 10.0 * len(positions)
         return {"computed_ms": end_ms, "end_ms": end_ms, "payout_usd": payout, "gross_payout_usd": payout,
-                "settlements": [{"start_ms": segment["start_ms"], "end_ms": end_ms, "payout": payout}],
-                "amended_ms": None}
+                "settlements": [{"start_ms": segment["start_ms"], "end_ms": end_ms, "payout": payout}]}
 
     manager._entity_client.calculate_segment_payout_record.side_effect = _record
     manager._entity_client.get_payout_scale.return_value = 0.6
@@ -671,25 +685,25 @@ def test_closed_weeks_freeze_once_final_and_once_per_week(subaccount):
     assert calculate.call_args.args[1]["closed_weeks"] == [row]
 
 
-def test_admin_unfreezes_a_week_and_every_later_one_of_its_segment(subaccount):
+def test_a_reset_drops_the_frozen_weeks_of_its_bucket_only(subaccount):
     manager, _ = subaccount
-    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_FUNDED, T1)
-    week = TimeUtil.ms_at_start_of_week(T1) + 7 * DAILY_MS
+    week = TimeUtil.ms_at_start_of_week(T2) + 7 * DAILY_MS
     weeks = [week + i * 7 * DAILY_MS for i in range(3)]
-    segment = _segment(manager, MinerBucket.PRO_FUNDED, T1)
-    segment.closed_weeks = [{"start_ms": w, "end_ms": w + 7 * DAILY_MS, "payout": 1.0} for w in weeks]
+    rows = [{"start_ms": w, "end_ms": w + 7 * DAILY_MS, "payout": 1.0} for w in weeks]
+    manager.set_miner_bucket(HOTKEY, MinerBucket.SUBACCOUNT_FUNDED, T1)
+    manager.set_miner_bucket(HOTKEY, MinerBucket.PRO_FUNDED, T2)
+    manager.set_miner_bucket(HOTKEY, MinerBucket.ELIMINATED, T3)
+    earlier = _segment(manager, MinerBucket.SUBACCOUNT_FUNDED, T1)
+    earlier.closed_weeks, earlier.payout_record = rows[:1], {"payout_usd": 1.0}
+    segment = _segment(manager, MinerBucket.PRO_FUNDED, T2)
+    segment.closed_weeks = rows
     manager._closed_weeks_checked[HOTKEY] = weeks[-1]
 
-    ok, _, dropped = manager.admin_drop_closed_weeks(HOTKEY, [weeks[1]])
-    assert ok and dropped == weeks[1:]
-    assert [row["start_ms"] for row in segment.closed_weeks] == weeks[:1]
-    assert HOTKEY not in manager._closed_weeks_checked  # frozen again on the next refresh
-    assert BucketHistoryStore(running_unit_tests=True).get_segment(HOTKEY, T1).closed_weeks == segment.closed_weeks
-
-    assert manager.admin_drop_closed_weeks(HOTKEY, [weeks[2]])[0] is False
-    assert manager.admin_drop_closed_weeks(HOTKEY)[2] == weeks[:1]
-    assert segment.closed_weeks is None
-    assert manager.admin_drop_closed_weeks("unknown_hk")[0] is False
+    assert manager.admin_drop_closed_weeks(HOTKEY) == weeks
+    assert segment.closed_weeks is None and HOTKEY not in manager._closed_weeks_checked
+    assert earlier.closed_weeks == rows[:1] and earlier.payout_record == {"payout_usd": 1.0}
+    assert BucketHistoryStore(running_unit_tests=True).get_segment(HOTKEY, T2).closed_weeks is None
+    assert manager.admin_drop_closed_weeks(HOTKEY) == manager.admin_drop_closed_weeks("unknown_hk") == []
 
 
 def test_closed_weeks_are_only_frozen_for_earning_buckets(subaccount):
@@ -749,7 +763,7 @@ def test_an_override_is_stored_cleared_and_survives_every_recompute(subaccount):
     manager._entity_client.calculate_segment_closed_weeks.return_value = [{"start_ms": WEEK, "end_ms": WEEK + 1,
                                                                            "payout": 4.0}]
     manager._freeze_closed_weeks([HOTKEY], T3)
-    assert manager.admin_drop_closed_weeks(HOTKEY)[0]
+    assert manager.admin_drop_closed_weeks(HOTKEY)
     assert manager.promote_hotkeys({HOTKEY: MinerBucket.PRO_CHALLENGE_FROM_STANDARD}, T4)
     assert manager.admin_update_payout_record(HOTKEY, T1, recompute=True)[0]
     assert manager.admin_update_payout_record(HOTKEY, T1, remove=True)[0]
@@ -847,31 +861,17 @@ def reset_rest():
         setattr(server, client, MagicMock())
     server._closed_by_its_miner = MagicMock(return_value=None)
     server._position_client.wipe_hotkey.return_value = {}
-    server._challenge_period_client.admin_drop_closed_weeks.return_value = (True, "unfroze", [T1])
+    server._challenge_period_client.admin_drop_closed_weeks.return_value = [T1]
     app = Flask(__name__)
     app.route("/admin/reset/<hotkey>", methods=["POST"])(server.reset_hotkey)
     return server, app.test_client()
 
 
-@pytest.mark.parametrize("body, weeks", [({"recompute_weeks": [T1, T2]}, [T1, T2]), ({"recompute_weeks": "all"}, None)])
-def test_reset_unfreezes_the_closed_weeks_asked_for(reset_rest, body, weeks):
+def test_reset_drops_the_frozen_weeks(reset_rest):
     server, client = reset_rest
-    response = client.post(f"/admin/reset/{HOTKEY}", json=body)
-    assert response.status_code == 200 and response.get_json()["recomputed_weeks"] == [T1]
-    server._challenge_period_client.admin_drop_closed_weeks.assert_called_once_with(HOTKEY, weeks)
-
-
-def test_reset_keeps_closed_weeks_by_default(reset_rest):
-    server, client = reset_rest
-    assert client.post(f"/admin/reset/{HOTKEY}", json={}).status_code == 200
-    server._challenge_period_client.admin_drop_closed_weeks.assert_not_called()
-
-
-@pytest.mark.parametrize("weeks", [[], "some", ["1"], [True], 5])
-def test_reset_rejects_bad_recompute_weeks_before_wiping(reset_rest, weeks):
-    server, client = reset_rest
-    assert client.post(f"/admin/reset/{HOTKEY}", json={"recompute_weeks": weeks}).status_code == 400
-    server._position_client.wipe_hotkey.assert_not_called()
+    response = client.post(f"/admin/reset/{HOTKEY}", json={})
+    assert response.status_code == 200 and response.get_json()["dropped_payout_weeks"] == [T1]
+    server._challenge_period_client.admin_drop_closed_weeks.assert_called_once_with(HOTKEY)
 
 
 # ── Segment settlement (EntityManager) ────────────────────────────────────────
@@ -1023,7 +1023,7 @@ def test_rest_soft_breach_rejects_bad_params(soft_breach_rest, query):
     server._challenge_period_client.admin_set_soft_breach_week.assert_not_called()
 
 
-def test_rest_payout_balance_reports_the_table_and_the_comparison():
+def test_rest_payout_balance_reports_the_table():
     server = _admin_server()
     server._entity_client = MagicMock()
     server._debt_ledger_client = MagicMock()
@@ -1033,14 +1033,12 @@ def test_rest_payout_balance_reports_the_table_and_the_comparison():
         "rows": [{"start_ms": WEEK, "payout": 10.0}], "first_earning_week_ms": WEEK,
         "collateral_factor": 1.0, "missing": []}
     server._debt_ledger_client.get_emissions_ledger.return_value = None
-    server._debt_ledger_client.get_ledger.return_value = None
     app = Flask(__name__)
     app.route("/admin/payout-balance/<payee>", methods=["GET"])(server.get_payout_balance)
     with patch.object(TimeUtil, "now_in_millis", return_value=WEEK + 7 * DAILY_MS + 1):
-        body = app.test_client().get("/admin/payout-balance/entity?compare=true").get_json()
+        body = app.test_client().get("/admin/payout-balance/entity").get_json()
     assert (body["owed_current_week"], body["target"]) == (10.0, 10.0)
     assert body["weeks"][0]["week_start_ms"] == WEEK
-    assert body["debt_ledger_method"] == {"target": 0.0, "owed_current_week": 0.0, "overflow": 0.0}
 
 
 def test_a_position_spanning_an_old_boundary_is_paid_exactly_once():

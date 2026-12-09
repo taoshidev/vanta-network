@@ -1873,14 +1873,9 @@ class EntityManager(ValidatorBroadcastBase):
         subaccount_uuid: str,
         start_time_ms: int,
         end_time_ms: Optional[int],
-        instant_payouts: Optional[List[dict]] = None,
     ) -> Optional[dict]:
         """
         Calculate a subaccount's payout, bucket segment by bucket segment.
-
-        instant_payouts are the on-demand payouts already made, [{cut_ms, payout_usd}], as tracked by
-        the caller. Each one paid its segment's rows from the start of its week (or the previous cut)
-        up to cut_ms; those rows are reported in instant_paid rather than payout.
 
         Args:
             subaccount_uuid: The subaccount UUID
@@ -1892,19 +1887,19 @@ class EntityManager(ValidatorBroadcastBase):
                 'hotkey': str,
                 'total_checkpoints': int,
                 'checkpoints': List[dict],
-                'weekly_settlements': List[dict],  # one row per segment-week (split at instant payouts),
-                                                   # each with computed / override / effective (= payout),
-                                                   # deferred / deferred_released / deferred_forfeited /
-                                                   # deferred_balance, instant_paid, and payout_record or
-                                                   # frozen_ms when it was pinned rather than computed here
-                'payout': float,              # still owed: excludes what instant payouts paid
-                'instant_paid_usd': float,    # paid by instant_payouts within the period
+                'weekly_settlements': List[dict],  # one row per segment-week, each with computed /
+                                                   # override / effective (= payout), deferred /
+                                                   # deferred_released / deferred_forfeited /
+                                                   # deferred_balance, and payout_record or frozen_ms
+                                                   # when it was pinned rather than computed here
+                'payout': float,
                 'deferred_balance': float,    # escrow still held at end_time_ms
                 'deferred_forfeited': float,  # cumulative escrow dropped by leaving the pro track
                 'promotion_balance': float,   # held from the week of a promotion against the loss of
                                               # the account promoted into (rows: promotion_held /
                                               # promotion_released / promotion_forfeited / promotion_balance)
                 'promotion_forfeited': float, # cumulative promotion hold dropped when that account closed
+                'elimination_forfeited': float,  # earned in the week of an elimination (rows: same key)
                 'off_track': bool,            # current bucket does not hold deferred payouts - true for
                                               # every standard account, not a forfeiture signal (read
                                               # deferred_forfeited for that)
@@ -1913,14 +1908,13 @@ class EntityManager(ValidatorBroadcastBase):
         synthetic_hotkey = self.get_synthetic_hotkey_from_uuid(subaccount_uuid)
         if not synthetic_hotkey:
             return None
-        return self._calculate_payout_for_hotkey(synthetic_hotkey, start_time_ms, end_time_ms, instant_payouts)
+        return self._calculate_payout_for_hotkey(synthetic_hotkey, start_time_ms, end_time_ms)
 
     def _calculate_payout_for_hotkey(
         self,
         synthetic_hotkey: str,
         start_time_ms: int,
         end_time_ms: Optional[int],
-        instant_payouts: Optional[List[dict]] = None,
     ) -> Optional[dict]:
         """Payout for one subaccount, keyed by synthetic hotkey. See calculate_subaccount_payout."""
         realtime = end_time_ms is None
@@ -1940,25 +1934,23 @@ class EntityManager(ValidatorBroadcastBase):
             miner_bucket = self._challenge_period_client.get_miner_bucket(synthetic_hotkey, end_time_ms)
             # Escrow is only held while the bucket withholds on a soft breach; anywhere else it is forfeited
             off_track = miner_bucket is None or not miner_bucket.soft_breach_applies
-            cuts = sorted((int(p['cut_ms']), float(p['payout_usd'])) for p in instant_payouts or [])
-            settled = self._payout_rows(synthetic_hotkey, end_time_ms, realtime, miner_bucket, debt_ledger, cuts)
+            settled = self._payout_rows(synthetic_hotkey, end_time_ms, realtime, miner_bucket, debt_ledger)
             if settled is None:
                 return None
             rows, deferred_balance = settled
             checkpoints_dict = [cp.to_dict() for cp in debt_ledger.checkpoints] if debt_ledger else []
             # Only sum settlements that fall within the requested period.
-            in_period = [w for w in rows if w['start_ms'] >= start_time_ms]
             return {
                 'hotkey': synthetic_hotkey,
                 'total_checkpoints': len(checkpoints_dict),
                 'checkpoints': checkpoints_dict,
                 'weekly_settlements': rows,
-                'payout': sum(max(0.0, w['payout'] - w['instant_paid']) for w in in_period),
-                'instant_paid_usd': sum(w['instant_paid'] for w in in_period),
+                'payout': sum(w['payout'] for w in rows if w['start_ms'] >= start_time_ms),
                 'deferred_balance': deferred_balance,
                 'deferred_forfeited': sum((w['deferred_forfeited'] for w in rows), 0.0),
                 'promotion_balance': sum({w['segment_start_ms']: w['promotion_balance'] for w in rows}.values()),
                 'promotion_forfeited': sum((w['promotion_forfeited'] for w in rows), 0.0),
+                'elimination_forfeited': sum((w['elimination_forfeited'] for w in rows), 0.0),
                 'off_track': off_track,
             }
         except Exception as e:
@@ -1975,82 +1967,89 @@ class EntityManager(ValidatorBroadcastBase):
         return segments
 
     def _payout_rows(self, hotkey: str, end_ms: int, realtime: bool, miner_bucket: Optional[MinerBucket],
-                     debt_ledger, cuts: List[Tuple[int, float]] = ()) -> Optional[Tuple[List[dict], float]]:
+                     debt_ledger) -> Optional[Tuple[List[dict], float]]:
         """Every earning segment's settlement rows through end_ms, oldest first, with payout overrides
-        applied and instant payouts netted, plus the escrow the live segment still holds. Shared by the
-        payout endpoint and the weights (payout_rows_for_payee).
+        applied, plus the escrow the live segment still holds. Shared by the payout endpoint and the
+        weights (payout_rows_for_payee).
 
           * a segment with a payout record pays the record's rows;
           * a closed segment without one pays the weeks it froze;
           * the live segment pays its frozen weeks, and the rest is settled from its own positions,
             resuming from the last frozen row.
-        A subaccount that is eliminated now is paid nothing, for any week; its segments are kept, so a
-        reverted elimination pays them again. Returns None when a row's unrealized PnL cannot be determined."""
-        if is_synthetic_hotkey(hotkey) and self._challenge_period_client.get_miner_bucket(hotkey) == MinerBucket.ELIMINATED:
-            return [], 0.0
+        An elimination forfeits only the week it happened in (_forfeit_elimination_weeks): the segment it
+        ended keeps paying the weeks it froze. Returns None when a row's unrealized PnL cannot be determined."""
         segments = self._payout_segments(hotkey, miner_bucket)
         live = next((s for s in reversed(segments) if s['start_ms'] < end_ms), None)
-        segment_rows, deferred_balance = [], 0.0
+        segment_rows, deferred_balance = {}, 0.0
         for index, segment in enumerate(segments):
             if segment['start_ms'] >= end_ms or not MinerBucket.from_status(segment['bucket']).is_subaccount_earning:
                 continue
             record = segment.get('payout_record')
             frozen = [{**row, 'payout_record': False} for row in segment.get('closed_weeks') or []
                       if row['end_ms'] <= end_ms]
-            live_cut_ms = []
             if record:
                 rows = [{**row, 'payout_record': True} for row in record['settlements'] if row['start_ms'] < end_ms]
             elif segment is not live or (segment.get('end_ms') is not None and segment['end_ms'] <= end_ms) \
                     or miner_bucket is None or not miner_bucket.is_subaccount_earning:
                 rows = frozen
             else:
-                positions = self._segment_positions(
-                    self._position_client.get_positions_for_one_hotkey(hotkey, sort_positions=True), segment)
-                # Weeks frozen without the instant payouts taken inside them are settled again from the
-                # frozen row before the first one, split at each cut
-                first_cut_ms = min((cut_ms for cut_ms, _ in cuts if segment['start_ms'] < cut_ms < end_ms), default=None)
-                if first_cut_ms is not None:
-                    frozen = [row for row in frozen if row['end_ms'] <= TimeUtil.ms_at_start_of_week(first_cut_ms)]
-                live_cut_ms = [cut_ms for cut_ms, _ in cuts
-                               if max(segment['start_ms'], frozen[-1]['end_ms'] if frozen else 0) < cut_ms < end_ms]
+                positions = self._segment_positions(self._position_client.get_positions_for_one_hotkey(hotkey, sort_positions=True))
                 settled = self._settle_segment(hotkey, segment, positions, end_ms, realtime, debt_ledger,
-                                               self._payout_perf_ledger(hotkey, miner_bucket),
-                                               instant_cuts_ms=live_cut_ms, resume=frozen[-1] if frozen else None)
+                                               self._payout_perf_ledger(hotkey),
+                                               resume=frozen[-1] if frozen else None)
                 if settled is None:
                     return None
                 tail, deferred_balance = settled
                 rows = frozen + tail
             for row in rows:
                 row['segment_start_ms'] = segment['start_ms']
-                if row['payout_record'] or row.get('frozen_ms') is not None:
-                    row['instant_paid'] = 0.0  # pinned without the cuts: netted below
-            rows = self._apply_overrides(rows, segment.get('payout_overrides') or {}, segment, end_ms)
-            pinned_cuts = [c for c in cuts if c[0] not in live_cut_ms]
-            segment_rows.append((index, segment, self._net_instant_payouts(rows, segment, pinned_cuts)))
-        self._hold_promotion_week_payouts(segment_rows, end_ms)
-        all_rows = [row for _, _, rows in segment_rows for row in rows]
+            segment_rows[index] = self._apply_overrides(rows, segment.get('payout_overrides') or {}, segment, end_ms)
+        self._forfeit_elimination_weeks(segments, segment_rows, end_ms)
+        self._hold_promotion_week_payouts(segments, segment_rows, end_ms)
+        all_rows = [row for rows in segment_rows.values() for row in rows]
         return sorted(all_rows, key=lambda w: (w['start_ms'], w['end_ms'])), deferred_balance
 
     @staticmethod
-    def _hold_promotion_week_payouts(segment_rows: List[Tuple[int, dict, List[dict]]], end_ms: int) -> None:
+    def _forfeit_elimination_weeks(segments: List[dict], segment_rows: Dict[int, List[dict]], end_ms: int) -> None:
+        """An elimination forfeits the payout week it happened in, whichever bucket earned it: every row
+        of that week before the elimination pays nothing. Reverting the elimination drops its segment,
+        so the week is owed again. Overridden weeks are kept."""
+        eliminated_ms = [s['start_ms'] for s in segments
+                         if s['bucket'] == MinerBucket.ELIMINATED.value and s['start_ms'] < end_ms]
+        for rows in segment_rows.values():
+            for row in rows:
+                row['elimination_forfeited'] = 0.0
+                week_ms = TimeUtil.ms_at_start_of_week(row['start_ms'])
+                if row['override'] is None and any(
+                        TimeUtil.ms_at_start_of_week(ms) == week_ms and row['start_ms'] < ms for ms in eliminated_ms):
+                    row['elimination_forfeited'] = row['payout']
+                    row['payout'] = row['effective'] = 0.0
+
+    @staticmethod
+    def _hold_promotion_week_payouts(segments: List[dict], segment_rows: Dict[int, List[dict]], end_ms: int) -> None:
         """Hold what a segment earned in the week it was promoted against the loss of the segment it
         was promoted into (MinerBucket.holds_prior_payout_from), priced at the rate that segment pays.
 
-        The hold is set by the new segment's loss at the end of the move week and taken from the prior
-        segment's rows of that week, latest first. Later rows release it as the loss shrinks; a loss
-        that deepens again takes nothing back. What is still held when the new segment closes is
-        forfeited. Amounts already paid instantly and overridden weeks are not held."""
-        for _, _, rows in segment_rows:
+        Decided on the weekly payout cadence: the hold is set by the new segment's loss at the end of
+        the move week and taken from the prior segment's rows of that week, latest first, so an account
+        not in a loss when that week closes is paid the week in full. Each later week that closes with a
+        smaller loss releases the difference onto its own row; a loss that deepens again takes nothing
+        back. What is still held when the new segment closes is forfeited. Overridden weeks are not held."""
+        for rows in segment_rows.values():
             for row in rows:
                 row.update(promotion_held=0.0, promotion_released=0.0, promotion_forfeited=0.0, promotion_balance=0.0)
-        for (prior_index, prior, prior_rows), (index, segment, rows) in zip(segment_rows, segment_rows[1:]):
-            if index != prior_index + 1 or not MinerBucket.from_status(segment['bucket']) \
-                    .holds_prior_payout_from(MinerBucket.from_status(prior['bucket'])):
+        for index, prior_rows in sorted(segment_rows.items()):
+            rows = segment_rows.get(index + 1)
+            if not rows:
+                continue
+            prior, segment = segments[index], segments[index + 1]
+            if not MinerBucket.from_status(segment['bucket']).holds_prior_payout_from(MinerBucket.from_status(prior['bucket'])):
                 continue
             week_ms = TimeUtil.ms_at_start_of_week(segment['start_ms'])
             week_end_ms = week_ms + MS_IN_24_HOURS * 7
-            pool_rows = [row for row in prior_rows if row['end_ms'] > week_ms and row['override'] is None]
-            pool = sum(max(0.0, row['payout'] - row['instant_paid']) for row in pool_rows)
+            pool_rows = [row for row in prior_rows
+                         if row['end_ms'] > week_ms and row['override'] is None and row['payout'] > 0]
+            pool = sum(row['payout'] for row in pool_rows)
             if pool <= 0:
                 continue
             closed = segment.get('end_ms') is not None and segment['end_ms'] <= end_ms
@@ -2071,7 +2070,7 @@ class EntityManager(ValidatorBroadcastBase):
                 rows[-1]['promotion_forfeited'] = held
                 rows[-1]['promotion_balance'] = 0.0
             for row in reversed(pool_rows):
-                take = min(week_held, max(0.0, row['payout'] - row['instant_paid']))
+                take = min(week_held, row['payout'])
                 row['promotion_held'] = take
                 row['payout'] -= take
                 row['effective'] = row['payout']
@@ -2082,11 +2081,9 @@ class EntityManager(ValidatorBroadcastBase):
                          end_ms: Optional[int] = None) -> List[dict]:
         """Report computed, override and effective on every row; payout becomes the effective value.
 
-        An override is a segment-week's payout before instant payouts are netted. It replaces the
-        week's computed payout only: the carried balance, high-water mark and escrow are untouched.
-        Rows a week was split into at instant payouts keep what was paid at the cut, and the last
-        row of the week takes the rest of the override. An overridden week the segment has no row for
-        (e.g. a closed segment that froze nothing) gets one of its own."""
+        An override is a segment-week's payout. It replaces the week's computed payout only: the
+        carried balance, high-water mark and escrow are untouched. An overridden week the segment has
+        no row for (e.g. a closed segment that froze nothing) gets one of its own."""
         if segment is not None:
             present = {TimeUtil.ms_at_start_of_week(row['start_ms']) for row in rows}
             for week_key in overrides:
@@ -2098,7 +2095,7 @@ class EntityManager(ValidatorBroadcastBase):
                 rows.append({'start_ms': row_start, 'end_ms': row_end, 'bucket': segment['bucket'],
                              'segment_start_ms': segment['start_ms'], 'payout_record': False, 'frozen_ms': None,
                              'eow_balance': 0.0, 'eow_unrealized': 0.0, 'payout_hwm': 0.0, 'gross_payout': 0.0,
-                             'payout': 0.0, 'instant_paid': 0.0, 'deferred': 0.0, 'deferred_released': 0.0,
+                             'payout': 0.0, 'deferred': 0.0, 'deferred_released': 0.0,
                              'deferred_forfeited': 0.0, 'deferred_balance': 0.0, 'weekly_penalty': 1.0,
                              'payout_scale': 1.0, 'orders': []})
             rows.sort(key=lambda row: (row['start_ms'], row['end_ms']))
@@ -2115,41 +2112,25 @@ class EntityManager(ValidatorBroadcastBase):
             amount = float(override['payout_usd'])
             *earlier, last = week_rows
             for row in earlier:
-                row['effective'] = row['instant_paid']
+                row['effective'] = 0.0
             last['override'] = amount
-            last['effective'] = max(amount - sum(row['effective'] for row in earlier), last['instant_paid'])
+            last['effective'] = amount
         for row in rows:
             row['payout'] = row['effective']
-        return rows
-
-    @staticmethod
-    def _net_instant_payouts(rows: List[dict], segment: dict, cuts: List[Tuple[int, float]]) -> List[dict]:
-        """Mark what instant payouts already paid on rows pinned without their cuts (a payout record
-        or the frozen weeks of a closed segment). Each cut taken inside the segment paid its own
-        week up to cut_ms, so its amount is taken from those rows, latest first."""
-        end_ms = segment.get('end_ms')
-        for cut_ms, paid_usd in cuts:
-            if not (segment['start_ms'] < cut_ms and (end_ms is None or cut_ms <= end_ms)):
-                continue
-            week_start_ms = TimeUtil.ms_at_start_of_week(cut_ms)
-            for row in reversed(rows):
-                if paid_usd <= 0:
-                    break
-                if row['start_ms'] < cut_ms and row['end_ms'] > week_start_ms:
-                    take = min(paid_usd, max(0.0, row['payout'] - row['instant_paid']))
-                    row['instant_paid'] += take
-                    paid_usd -= take
         return rows
 
     def payout_rows_for_payee(self, payee: str, through_ms: int) -> dict:
         """The per-week payout table the payout endpoint and the weights both read (D20).
 
-        payee is an entity hotkey (every subaccount's earning segments) or a standard miner's own hotkey.
-        Rows end by through_ms and carry their effective payout before instant payouts are netted.
+        payee is an entity hotkey (its paid subaccounts' earning segments) or a standard miner's own hotkey.
+        Rows end by through_ms and carry their effective payout.
         Returns {'rows', 'first_earning_week_ms', 'collateral_factor', 'missing'}: missing lists
         the hotkeys whose rows could not be settled (their weeks are left out, not paid as zero)."""
         entity_data = self.get_entity_data(payee)
-        hotkeys = ([info.synthetic_hotkey for info in entity_data.subaccounts.values()]
+        # Collateral-exempt subaccounts (no registration fee) earn the entity no weight; an eliminated
+        # one is still owed the weeks it closed
+        hotkeys = ([info.synthetic_hotkey for info in entity_data.subaccounts.values()
+                    if info.status in ("active", "eliminated") and info.reg_fee_theta > 0]
                    if entity_data else [payee])
         rows, missing = [], []
         for hotkey in hotkeys:
@@ -2193,10 +2174,10 @@ class EntityManager(ValidatorBroadcastBase):
 
     # ==================== Bucket segment payouts ====================
 
-    def _payout_perf_ledger(self, hotkey: str, miner_bucket: Optional[MinerBucket] = None):
+    def _payout_perf_ledger(self, hotkey: str):
         _perf_ledger = self._perf_ledger_client.get_perf_ledger_for_hotkey(hotkey)
         perf_ledger = _perf_ledger.get(hotkey) if _perf_ledger else None
-        if not perf_ledger and miner_bucket is not None and miner_bucket == MinerBucket.ELIMINATED:
+        if not perf_ledger:
             # Perf ledgers for eliminated funded/alpha subaccounts get moved to frozen storage.
             frozen_ledgers = self._perf_ledger_client.get_frozen_ledgers()
             perf_ledger = frozen_ledgers.get(hotkey) if frozen_ledgers else None
@@ -2210,15 +2191,13 @@ class EntityManager(ValidatorBroadcastBase):
         return self.get_payout_scale(hotkey) if is_synthetic_hotkey(hotkey) else 1.0
 
     @staticmethod
-    def _segment_positions(positions, segment: dict) -> list:
-        """The positions a segment is settled from. Their orders and fees count by time, inside the segment:
-        no position opened since the bucket moves closed positions spans two earning segments
-        (MinerBucket.closes_positions_from), and one from before that is split where the segment ends."""
+    def _segment_positions(positions) -> list:
+        """Positions as objects; a segment's copies arrive as dicts. _settle_segment counts their orders and
+        fees by time, inside the segment."""
         return [Position(**p) if isinstance(p, dict) else p for p in positions]
 
     def _settle_segment(self, hotkey: str, segment: dict, positions: list, end_ms: int,
                         realtime: bool, debt_ledger, perf_ledger,
-                        instant_cuts_ms: List[int] = (),
                         resume: Optional[dict] = None) -> Optional[Tuple[List[dict], float]]:
         """Weekly settlement rows for one earning segment, from its own positions, up to end_ms.
 
@@ -2226,18 +2205,13 @@ class EntityManager(ValidatorBroadcastBase):
         nothing earned before it is paid here; resume, the last frozen row, starts them from its
         state instead and settles only what comes after it. Rows split at each Monday. Returns
         (rows, deferred_balance), or None when the unrealized PnL at a row end cannot be determined.
-
-        instant_cuts_ms also split rows. A row from the start of a cut's week (or the cut before it)
-        up to the cut was paid by that instant payout: it is settled unpenalized, since a breach
-        later in the week cannot withhold money already paid, and reported in instant_paid.
         """
-        instant_cuts_ms = sorted(instant_cuts_ms)
         bucket = MinerBucket.from_status(segment['bucket'])
         if segment.get('end_ms') is not None:
             end_ms = min(end_ms, segment['end_ms'])
         scale = self._segment_scale(hotkey, segment)
-        week_context = debt_ledger.weekly_payout_context(scale) if debt_ledger else {}
-        default_week = WeeklyPayoutContext(payout_scale=scale)
+        week_context = debt_ledger.weekly_payout_context() if debt_ledger else {}
+        default_week = WeeklyPayoutContext()
 
         settle_from = resume['end_ms'] if resume else segment['start_ms']
         running_balance = resume['eow_balance'] if resume else 0.0
@@ -2257,11 +2231,6 @@ class EntityManager(ValidatorBroadcastBase):
         idx_order, idx_fee, idx_snap = 0, 0, 0
         while row_start < end_ms:
             row_end = min(TimeUtil.ms_at_start_of_week(row_start) + MS_IN_24_HOURS * 7, end_ms)
-            next_cut = next((c for c in instant_cuts_ms if c > row_start), None)
-            if next_cut is not None and next_cut < row_end:
-                row_end = next_cut
-            instant = (next_cut is not None and row_end <= next_cut
-                       and TimeUtil.ms_at_start_of_week(next_cut) <= row_start)
 
             row_orders = []
             while idx_order < len(orders) and orders[idx_order].processed_ms < row_end:
@@ -2275,9 +2244,6 @@ class EntityManager(ValidatorBroadcastBase):
 
             if realtime and row_end == end_ms:
                 unrealized_pnl = realtime_unrealized
-            elif row_end == next_cut:
-                # An instant payout is only taken with every position closed
-                unrealized_pnl = 0.0
             else:
                 # Prefer the account snapshot (equity - balance) nearest the row end; fall back to
                 # the perf ledger checkpoint. row_end only increases, so idx_snap never rewinds.
@@ -2316,14 +2282,14 @@ class EntityManager(ValidatorBroadcastBase):
             gross_payout = max(0.0, payable - payout_hwm)
             payout_hwm = max(payout_hwm, payable)
             row_scale = scale if bucket.payout_scale_applies else 1.0
-            penalty = week.weekly_penalty if bucket.soft_breach_applies and not instant else 1.0
+            penalty = week.weekly_penalty if bucket.soft_breach_applies else 1.0
             owed = gross_payout * row_scale
             earned = owed * penalty
             released, deferred_balance, forfeited = apply_deferral(
                 deferred_balance,
                 owed - earned,
                 track=week.track,
-                week_penalty=1.0 if instant else week.weekly_penalty,
+                week_penalty=week.weekly_penalty,
             )
             rows.append({
                 'start_ms': row_start,
@@ -2336,7 +2302,6 @@ class EntityManager(ValidatorBroadcastBase):
                 'frozen_ms': None,
                 'gross_payout': gross_payout,
                 'payout': earned + released,
-                'instant_paid': earned + released if instant else 0.0,
                 'deferred': owed - earned,
                 'deferred_released': released,
                 'deferred_forfeited': forfeited,
@@ -2362,7 +2327,7 @@ class EntityManager(ValidatorBroadcastBase):
         """
         try:
             frozen = [dict(row) for row in segment.get('closed_weeks') or []]
-            positions = self._segment_positions(positions, segment)
+            positions = self._segment_positions(positions)
             settled = self._settle_segment(
                 hotkey, {**segment, 'end_ms': end_ms}, positions, end_ms, realtime,
                 self._debt_ledger_client.get_ledger(hotkey), self._payout_perf_ledger(hotkey),
@@ -2383,32 +2348,32 @@ class EntityManager(ValidatorBroadcastBase):
                 'payout_usd': sum(row['payout'] for row in rows),
                 'gross_payout_usd': sum(row['gross_payout'] for row in rows),
                 'settlements': rows,
-                'amended_ms': None,
             }
         except Exception as e:
             logger.error(f"[ENTITY_MANAGER] Error calculating the payout record for {hotkey}: {e}")
             return None
 
-    def calculate_segment_closed_weeks(self, hotkey: str, segment: dict, now_ms: int) -> Optional[List[dict]]:
+    def calculate_segment_closed_weeks(self, hotkey: str, segment: dict, now_ms: int,
+                                       final: bool = False) -> Optional[List[dict]]:
         """Settlement rows of the live segment's payout weeks that closed since its last frozen one,
         resuming from that row's state. Frozen rows keep their dollars: nothing restates them later.
 
         A week is closed once the debt ledger holds the checkpoint ending it, so its weekly penalty
         is final. Returns [] when every closed week is already frozen (or has nothing to settle),
         and None when the week that just ended is not final yet or cannot be settled, to be retried.
+        final=True does not wait for that checkpoint: the segment is being eliminated and gets no retry.
         """
         try:
             week_start_ms = TimeUtil.ms_at_start_of_week(now_ms)
             debt_ledger = self._debt_ledger_client.get_ledger(hotkey)
-            if not debt_ledger or not debt_ledger.checkpoints \
-                    or debt_ledger.checkpoints[-1].timestamp_ms < week_start_ms:
+            if not final and (not debt_ledger or not debt_ledger.checkpoints
+                              or debt_ledger.checkpoints[-1].timestamp_ms < week_start_ms):
                 return None
             frozen = segment.get('closed_weeks') or []
             frozen_through_ms = frozen[-1]['end_ms'] if frozen else segment['start_ms']
             if week_start_ms <= frozen_through_ms:
                 return []
-            positions = self._segment_positions(
-                self._position_client.get_positions_for_one_hotkey(hotkey, sort_positions=True), segment)
+            positions = self._segment_positions(self._position_client.get_positions_for_one_hotkey(hotkey, sort_positions=True))
             settled = self._settle_segment(hotkey, segment, positions, week_start_ms, False,
                                            debt_ledger, self._payout_perf_ledger(hotkey),
                                            resume=frozen[-1] if frozen else None)

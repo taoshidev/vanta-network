@@ -10,7 +10,6 @@ This follows the same pattern as EliminationManager.
 """
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
-import os
 from typing import Tuple
 
 from shared_objects.log import logger
@@ -48,7 +47,6 @@ from vali_objects.miner_account.standard_miner import (PipelineAccountInfo, Sizi
 from shared_objects.rpc.common_data_client import CommonDataClient
 from entity_management.entity_utils import (is_created_through_challenge, is_synthetic_hotkey, parse_synthetic_hotkey,
                                             pro_payout_scale)
-from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
 from entity_management.entity_client import EntityClient
 from vali_objects.challenge_period.bucket_history import BucketHistoryStore, BucketSegment
 from vali_objects.miner_account.account_snapshot import read_all_snapshots
@@ -806,6 +804,7 @@ class ChallengePeriodManager(CacheController):
                 logger.warning(f"[CHALLENGE] attempted elimination in non-eligible bucket: {state}")
 
             logger.info(f"[CHALLENGE] eliminating reason={elimination_reason.value}: {state}")
+            self._freeze_closed_weeks([hotkey], current_time_ms, final=True)
 
             is_pro = state.current_bucket.is_pro
             elimination_time_ms = current_time_ms
@@ -2038,9 +2037,10 @@ class ChallengePeriodManager(CacheController):
                     f"${record.get('payout_usd', 0.0):.2f}")
         return True
 
-    def _freeze_closed_weeks(self, hotkeys: list[str], current_time_ms: int) -> None:
+    def _freeze_closed_weeks(self, hotkeys: list[str], current_time_ms: int, final: bool = False) -> None:
         """Freeze the settlement of each payout week a live earning segment has closed, once the
-        week is final. A week not final yet is retried every CLOSED_WEEKS_RETRY_MS."""
+        week is final. A week not final yet is retried every CLOSED_WEEKS_RETRY_MS. final=True is the
+        last chance, before an elimination ends the segment: the weeks it closed stay owed to the payee."""
         if not self._bucket_history.enabled:
             return
         week_start_ms = TimeUtil.ms_at_start_of_week(current_time_ms)
@@ -2048,7 +2048,7 @@ class ChallengePeriodManager(CacheController):
             state = self.miner_states.get(hotkey)
             if (state is None or not state.current_bucket.is_subaccount_earning
                     or self._closed_weeks_checked.get(hotkey, 0) >= week_start_ms
-                    or current_time_ms - self._closed_weeks_attempt_ms.get(hotkey, 0) < self.CLOSED_WEEKS_RETRY_MS
+                    or (not final and current_time_ms - self._closed_weeks_attempt_ms.get(hotkey, 0) < self.CLOSED_WEEKS_RETRY_MS)
                     or not self._pays_through_segments(hotkey)):
                 continue
             segment = self._bucket_history.get_live_segment(hotkey)
@@ -2058,11 +2058,15 @@ class ChallengePeriodManager(CacheController):
             try:
                 if segment.payout_scale is None:
                     segment.payout_scale = self._payout_scale_now(hotkey)
-                rows = self._entity_client.calculate_segment_closed_weeks(hotkey, segment.to_dict(), current_time_ms)
+                rows = self._entity_client.calculate_segment_closed_weeks(
+                    hotkey, segment.to_dict(), current_time_ms, final)
             except Exception as e:
                 logger.error(f"[BUCKET_HISTORY] could not calculate the closed weeks of {hotkey}: {e}")
                 continue
             if not isinstance(rows, list):
+                if final:
+                    logger.error(f"[BUCKET_HISTORY] {hotkey} is eliminated with closed weeks of {segment.dir_name} "
+                                 f"that could not be frozen: they are no longer paid")
                 continue
             self._closed_weeks_checked[hotkey] = week_start_ms
             if rows:
@@ -2154,32 +2158,20 @@ class ChallengePeriodManager(CacheController):
                 out.append(row)
         return out
 
-    def admin_drop_closed_weeks(self, hotkey: str, week_starts_ms: list[int] | None = None) -> Tuple[bool, str, list[int]]:
-        """Unfreeze closed payout weeks, given by their Monday 00:00 UTC (None: every one), so they
-        are computed again. Each frozen week resumes from the one before it, so every later frozen
-        week of the same segment goes too. The live segment's are frozen again on the next refresh;
-        a payout record already pinned keeps its rows until it is recomputed. Overrides stay.
-        Returns (success, message, the week starts dropped)."""
-        segments = [s for s in self._bucket_history.get_segments(hotkey) if s.reverted_ms is None]
-        if not segments:
-            return False, f"{hotkey} has no bucket segments", []
-        wanted = None if week_starts_ms is None else set(week_starts_ms)
-        dropped = []
-        for segment in segments:
-            rows = segment.closed_weeks or []
-            cut = next((i for i, row in enumerate(rows)
-                        if wanted is None or TimeUtil.ms_at_start_of_week(row['start_ms']) in wanted), None)
-            if cut is None:
-                continue
-            dropped += [row['start_ms'] for row in rows[cut:]]
-            segment.closed_weeks = rows[:cut] or None
-        if not dropped:
-            return False, f"{hotkey} has no frozen weeks matching {week_starts_ms}", []
-        self._closed_weeks_checked.pop(hotkey, None)
-        self._closed_weeks_attempt_ms.pop(hotkey, None)
-        self._bucket_history.save_to_disk([hotkey])
-        logger.warning(f"[BUCKET_HISTORY] {hotkey} closed payout weeks manually unfrozen: {dropped}")
-        return True, f"unfroze {len(dropped)} closed payout week rows of {hotkey}", dropped
+    def admin_drop_closed_weeks(self, hotkey: str) -> list[int]:
+        """Drop the frozen payout weeks of the bucket a reset starts over: the stint the hotkey is in,
+        or the one its elimination ended. Earlier segments keep their weeks and payout records, so
+        everything earned in prior buckets is still paid. Overrides stay. Returns the week starts dropped."""
+        segment = next((s for s in sorted(self._bucket_history.get_segments(hotkey), key=lambda s: s.start_ms, reverse=True)
+                        if s.reverted_ms is None and s.bucket != MinerBucket.ELIMINATED.value), None)
+        dropped = [row['start_ms'] for row in (segment.closed_weeks or [])] if segment else []
+        if dropped:
+            segment.closed_weeks = None
+            self._closed_weeks_checked.pop(hotkey, None)
+            self._closed_weeks_attempt_ms.pop(hotkey, None)
+            self._bucket_history.save_to_disk([hotkey])
+            logger.warning(f"[BUCKET_HISTORY] {hotkey} reset, frozen payout weeks dropped: {dropped}")
+        return dropped
 
     def admin_set_payout_override(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
                                   payout_usd: float | None = None, clear: bool = False, note: str | None = None,
@@ -2288,6 +2280,7 @@ class ChallengePeriodManager(CacheController):
             return False
 
         logger.warning(f"[CHALLENGE] syncing {len(new_eliminations)} eliminated miners: {new_eliminations}")
+        self._freeze_closed_weeks(new_eliminations, current_time_ms, final=True)
         with self._buckets_lock:
             for hotkey in new_eliminations:
                 self.miner_states[hotkey].add_bucket_entry(MinerBucket.ELIMINATED, current_time_ms)

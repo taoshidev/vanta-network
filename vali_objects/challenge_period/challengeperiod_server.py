@@ -220,8 +220,8 @@ class ChallengePeriodServer(RPCServerBase):
     def get_unrecorded_segment_payouts_rpc(self, payee: str) -> list[dict]:
         return self._manager.get_unrecorded_segment_payouts(payee)
 
-    def admin_drop_closed_weeks_rpc(self, hotkey: str, week_starts_ms: list[int] | None = None) -> Tuple[bool, str, list[int]]:
-        return self._manager.admin_drop_closed_weeks(hotkey, week_starts_ms)
+    def admin_drop_closed_weeks_rpc(self, hotkey: str) -> list[int]:
+        return self._manager.admin_drop_closed_weeks(hotkey)
 
     def admin_set_payout_override_rpc(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
                                       payout_usd: float | None = None, clear: bool = False,

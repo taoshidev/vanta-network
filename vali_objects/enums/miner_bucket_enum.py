@@ -254,11 +254,15 @@ class MinerBucket(Enum):
 
     def closes_positions_from(self, from_bucket: "MinerBucket") -> bool:
         """True when entering this bucket from from_bucket closes the open positions: every move into
-        or out of an earning bucket, so each earning bucket is only paid on what it trades itself.
+        or out of an earning bucket, so each earning bucket is only paid on what it trades itself,
+        and a regular miner's promotion out of the challenge period, which starts flat the same way.
         An elimination forfeits instead."""
-        return ((from_bucket.is_subaccount_earning or self.is_subaccount_earning)
-                and self != from_bucket
-                and self != MinerBucket.ELIMINATED)
+        if self in (from_bucket, MinerBucket.ELIMINATED):
+            return False
+        # A regular miner keeps its account, like the hop to PRO_FUNDED
+        if (from_bucket, self) == (MinerBucket.CHALLENGE, MinerBucket.MAINCOMP):
+            return True
+        return from_bucket.is_subaccount_earning or self.is_subaccount_earning
 
 
 # Retired bucket names, mapped to the bucket value they parse as. PRO_CHALLENGE_TRANSITION was a wind-down on

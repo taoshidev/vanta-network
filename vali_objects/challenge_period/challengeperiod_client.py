@@ -127,9 +127,9 @@ class ChallengePeriodClient(RPCClientBase):
         """The payee's closed earning segments without a payout record, with what a recompute would pin."""
         return self._server.get_unrecorded_segment_payouts_rpc(payee)
 
-    def admin_drop_closed_weeks(self, hotkey: str, week_starts_ms: list[int] | None = None) -> Tuple[bool, str, list[int]]:
-        """Unfreeze closed payout weeks (None: all of them). Returns (success, message, dropped week starts)."""
-        return self._server.admin_drop_closed_weeks_rpc(hotkey, week_starts_ms)
+    def admin_drop_closed_weeks(self, hotkey: str) -> list[int]:
+        """Drop the frozen payout weeks of the bucket a reset starts over. Returns the week starts dropped."""
+        return self._server.admin_drop_closed_weeks_rpc(hotkey)
 
     def admin_set_payout_override(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
                                   payout_usd: float | None = None, clear: bool = False,

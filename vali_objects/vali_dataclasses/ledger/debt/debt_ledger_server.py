@@ -11,7 +11,7 @@ Architecture:
 The server maintains self._manager and delegates all business logic to it.
 """
 import time
-from typing import Dict, List, Optional
+from typing import Dict, Optional
 
 from time_util.time_util import MS_IN_1_HOUR
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode

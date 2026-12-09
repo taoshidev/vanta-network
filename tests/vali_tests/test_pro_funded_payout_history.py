@@ -195,9 +195,9 @@ class Scenario:
 
     # ── Reading the payout ────────────────────────────────────────────────────
 
-    def payout(self, end_ms: int | None = None, start_ms: int = 0, instant_payouts: list | None = None) -> dict:
+    def payout(self, end_ms: int | None = None, start_ms: int = 0) -> dict:
         end_ms = self.now_ms if end_ms is None else end_ms
-        result = self.em._calculate_payout_for_hotkey(HK, start_ms, end_ms, instant_payouts)
+        result = self.em._calculate_payout_for_hotkey(HK, start_ms, end_ms)
         assert result is not None
         assert_no_double_payout_or_holes(result, self.cpm.get_bucket_segments(HK))
         return result
@@ -231,8 +231,8 @@ def assert_no_double_payout_or_holes(result: dict, segments: list[dict]) -> None
         assert sum(r['gross_payout'] for r in own) == pytest.approx(own[-1]['payout_hwm']), \
             f"gross payouts of {segment['bucket']} exceed its high water mark"
         owed = sum(r['gross_payout'] * r['payout_scale'] for r in own)
-        settled = sum(r['payout'] + r['promotion_held'] - r['promotion_released'] + r['deferred_forfeited']
-                      for r in own) + own[-1]['deferred_balance']
+        settled = sum(r['payout'] + r['promotion_held'] - r['promotion_released'] + r['elimination_forfeited']
+                      + r['deferred_forfeited'] for r in own) + own[-1]['deferred_balance']
         assert settled == pytest.approx(owed), f"escrow of {segment['bucket']} does not balance"
     held = sum(r['promotion_held'] for r in rows)
     assert held == pytest.approx(sum(r['promotion_released'] + r['promotion_forfeited'] for r in rows)
@@ -415,13 +415,18 @@ def test_a_loss_won_back_before_the_week_ends_holds_nothing(scenario):
 
 
 @pytest.mark.parametrize("scenario", [MinerBucket.SUBACCOUNT_FUNDED], indirect=True)
-def test_a_funded_payout_already_paid_instantly_is_not_held(scenario):
+def test_an_account_not_in_a_loss_when_the_promotion_week_closes_is_paid_the_week_in_full(scenario):
+    """The hold is decided when the week closes, as the weights are: a loss made afterwards holds nothing."""
     s = scenario
-    funded_then_challenge(s, 1_000.0, -2_000.0)
-    s.run_until(W(1, 0.5))
+    funded_then_challenge(s, 1_000.0, 0.0)
+    s.trade(W(1, 1), W(1, 2), -2_000.0)
+    s.run_until(W(2, 0.5))
 
-    result = s.payout(W(1), instant_payouts=[cut(W(0, 3), 1_000.0)])
-    assert (result['payout'], result['instant_paid_usd'], result['promotion_balance']) == (0.0, 1_000.0, 0.0)
+    table = _entity_view(s).payout_rows_for_payee("entity", W(1))
+    assert [r['payout'] for r in table['rows']] == [1_000.0, 0.0]
+    result = s.payout(W(2))
+    assert [r['payout'] for r in result['weekly_settlements']] == [1_000.0, 0.0, 0.0]
+    assert (result['promotion_balance'], result['promotion_forfeited']) == (0.0, 0.0)
 
 
 def test_a_pro_funded_loss_holds_the_challenge_payout_one_for_one(scenario):
@@ -444,14 +449,16 @@ def test_a_pro_funded_loss_holds_the_challenge_payout_one_for_one(scenario):
     assert [round(r['payout'], 6) for r in table['rows']] == [400.0, 0.0, 600.0]
 
 
-def test_a_hold_drops_out_with_an_elimination_and_is_owed_again_once_it_is_reverted(scenario):
+def test_a_hold_is_forfeited_by_an_elimination_and_owed_again_once_it_is_reverted(scenario):
     s = scenario
     s.trade(W(0, 1), W(0, 2), 5_000.0)
     s.promote(W(0, 3))
     s.trade(W(0, 4), W(0, 5), -600.0)
     s.eliminate(W(1, 2))
     s.run_until(W(2, 0.5))
-    assert s.payout(W(2))['weekly_settlements'] == []
+    result = s.payout(W(2))
+    assert [r['payout'] for r in result['weekly_settlements']] == [400.0, 0.0]
+    assert result['promotion_forfeited'] == 600.0
 
     s.revert(W(2, 1))
     s.trade(W(2, 2), W(2, 3), 600.0)
@@ -459,6 +466,34 @@ def test_a_hold_drops_out_with_an_elimination_and_is_owed_again_once_it_is_rever
     result = s.payout(W(3))
     assert [round(r['payout'], 6) for r in result['weekly_settlements']] == [400.0, 0.0, 0.0, 600.0]
     assert (result['promotion_balance'], result['promotion_forfeited']) == (0.0, 0.0)
+
+
+@pytest.mark.parametrize("scenario", [MinerBucket.SUBACCOUNT_FUNDED], indirect=True)
+def test_an_elimination_in_the_promotion_week_forfeits_what_the_prior_bucket_earned_in_it(scenario):
+    """The week never reached its payout, so nothing of it is paid, whichever bucket earned it; the week before
+    is. Reinstating the account owes the week again, less the loss the account closed the week on."""
+    s = scenario
+    s.trade(W(0, 1), W(0, 2), 500.0)
+    s.run_until(W(1, 0.5))
+    s.trade(W(1, 1), W(1, 2), 1_000.0)
+    s.run_until(W(1, 4))
+    assert s.cpm.admin_set_bucket(HK, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, W(1, 4))[0]
+    s.trade(W(1, 5), W(1, 5.5), -2_000.0)
+    s.eliminate(W(1, 6))
+    s.run_until(W(2, 0.5))
+
+    result = s.payout(W(2))
+    assert [(r['bucket'], r['payout']) for r in result['weekly_settlements']] == [
+        ("SUBACCOUNT_FUNDED", 500.0), ("SUBACCOUNT_FUNDED", 0.0)]
+    assert result['elimination_forfeited'] == pytest.approx(1_000.0)
+    table = _entity_view(s, status="eliminated").payout_rows_for_payee("entity", W(2))
+    assert [r['payout'] for r in table['rows']] == [500.0, 0.0]
+
+    s.revert(W(2, 1))
+    s.run_until(W(3, 0.5))
+    result = s.payout(W(3))
+    assert round(sum(r['payout'] for r in result['weekly_settlements']), 6) == 1_100.0   # 500 + 1,000 - 400 held
+    assert (result['elimination_forfeited'], result['promotion_balance']) == (0.0, pytest.approx(400.0))
 
 
 # ── Soft breaches ─────────────────────────────────────────────────────────────
@@ -565,9 +600,9 @@ def test_a_breach_latched_in_the_challenge_never_withholds_pro_funded(scenario):
 
 # ── Elimination and its revert ────────────────────────────────────────────────
 
-def test_nothing_accrues_while_eliminated(scenario):
-    """An eliminated subaccount is paid nothing, for any week, by the endpoint or the weights. Its
-    frozen weeks are kept for a revert."""
+def test_an_elimination_keeps_the_closed_weeks_and_forfeits_its_own(scenario):
+    """The weeks closed before the elimination stay owed, by the endpoint and the weights alike;
+    the week it happened in is paid nothing."""
     s = scenario
     pro_funded_from_week_1(s)
     s.trade(W(1, 1), W(1, 2), 500.0)
@@ -577,10 +612,9 @@ def test_nothing_accrues_while_eliminated(scenario):
     frozen = list(s.segment(MinerBucket.PRO_FUNDED, W(1)).closed_weeks)
 
     s.run_until(W(6, 0.5))
-    for end_ms in (W(1), W(3), W(6)):
-        result = s.payout(end_ms)
-        assert (result['weekly_settlements'], result['payout']) == ([], 0)
-    assert _entity_view(s).payout_rows_for_payee("entity", W(6))['rows'] == []
+    for end_ms, paid in ((W(1), [200.0]), (W(3), [200.0, 500.0]), (W(6), [200.0, 500.0])):
+        assert [r['payout'] for r in s.payout(end_ms)['weekly_settlements']] == paid
+    assert [r['payout'] for r in _entity_view(s).payout_rows_for_payee("entity", W(6))['rows']] == [200.0, 500.0]
     assert s.segment(MinerBucket.PRO_FUNDED, W(1)).closed_weeks == frozen
     assert s.segment(MinerBucket.PRO_FUNDED, W(1)).payout_record is None
 
@@ -708,114 +742,27 @@ def test_a_reverted_pro_challenge_funded_elimination_resumes_its_segment(scenari
     assert [r['payout'] for r in s.payout(W(3))['weekly_settlements']] == [200.0, 100.0, 20.0]
 
 
-# ── Instant payouts: a cut splits the week, and what it paid is not owed again ────
-
-def cut(at_ms: int, paid_usd: float) -> dict:
-    return {'cut_ms': at_ms, 'payout_usd': paid_usd}
-
-
-def test_no_instant_payouts_leave_the_payout_unchanged(scenario):
-    s = scenario
-    pro_funded_from_week_1(s)
-    s.trade(W(1, 1), W(1, 2), 500.0)
-    s.run_until(W(2, 0.5))
-
-    result = s.payout(W(2))
-    assert s.payout(W(2), instant_payouts=[]) == result
-    assert result['instant_paid_usd'] == 0.0
-    assert all(r['instant_paid'] == 0.0 for r in result['weekly_settlements'])
-
-
-def test_an_instant_payout_splits_its_week_and_only_the_rest_is_still_owed(scenario):
-    s = scenario
-    pro_funded_from_week_1(s)
-    s.trade(W(1, 1), W(1, 2), 500.0)
-    s.trade(W(1, 4), W(1, 5), 300.0)
-    s.run_until(W(2, 0.5))
-    without = s.payout(W(2), start_ms=W(1))
-
-    result = s.payout(W(2), start_ms=W(1), instant_payouts=[cut(W(1, 3), 500.0)])
-    assert spans(result)[1:] == [("PRO_FUNDED", (1, 0), (1, 3), 500.0), ("PRO_FUNDED", (1, 3), (2, 0), 300.0)]
-    assert [r['instant_paid'] for r in result['weekly_settlements'][1:]] == [500.0, 0.0]
-    assert (result['payout'], result['instant_paid_usd']) == (300.0, 500.0)
-    assert result['payout'] + result['instant_paid_usd'] == pytest.approx(without['payout'])
-    # The challenge week before the cut's week is left to the weekly payout
-    assert s.payout(W(2), instant_payouts=[cut(W(1, 3), 500.0)])['instant_paid_usd'] == 500.0
-
-
-def test_a_loss_after_an_instant_payout_is_won_back_before_anything_more_is_paid(scenario):
-    """Paid 500 at the cut, then down 200 and up 300: only the 100 above the cut is owed. Without
-    the split the week would close its high water mark at 300 and pay the 200 recovery twice."""
-    s = scenario
-    pro_funded_from_week_1(s)
-    s.trade(W(1, 1), W(1, 2), 500.0)
-    s.trade(W(1, 4), W(1, 5), -200.0)
-    s.trade(W(2, 1), W(2, 2), 300.0)
-    s.run_until(W(3, 0.5))
-
-    result = s.payout(W(3), start_ms=W(1), instant_payouts=[cut(W(1, 3), 500.0)])
-    assert [r['payout'] for r in result['weekly_settlements'][1:]] == [500.0, 0.0, 100.0]
-    assert (result['payout'], result['instant_paid_usd']) == (100.0, 500.0)
-
-
-def test_a_breach_after_an_instant_payout_only_withholds_what_was_made_after_it(scenario):
-    s = scenario
-    pro_funded_from_week_1(s)
-    s.trade(W(1, 1), W(1, 2), 500.0)
-    s.trade(W(1, 3.5), W(1, 4), 300.0)
-    s.run_until(W(3, 0.5), breach_days=(W(1, 5),))
-
-    result = s.payout(W(3), start_ms=W(1), instant_payouts=[cut(W(1, 3), 500.0)])
-    paid, after_cut, week_2 = result['weekly_settlements'][1:]
-    assert (paid['payout'], paid['weekly_penalty'], paid['deferred']) == (500.0, 1.0, 0.0)
-    assert (after_cut['payout'], after_cut['deferred'], after_cut['deferred_balance']) == (0.0, 300.0, 300.0)
-    assert (week_2['payout'], week_2['deferred_released']) == (300.0, 300.0)
-    assert (result['payout'], result['instant_paid_usd']) == (300.0, 500.0)
-
-
-def test_two_instant_payouts_in_one_week(scenario):
-    s = scenario
-    pro_funded_from_week_1(s)
-    s.trade(W(1, 1), W(1, 1.5), 200.0)
-    s.trade(W(1, 2.5), W(1, 3), 300.0)
-    s.trade(W(1, 5), W(1, 6), 100.0)
-    s.run_until(W(2, 0.5))
-
-    result = s.payout(W(2), start_ms=W(1), instant_payouts=[cut(W(1, 4), 300.0), cut(W(1, 2), 200.0)])
-    assert spans(result)[1:] == [
-        ("PRO_FUNDED", (1, 0), (1, 2), 200.0),
-        ("PRO_FUNDED", (1, 2), (1, 4), 300.0),
-        ("PRO_FUNDED", (1, 4), (2, 0), 100.0),
-    ]
-    assert (result['payout'], result['instant_paid_usd']) == (100.0, 500.0)
-
-
-def test_an_instant_payout_before_a_promotion_is_netted_from_the_payout_record(scenario):
-    """The record is pinned without the cut, so the amount the instant payout paid is taken off
-    the record's week instead."""
-    s = scenario
-    s.trade(W(0, 1), W(0, 2), 1_000.0)
-    s.trade(W(0, 4), W(0, 5), 500.0)
-    s.promote(W(0, 6))
-    s.run_until(W(1, 0.5))
-
-    result = s.payout(W(1), instant_payouts=[cut(W(0, 3), 200.0)])
-    record_row = result['weekly_settlements'][0]
-    assert (record_row['payout_record'], record_row['payout'], record_row['instant_paid']) == (True, 300.0, 200.0)
-    assert (result['payout'], result['instant_paid_usd']) == (100.0, 200.0)
-
-
-
 # ── The payout table the weights read ─────────────────────────────────────────
 
-def _entity_view(s: Scenario, collateral=(1.0, 1.0)):
+def _entity_view(s: Scenario, collateral=(1.0, 1.0), reg_fee_theta: float = 1.0, status: str = "active"):
     """The scenario's EntityManager answering for an entity holding HK, with a live collateral factor."""
     em = s.em
-    em.get_entity_data = lambda hk: (SimpleNamespace(subaccounts={1: SimpleNamespace(synthetic_hotkey=HK)})
+    subaccount = SimpleNamespace(synthetic_hotkey=HK, reg_fee_theta=reg_fee_theta, status=status)
+    em.get_entity_data = lambda hk: (SimpleNamespace(subaccounts={1: subaccount})
                                      if hk == "entity" else SimpleNamespace(subaccounts={1: {'id': 1}}))
     em._entity_collateral_client = SimpleNamespace(compute_entity_required_collateral=lambda _hk: collateral[1],
                                                    get_cached_collateral=lambda _hk: collateral[0])
     return em
+
+
+@pytest.mark.parametrize("subaccount", [{"reg_fee_theta": 0.0}, {"status": "unknown"}])
+def test_an_exempt_or_inactive_subaccount_earns_the_entity_no_weight(scenario, subaccount):
+    s = scenario
+    pro_funded_from_week_1(s)
+    s.run_until(W(2, 0.5))
+
+    table = _entity_view(s, **subaccount).payout_rows_for_payee("entity", W(2))
+    assert (table['rows'], table['first_earning_week_ms']) == ([], None)
 
 
 def test_the_payout_table_holds_the_weeks_the_endpoint_pays(scenario):

@@ -823,7 +823,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     BUCKET_STATISTICS_SECTIONS = ("summary", "positions", "snapshots", "stats")
 
     def get_bucket_statistics(self, minerid):
-        """A miner's statistics per bucket stint, oldest first. Requires tier 100 API access.
+        """A miner's statistics per bucket stint, oldest first. A one-hotkey read (_authorize_hotkey_read):
+        a tier 100 API key (an entity's key reads only its own entity and subaccounts), or the
+        hotkey's or its entity's signature.
 
         Query params:
             bucket: only segments of this bucket
@@ -831,11 +833,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             include: comma list of summary, positions, snapshots, stats (default summary)
             limit: keep the last N snapshot and stats rows (default and cap as /account-snapshots)
         """
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-        if not self.can_access_tier(api_key, 100):
-            return jsonify({'error': 'Your API key does not have access to tier 100 data'}), 403
+        access_error, _ = self._authorize_hotkey_read(minerid, 100)
+        if access_error is not None:
+            return access_error
         if not self._challenge_period_client:
             return jsonify({'error': 'Challenge period data not available'}), 503
 
@@ -2158,8 +2158,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def reset_hotkey(self, hotkey: str):
         """
-        Admin reset of a miner: deletes all positions, wipes perf/debt ledgers, removes
-        any active elimination, and optionally updates the account size. account_size is
+        Admin reset of a miner: deletes all positions, wipes perf/debt ledgers, drops the payout
+        weeks frozen in the bucket it is reset in (everything earned in earlier buckets is still
+        paid), removes any active elimination, and
+        optionally updates the account size. account_size is
         only accepted for entity subaccounts, where it is mirrored into the EntityManager's
         SubaccountInfo (not just the MinerAccount record); regular miner account sizes are
         derived from actual on-chain collateral and cannot be set here.
@@ -2168,9 +2170,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Optional JSON body:
           account_size: float -- USD account size (subaccounts only)
           move_to_funded: bool -- move a SUBACCOUNT_CHALLENGE miner to SUBACCOUNT_FUNDED (default false)
-          recompute_weeks: list[int] | "all" -- closed payout weeks (Monday 00:00 UTC ms) to unfreeze
-                           so they are computed again, each with every later frozen week of its
-                           segment. Without it the frozen weeks are kept as they were paid.
 
         Example:
         curl -X POST http://localhost:48888/admin/reset/<hotkey> \\
@@ -2191,17 +2190,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             move_to_funded = False
         elif not isinstance(move_to_funded, bool):
             return jsonify({'error': f'move_to_funded must be a boolean, got "{move_to_funded}"'}), 400
-        recompute_weeks = data.get('recompute_weeks')
-        if recompute_weeks == 'all':
-            recompute_weeks = None
-            drop_closed_weeks = True
-        elif recompute_weeks is None:
-            drop_closed_weeks = False
-        elif (isinstance(recompute_weeks, list) and recompute_weeks
-              and all(isinstance(week, int) and not isinstance(week, bool) for week in recompute_weeks)):
-            drop_closed_weeks = True
-        else:
-            return jsonify({'error': 'recompute_weeks must be "all" or a non-empty list of integer week starts'}), 400
         is_subaccount = is_synthetic_hotkey(hotkey)
         if account_size is not None:
             try:
@@ -2244,6 +2232,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             result = self._position_client.wipe_hotkey(hotkey, wipe_positions=True)
             self._perf_ledger_client.wipe_miners_perf_ledgers([hotkey], wipe_frozen=True)
             self._debt_ledger_client.delete_debt_ledger(hotkey)
+            # The bucket starts over, so its frozen weeks are no longer paid; earlier buckets' are
+            result['dropped_payout_weeks'] = self._challenge_period_client.admin_drop_closed_weeks(hotkey)
             self._elimination_client.remove_elimination(hotkey)
             self._challenge_period_client.revert_elimination(hotkey, resume_segment=False)
             if not is_subaccount:
@@ -2272,12 +2262,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 if not success:
                     return jsonify({'error': f'Reset succeeded but failed to update account size for {hotkey}: {message}'}), 500
                 result['account_size'] = account_size
-
-            if drop_closed_weeks:
-                success, message, dropped = self._challenge_period_client.admin_drop_closed_weeks(hotkey, recompute_weeks)
-                if not success:
-                    return jsonify({'error': f'Reset succeeded but no closed weeks were unfrozen: {message}'}), 400
-                result['recomputed_weeks'] = dropped
 
             return jsonify({'status': 'success', **result})
         except Exception as e:
@@ -2386,7 +2370,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def _override_weeks(self, hotkey: str) -> list:
         """Every closed segment-week of hotkey with its computed, override and effective payout, and the
-        escrow it holds, released and had paid by instant payouts."""
+        escrow it holds and released."""
         if not getattr(self, '_entity_client', None):
             return []
         try:
@@ -2399,8 +2383,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             key = (row.get('segment_start_ms'), TimeUtil.ms_at_start_of_week(row['start_ms']))
             week = weeks.setdefault(key, {'segment_start_ms': key[0], 'week_start_ms': key[1], 'bucket': row.get('bucket'),
                                           'computed': 0.0, 'override': None, 'effective': 0.0, 'deferred': 0.0,
-                                          'deferred_released': 0.0, 'instant_paid': 0.0})
-            for field in ('computed', 'effective', 'deferred', 'deferred_released', 'instant_paid'):
+                                          'deferred_released': 0.0})
+            for field in ('computed', 'effective', 'deferred', 'deferred_released'):
                 week[field] += row.get(field) or 0.0
             if row.get('override') is not None:
                 week['override'] = row['override']
@@ -2412,12 +2396,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         what is still unpaid, with the weekly target the weights work from (DebtBasedScoring.payout_table_target).
         payee is an entity hotkey or a standard miner's hotkey. Requires tier 500 access.
 
-        Query params:
-          compare=true: also return the target from the entity's aggregated debt ledger (the method the
-                        weights used before the payout table), for the dry run of the switch
-
         Example:
-        curl "http://localhost:48888/admin/payout-balance/<payee>?compare=true" -H "Authorization: Bearer YOUR_API_KEY"
+        curl "http://localhost:48888/admin/payout-balance/<payee>" -H "Authorization: Bearer YOUR_API_KEY"
         """
         api_key = self._get_api_key_safe()
         if not self.is_valid_api_key(api_key):
@@ -2427,7 +2407,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if not self._entity_client or not self._debt_ledger_client:
             return jsonify({'error': 'Payout data not available'}), 503
 
-        compare = request.args.get('compare', '').lower() == 'true'
         try:
             from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
             through_ms = TimeUtil.ms_at_start_of_week(TimeUtil.now_in_millis())
@@ -2436,10 +2415,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             emissions_checkpoints = emissions.checkpoints if emissions else []
             result = DebtBasedScoring.payout_table_target(table, emissions_checkpoints, through_ms)
             body = {'status': 'success', 'payee': payee, **result, 'unsettled_hotkeys': table.get('missing', [])}
-            if compare:
-                ledger = self._debt_ledger_client.get_ledger(payee)
-                body['debt_ledger_method'] = DebtBasedScoring.entity_checkpoint_target(
-                    ledger.checkpoints if ledger else [], emissions_checkpoints, through_ms)
             return self._jsonify_with_custom_encoder(body)
         except Exception as e:
             logger.error(f"Error reading the payout balance of {payee}: {e}")
