@@ -370,7 +370,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/development/order", methods=["POST"])(self.process_development_order)
 
         # Account management endpoints
-        self.app.route("/miner-account/rebuild/<hotkey>", methods=["POST"])(self.rebuild_miner_account)
+        # Under /admin so the audit log records every call
+        self.app.route("/admin/rebuild-account/<hotkey>", methods=["POST"])(self.rebuild_miner_account)
         self.app.route("/wipe/<hotkey>", methods=["POST"])(self.wipe_hotkey)
         self.app.route("/admin/<hotkey>/positions/<position_uuid>", methods=["DELETE"])(self.delete_position)
         self.app.route("/admin/<hotkey>/positions/<position_uuid>", methods=["PATCH"])(self.patch_position)
@@ -1988,20 +1989,20 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Supports preview mode (default) which computes the rebuilt state without persisting,
         and an optional open_ms_after filter to only include positions opened after a timestamp.
 
-        Requires tier 200 access.
+        Requires tier 500 access, preview included: it rewrites (or discloses) any miner's account
+        state, and tier 200 is the tier every registered entity holds.
 
         Example:
-        curl -X POST http://localhost:48888/miner-account/rebuild/<hotkey> \\
+        curl -X POST http://localhost:48888/admin/rebuild-account/<hotkey> \\
           -H "Authorization: Bearer YOUR_API_KEY" \\
           -H "Content-Type: application/json" \\
           -d '{"open_ms_after": 1700000000000, "preview": true}'
         """
-        # Auth check - tier 200 required
         api_key = self._get_api_key_safe()
         if not self.is_valid_api_key(api_key):
             return jsonify({'error': 'Unauthorized access'}), 401
-        if not self.can_access_tier(api_key, 200):
-            return jsonify({'error': 'Rebuild endpoint requires tier 200 access'}), 403
+        if not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+            return jsonify({'error': 'Rebuild endpoint requires tier 500 access'}), 403
 
         try:
             # Parse request body
@@ -2903,8 +2904,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "account_size": 25000,
             "asset_class": "crypto",
             "intraday_drawdown_threshold": 0.03,
+            "nonce": "3f9c1e...",
+            "timestamp": 1749234567890,
             "signature": "0x..."
           }'
+
+        nonce and timestamp (ms) are required and signed, and make the request single use within a
+        5 minute window (NonceManager): each accepted create charges the registration fee, so a captured
+        request must not replay. collateral_exempt is refused: the only credential here is the entity's
+        own signature, so it would be the entity waiving its own fee. Exempt subaccounts are created
+        through the entity client on the validator host.
 
         intraday_drawdown_threshold is optional: one of ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES,
         applied in every bucket but PRO_FUNDED. Omitted keeps each bucket's default. Instant Funded
@@ -2929,6 +2938,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "asset_class": "hl_all",
             "hl_address": "0x1234...abcd",
             "payout_address": "0xAbCd...1234",
+            "nonce": "3f9c1e...",
+            "timestamp": 1749234567890,
             "signature": "0x..."
           }'
         """
@@ -2962,7 +2973,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             is_hl = 'hl_address' in data
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'account_size', 'asset_class', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'account_size', 'asset_class',
+                               'nonce', 'timestamp', 'signature']
             if is_hl:
                 required_fields.append('hl_address')
             missing_fields = [field for field in required_fields if field not in data]
@@ -2973,7 +2985,15 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             entity_hotkey = data['entity_hotkey']
             account_size = data['account_size']
             asset_class = data['asset_class']
-            collateral_exempt = data.get('collateral_exempt')
+            nonce = data['nonce']
+            timestamp = data['timestamp']
+            # 'admin' is the flag's legacy name
+            if data.get('collateral_exempt') or data.get('admin'):
+                return jsonify({'error': 'collateral_exempt is not accepted on this endpoint'}), 403
+            if not isinstance(nonce, str) or not nonce:
+                return jsonify({'error': 'nonce must be a non-empty string'}), 400
+            if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+                return jsonify({'error': 'timestamp must be an integer in milliseconds'}), 400
             drawdown_criteria = data.get('drawdown_criteria', 'trailing')
             # Standard leverage tier 1 to 3; EntityManager applies the default when omitted
             leverage_tier = data.get('leverage_tier')
@@ -2991,9 +3011,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if client_ref is not None:
                 if not isinstance(client_ref, str) or not re.match(r'^[A-Za-z0-9_.:-]{1,64}\Z', client_ref):
                     return jsonify({'error': 'client_ref must be 1-64 chars of [A-Za-z0-9_.:-]'}), 400
-
-            if collateral_exempt is not None and not isinstance(collateral_exempt, bool):
-                return jsonify({'error': 'collateral_exempt must be a boolean'}), 400
 
             if leverage_tier is not None:
                 if is_hl:
@@ -3053,9 +3070,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "asset_class": asset_class,
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "nonce": nonce,
+                "timestamp": timestamp,
             }
-            if collateral_exempt:
-                sig_dict["collateral_exempt"] = collateral_exempt
             if is_hl:
                 sig_dict["hl_address"] = hl_address
                 if payout_address is not None:
@@ -3072,8 +3089,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Subaccount creation unauthorized'}), 401
 
-            collateral_exempt = bool(collateral_exempt)
-
             # Verify coldkey-hotkey ownership using subtensor
             t0 = time.time()
             owns_hotkey = self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey)
@@ -3081,18 +3096,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not owns_hotkey:
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
 
+            # Consume the nonce only after the signature and ownership checks pass
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}", nonce=nonce, timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': nonce_error}), 401
+
             # Create subaccount via RPC
             t0 = time.time()
             if is_hl:
                 success, subaccount_info, message = self._entity_client.create_hl_subaccount(
-                    entity_hotkey, account_size, hl_address, asset_class=asset_class, collateral_exempt=collateral_exempt,
+                    entity_hotkey, account_size, hl_address, asset_class=asset_class,
                     payout_address=payout_address, client_ref=client_ref,
                     intraday_drawdown_threshold=intraday_drawdown_threshold, bucket=bucket,
                     eod_hwm_threshold=eod_hwm_threshold,
                 )
             else:
                 success, subaccount_info, message = self._entity_client.create_subaccount(
-                    entity_hotkey, account_size, asset_class, collateral_exempt=collateral_exempt,
+                    entity_hotkey, account_size, asset_class,
                     drawdown_criteria=drawdown_criteria, leverage_tier=leverage_tier,
                     client_ref=client_ref, intraday_drawdown_threshold=intraday_drawdown_threshold,
                     bucket=bucket, pro_account_size=pro_account_size, eod_hwm_threshold=eod_hwm_threshold,
@@ -3465,7 +3487,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def eliminate_subaccount(self):
         """
-        Eliminate a subaccount.
+        Eliminate a subaccount. An entity's API key (issued under its hotkey by /request-api-key)
+        eliminates only that entity's subaccounts; an admin key (tier 500) any entity's.
 
         Example:
         curl -X POST http://localhost:48888/entity/subaccount/eliminate \\
@@ -3510,6 +3533,18 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 subaccount_id = int(subaccount_id)
             except (ValueError, TypeError):
                 return jsonify({'error': 'subaccount_id must be an integer'}), 400
+
+            # A JSON null passes the presence check, and must never equal a key with no alias
+            if not isinstance(entity_hotkey, str) or not entity_hotkey.strip():
+                return jsonify({'error': 'entity_hotkey must be a non-empty string'}), 400
+
+            # Every registered entity holds a tier 200 key, so the tier alone does not prove ownership:
+            # the key must be the target entity's own, or an admin's
+            if (self.api_key_to_alias.get(api_key) != entity_hotkey
+                    and not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER)):
+                logger.warning(f"Rejected eliminate of {entity_hotkey}_{subaccount_id} by the key of "
+                               f"{self.api_key_to_alias.get(api_key)}")
+                return jsonify({'error': 'This API key may only eliminate its own entity\'s subaccounts'}), 403
 
             # Eliminate subaccount via RPC
             success, message = self._entity_client.eliminate_subaccount(

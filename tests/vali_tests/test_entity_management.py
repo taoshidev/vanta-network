@@ -1830,6 +1830,66 @@ class TestAdminEliminateSubaccount(unittest.TestCase):
         server._elimination_client.append_elimination_row.assert_called_once()
 
 
+class TestEntityEndpointAuthorization(unittest.TestCase):
+    """What a tier 200 key, which every registered entity holds, may do on the validator's write endpoints."""
+
+    KEYS = {"key-a": ("entity_alpha", 200), "key-b": ("entity_beta", 200),
+            "key-ops": ("ops-reader", 200), "key-unmapped": (None, 200), "key-admin": ("taoshi-admin", 500)}
+
+    def setUp(self):
+        from unittest.mock import MagicMock
+        from flask import Flask
+        from vanta_api.validator_rest_server import ValidatorRestServer
+
+        server = object.__new__(ValidatorRestServer)
+        server.api_key_to_alias = {key: alias for key, (alias, _) in self.KEYS.items() if alias}
+        server.is_valid_api_key = lambda key: key in self.KEYS
+        server.can_access_tier = lambda key, tier: self.KEYS[key][1] >= tier
+        for client in ("_entity_client", "_miner_account_client", "_position_client"):
+            setattr(server, client, MagicMock())
+        server._entity_client.eliminate_subaccount.return_value = (True, "eliminated")
+        server._miner_account_client.get_account.return_value = None
+        app = Flask(__name__)
+        app.route("/entity/subaccount/eliminate", methods=["POST"])(server.eliminate_subaccount)
+        app.route("/admin/rebuild-account/<hotkey>", methods=["POST"])(server.rebuild_miner_account)
+        self.server, self.client = server, app.test_client()
+
+    def _eliminate(self, key, entity_hotkey="entity_alpha"):
+        return self.client.post("/entity/subaccount/eliminate", headers={"Authorization": f"Bearer {key}"},
+                                json={"entity_hotkey": entity_hotkey, "subaccount_id": 0})
+
+    def test_an_entity_eliminates_its_own_subaccount(self):
+        self.assertEqual(self._eliminate("key-a").status_code, 200)
+        self.server._entity_client.eliminate_subaccount.assert_called_once_with(
+            entity_hotkey="entity_alpha", subaccount_id=0, reason="manual_elimination")
+
+    def test_an_admin_eliminates_any_subaccount(self):
+        self.assertEqual(self._eliminate("key-admin").status_code, 200)
+
+    def test_no_other_tier_200_key_eliminates_it(self):
+        """Another entity's key, an operator's read key and a key with no alias are all refused."""
+        for key in ("key-b", "key-ops", "key-unmapped"):
+            self.assertEqual(self._eliminate(key).status_code, 403, key)
+        self.server._entity_client.eliminate_subaccount.assert_not_called()
+
+    def test_a_null_entity_hotkey_never_matches_a_key_without_an_alias(self):
+        self.assertEqual(self._eliminate("key-unmapped", entity_hotkey=None).status_code, 400)
+        self.server._entity_client.eliminate_subaccount.assert_not_called()
+
+    def test_rebuilding_an_account_is_admin_only(self):
+        for body in ({}, {"preview": True}, {"preview": False}):
+            resp = self.client.post("/admin/rebuild-account/some_miner", headers={"Authorization": "Bearer key-a"},
+                                    json=body)
+            self.assertEqual(resp.status_code, 403)
+        self.server._miner_account_client.get_account.assert_not_called()
+        self.server._miner_account_client.rebuild_account_state_from_positions.assert_not_called()
+
+        # 404 from the mocked account lookup: the admin key got past the gate
+        resp = self.client.post("/admin/rebuild-account/some_miner", headers={"Authorization": "Bearer key-admin"},
+                                json={})
+        self.assertEqual(resp.status_code, 404)
+
+
 class TestSubaccountPayout(unittest.TestCase):
     """The payout calculation on a bare EntityManager, with mocked RPC clients."""
 

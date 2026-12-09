@@ -1,6 +1,8 @@
 """`vanta entity`: Entity management commands."""
 import getpass
 import json
+import secrets
+from datetime import datetime, timezone
 from typing import Annotated, Optional
 
 import typer
@@ -15,6 +17,21 @@ from vanta_cli.src.utils.console import console
 
 app = typer.Typer(no_args_is_help=True, help="Vanta Network - Entity management commands", epilog=EPILOG,
                   pretty_exceptions_show_locals=False)
+
+
+def creation_request(coldkey, hotkey_ss58: str, account_size: float, asset_class: str) -> dict:
+    """The signed request the validator verifies; its nonce and timestamp make it single use."""
+    subaccount_data = {
+        "entity_coldkey": coldkey.ss58_address,
+        "entity_hotkey": hotkey_ss58,
+        "account_size": account_size,
+        "asset_class": asset_class,
+        "nonce": secrets.token_urlsafe(),
+        "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+    }
+    message = json.dumps(subaccount_data, sort_keys=True)
+    signature = coldkey.sign(message.encode('utf-8')).hex()
+    return {**subaccount_data, "signature": signature}
 
 
 @app.command("register", rich_help_panel="Entity Management")
@@ -255,27 +272,7 @@ def create_subaccount(
     # Step 7: Prepare and sign subaccount creation request
     console.print("\n[cyan]Signing subaccount creation request...[/cyan]")
 
-    subaccount_data = {
-        "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address,
-        "account_size": account_size,
-        "asset_class": asset_class
-    }
-
-    # Create message to sign (sorted JSON)
-    message = json.dumps(subaccount_data, sort_keys=True)
-
-    # Sign the message with coldkey
-    signature = coldkey.sign(message.encode('utf-8')).hex()
-
-    # Prepare payload
-    payload = {
-        "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey.ss58_address,
-        "account_size": account_size,
-        "asset_class": asset_class,
-        "signature": signature
-    }
+    payload = creation_request(coldkey, hotkey.ss58_address, account_size, asset_class)
 
     # Step 8: Send subaccount creation request
     console.print("\n[cyan]Sending subaccount creation request...[/cyan]")

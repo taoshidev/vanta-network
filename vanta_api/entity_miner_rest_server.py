@@ -1048,8 +1048,7 @@ class EntityMinerRestServer(MinerRestServer):
             "intraday_drawdown_threshold": 0.03 | 0.05,     // Optional, SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES; omitted keeps bucket defaults; only 0.03 for Instant Funded
             "bucket": str,                                   // Optional, SUBACCOUNT_CREATION_BUCKETS; default SUBACCOUNT_CHALLENGE
             "pro_account_size": float,                       // Required for pro buckets only
-            "eod_hwm_threshold": 0.05 | 0.08,                // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; Instant Funded (SUBACCOUNT_FUNDED, PRO_CHALLENGE_FROM_STANDARD) only
-            "collateral_exempt": bool                        // Optional, default false
+            "eod_hwm_threshold": 0.05 | 0.08                 // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; Instant Funded (SUBACCOUNT_FUNDED, PRO_CHALLENGE_FROM_STANDARD) only
         }
 
         Request body (JSON) — HL-linked:
@@ -1059,9 +1058,10 @@ class EntityMinerRestServer(MinerRestServer):
             "payout_address": "0x...", // Optional, EVM address for USDC payouts
             "intraday_drawdown_threshold": 0.03 | 0.05,  // Optional, SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES; omitted keeps bucket defaults
             "bucket": "SUBACCOUNT_CHALLENGE" | "SUBACCOUNT_FUNDED",  // Optional, HL_SUBACCOUNT_CREATION_BUCKETS
-            "eod_hwm_threshold": 0.05 | 0.08,  // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; SUBACCOUNT_FUNDED (Instant Funded) only
-            "collateral_exempt": bool  // Optional, default false
+            "eod_hwm_threshold": 0.05 | 0.08   // Optional, SUBACCOUNT_EOD_DRAWDOWN_VALUES; SUBACCOUNT_FUNDED (Instant Funded) only
         }
+
+        collateral_exempt is refused (403), here and on the validator.
         """
         import requests as http_requests
         start_time = time.time()
@@ -1119,10 +1119,10 @@ class EntityMinerRestServer(MinerRestServer):
                         'message': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'
                     }), 400
 
-            raw = request_data.get("collateral_exempt", request_data.get("admin", False))
-            if not isinstance(raw, bool):
-                return jsonify({'status': 'error', 'message': 'collateral_exempt must be a boolean'}), 400
-            collateral_exempt = raw
+            # The validator refuses the fee waiver too; 'admin' is the flag's legacy name
+            if request_data.get("collateral_exempt") or request_data.get("admin"):
+                return jsonify({'status': 'error',
+                                'message': 'collateral_exempt is not accepted on this endpoint'}), 403
 
             # Optional idempotency key forwarded to the validator. Validated
             # here so a malformed value fails fast; forwarded in the payload
@@ -1200,14 +1200,15 @@ class EntityMinerRestServer(MinerRestServer):
 
         # 4. Sign message
         try:
+            # nonce + timestamp are signed and make the request single use on the validator
             message_dict = {
                 "account_size": account_size,
                 "asset_class": asset_class,
                 "entity_coldkey": self._coldkey.ss58_address,
                 "entity_hotkey": self._hotkey.ss58_address,
+                "nonce": uuid.uuid4().hex,
+                "timestamp": int(time.time() * 1000),
             }
-            if collateral_exempt:
-                message_dict["collateral_exempt"] = collateral_exempt
             if is_hl:
                 message_dict["hl_address"] = hl_address
                 if payout_address is not None:
@@ -1231,11 +1232,11 @@ class EntityMinerRestServer(MinerRestServer):
                 "account_size": account_size,
                 "asset_class": asset_class,
                 "drawdown_criteria": drawdown_criteria,
+                "nonce": message_dict["nonce"],
+                "timestamp": message_dict["timestamp"],
                 "signature": signature,
                 "version": "2.2.1"
             }
-            if collateral_exempt:
-                payload["collateral_exempt"] = collateral_exempt
             if leverage_tier is not None:
                 payload["leverage_tier"] = leverage_tier
             # Sent exactly as signed in message_dict above

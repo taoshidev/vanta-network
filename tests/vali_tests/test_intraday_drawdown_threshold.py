@@ -5,6 +5,8 @@ PRO_FUNDED, which always runs the pro defaults. A subaccount that chooses none k
 The other rule (static or EOD) is unchanged.
 """
 import json
+import time
+import uuid
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -26,6 +28,7 @@ from vali_objects.enums.drawdown_criteria_enum import DrawdownCriteria
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_bucket_enum import BucketEntry, MinerBucket
 from vali_objects.vali_config import ValiConfig
+from vanta_api.nonce_manager import NonceManager
 
 SUBACCOUNT_BUCKETS = (
     MinerBucket.SUBACCOUNT_CHALLENGE,
@@ -210,6 +213,7 @@ def validator(keys):
     server._entity_client.create_subaccount.return_value = (True, {"synthetic_hotkey": "hk_0"}, "created")
     server._entity_client.create_hl_subaccount.return_value = (True, {"synthetic_hotkey": "hk_0"}, "created")
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
+    server.nonce_manager = NonceManager()
     app = Flask(__name__)
     app.config['TESTING'] = True
     app.route("/entity/create-subaccount", methods=["POST"])(server.create_subaccount)
@@ -217,11 +221,12 @@ def validator(keys):
 
 
 def _signed_create_body(keys, hl: bool = False, unsigned: dict | None = None, **options) -> dict:
-    """A create body as the gateway sends it: the legacy field set plus any options, all signed.
-    `unsigned` is merged in after signing, to model a request altered in transit."""
+    """A create body as the gateway sends it: the base field set with a fresh nonce and timestamp, plus
+    any options, all signed. `unsigned` is merged in after signing, to model a request altered in transit."""
     coldkey, hotkey = keys
     signed = {"account_size": 100_000.0, "asset_class": "hl_all" if hl else "crypto",
-              "entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address, **options}
+              "entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address,
+              "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000), **options}
     if hl:
         signed["hl_address"] = HL_ADDRESS
     message = json.dumps(signed, sort_keys=True).encode("utf-8")
@@ -330,7 +335,7 @@ def _gateway_post(client, body):
 
 def _assert_signed_over(keys, payload, *option_names):
     signed = {k: payload[k] for k in ("account_size", "asset_class", "entity_coldkey", "entity_hotkey",
-                                      *option_names)}
+                                      "nonce", "timestamp", *option_names)}
     if "hl_address" in payload:
         signed["hl_address"] = payload["hl_address"]
     message = json.dumps(signed, sort_keys=True).encode("utf-8")
@@ -358,9 +363,8 @@ def test_gateway_signs_instant_funded_options(gateway, keys):
     _assert_signed_over(keys, payload, *INSTANT_FUNDED)
 
 
-def test_gateway_signs_only_the_legacy_field_set_without_options(gateway, keys):
-    """A request with no creation options signs exactly what a legacy gateway signs, so either
-    gateway verifies against either validator."""
+def test_gateway_signs_only_the_base_field_set_without_options(gateway, keys):
+    """A request with no creation options signs the base fields, nonce and timestamp and nothing else."""
     resp, post = _gateway_post(gateway, {"account_size": 100_000, "asset_class": "crypto"})
     assert resp.status_code == 200, resp.data
     payload = post.call_args.kwargs["json"]
@@ -448,3 +452,108 @@ def test_gateway_rejects_static_instant_funded(gateway):
     assert resp.status_code == 400
     assert "drawdown_criteria" in json.loads(resp.data)["message"]
     post.assert_not_called()
+
+
+# ── REST: create is single use and cannot waive its own fee ───────────────────
+
+def test_validator_rejects_a_replayed_create(validator, keys):
+    """Each accepted create charges the registration fee, so the same signed body works once."""
+    server, client = validator
+    body = _signed_create_body(keys)
+    assert client.post("/entity/create-subaccount", json=body).status_code == 200
+    resp = client.post("/entity/create-subaccount", json=body)
+    assert resp.status_code == 401, resp.data
+    server._entity_client.create_subaccount.assert_called_once()
+
+
+@pytest.mark.parametrize("missing", ["nonce", "timestamp"])
+def test_validator_requires_nonce_and_timestamp(validator, keys, missing):
+    server, client = validator
+    body = _signed_create_body(keys)
+    del body[missing]
+    resp = client.post("/entity/create-subaccount", json=body)
+    assert resp.status_code == 400
+    assert missing in json.loads(resp.data)["error"]
+    server._entity_client.create_subaccount.assert_not_called()
+
+
+def test_validator_rejects_a_nonce_swapped_after_signing(validator, keys):
+    server, client = validator
+    body = _signed_create_body(keys, unsigned={"nonce": uuid.uuid4().hex})
+    resp = client.post("/entity/create-subaccount", json=body)
+    assert resp.status_code == 401, resp.data
+    server._entity_client.create_subaccount.assert_not_called()
+
+
+def test_validator_rejects_a_stale_create(validator, keys):
+    server, client = validator
+    stale = int(time.time() * 1000) - server.nonce_manager.ttl_ms - 1000
+    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, timestamp=stale))
+    assert resp.status_code == 401, resp.data
+    server._entity_client.create_subaccount.assert_not_called()
+
+
+def test_validator_keeps_the_nonce_when_the_coldkey_does_not_own_the_hotkey(validator, keys):
+    """A refused request does not burn the nonce: the same body succeeds once ownership checks out."""
+    server, client = validator
+    body = _signed_create_body(keys)
+    server._verify_coldkey_owns_hotkey.return_value = False
+    assert client.post("/entity/create-subaccount", json=body).status_code == 403
+    server._verify_coldkey_owns_hotkey.return_value = True
+    assert client.post("/entity/create-subaccount", json=body).status_code == 200
+
+
+@pytest.mark.parametrize("flag", ["collateral_exempt", "admin"])
+@pytest.mark.parametrize("hl", [False, True])
+def test_validator_refuses_the_fee_waiver(validator, keys, flag, hl):
+    """Signed or not, an entity cannot waive its own registration fee; 'admin' is the flag's old name."""
+    server, client = validator
+    for body in (_signed_create_body(keys, hl=hl, **{flag: True}),
+                 _signed_create_body(keys, hl=hl, unsigned={flag: True})):
+        resp = client.post("/entity/create-subaccount", json=body)
+        assert resp.status_code == 403, resp.data
+    server._entity_client.create_subaccount.assert_not_called()
+    server._entity_client.create_hl_subaccount.assert_not_called()
+
+
+def test_validator_never_passes_the_fee_waiver_on(validator, keys):
+    server, client = validator
+    assert client.post("/entity/create-subaccount", json=_signed_create_body(keys)).status_code == 200
+    assert not server._entity_client.create_subaccount.call_args.kwargs.get("collateral_exempt")
+
+
+def test_gateway_signs_a_fresh_nonce_each_time(gateway, keys):
+    payloads = []
+    for _ in range(2):
+        resp, post = _gateway_post(gateway, {"account_size": 100_000, "asset_class": "crypto"})
+        assert resp.status_code == 200, resp.data
+        payloads.append(post.call_args.kwargs["json"])
+        _assert_signed_over(keys, payloads[-1])
+    assert payloads[0]["nonce"] != payloads[1]["nonce"]
+    assert isinstance(payloads[0]["timestamp"], int)
+
+
+@pytest.mark.parametrize("flag", ["collateral_exempt", "admin"])
+def test_gateway_refuses_the_fee_waiver(gateway, flag):
+    resp, post = _gateway_post(gateway, {"account_size": 100_000, "asset_class": "crypto", flag: True})
+    assert resp.status_code == 403
+    post.assert_not_called()
+
+
+def test_gateway_create_verifies_on_the_validator(gateway, validator, keys):
+    """What the gateway sends is what the validator accepts, once."""
+    server, client = validator
+    _, post = _gateway_post(gateway, {"account_size": 100_000, "asset_class": "crypto"})
+    payload = post.call_args.kwargs["json"]
+    assert client.post("/entity/create-subaccount", json=payload).status_code == 200
+    assert client.post("/entity/create-subaccount", json=payload).status_code == 401
+
+
+def test_cli_create_verifies_on_the_validator(validator, keys):
+    from vanta_cli.src.commands.entity import creation_request
+    from vanta_cli.src.config import VANTA_CLI_VERSION
+
+    server, client = validator
+    payload = {**creation_request(keys[0], keys[1].ss58_address, 25_000.0, "crypto"), "version": VANTA_CLI_VERSION}
+    assert client.post("/entity/create-subaccount", json=payload).status_code == 200
+    assert client.post("/entity/create-subaccount", json=payload).status_code == 401
