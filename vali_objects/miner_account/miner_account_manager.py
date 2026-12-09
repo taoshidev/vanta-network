@@ -17,14 +17,14 @@ from datetime import timezone, datetime, timedelta
 from typing import Dict, Optional, List, Any, Tuple
 
 import template.protocol
-from entity_management.entity_utils import is_synthetic_hotkey
+from entity_management.entity_utils import is_synthetic_hotkey, parse_synthetic_hotkey
 from time_util.time_util import TimeUtil
 from vali_objects.vali_config import TradePairCategory, ValiConfig, RPCConnectionMode
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
 from vali_objects.miner_account.account_snapshot import AccountSnapshot
-from vali_objects.miner_account.markout import (MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS, MID_LOOKBACKS_MS,
-                                                MarkoutTracker, last_mid)
+from vali_objects.miner_account.markout import (MARKOUT_ALERT_NAMES, MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS,
+                                                MID_LOOKBACKS_MS, MarkoutTracker, last_mid)
 from vali_objects.miner_account.speed_bump import SpeedBump
 from vali_objects.miner_account.standard_miner import StandardMinerAccount
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
@@ -422,10 +422,12 @@ class MinerAccountManager(ValidatorBroadcastBase):
             running_unit_tests=running_unit_tests
         )
         self.MARKOUT_SCORES_FILE = ValiBkpUtils.get_markout_scores_file_location(running_unit_tests=running_unit_tests)
+        self.MARKOUT_LOG_DIR = ValiBkpUtils.get_markout_log_dir(running_unit_tests=running_unit_tests)
 
         # The markout score (latency arbitrage), kept on the mothership alone between start_markouts and stop_markouts
         self._markouts: Optional[MarkoutTracker] = None
         self._markouts_stop: Optional[threading.Event] = None  # stops the scoring thread
+        self._markout_slack = None  # where its alerts go
         self._live_price_client = None  # for the mid at a fill's horizon, made when first needed
 
         # Load from disk
@@ -985,18 +987,19 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
     # ==================== Markout Score ====================
 
-    def start_markouts(self, mid_at=None) -> bool:
+    def start_markouts(self, mid_at=None, slack_notifier=None) -> bool:
         """On the mothership, start keeping the markout score from the one saved, scoring fills on a thread of its
         own (none in unit tests, which call process_markouts). The other validators keep none and take the
         mothership's speed bumps. mid_at(trade pair, ms) gives our mid at a time; by default the live feeds'.
-        Returns whether it started."""
+        slack_notifier takes the alerts. Returns whether it started."""
         if not self.is_mothership or self._markouts is not None:
             return False
-        tracker = MarkoutTracker(mid_at or self._live_mid_at)
+        tracker = MarkoutTracker(mid_at or self._live_mid_at, log_dir=self.MARKOUT_LOG_DIR)
         try:
             tracker.load(ValiUtils.get_vali_json_file_dict(self.MARKOUT_SCORES_FILE))
         except Exception as e:
             logger.error(f"[MARKOUT] Unreadable markout scores, starting from none: {e}")
+        self._markout_slack = slack_notifier
         self._markouts = tracker
         if not self.running_unit_tests:
             self._markouts_stop = threading.Event()
@@ -1030,23 +1033,36 @@ class MinerAccountManager(ValidatorBroadcastBase):
             return
         tracker.record_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
 
+    def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
+        """Note the IP a request of the account came from, for the markout alerts. Kept where the score is (the
+        mothership), and never broadcast or put in the checkpoint."""
+        tracker = self._markouts
+        if tracker is None or not ip:
+            return
+        tracker.note_request_ip(hotkey, ip, TimeUtil.now_in_millis() if now_ms is None else now_ms)
+
     def process_markouts(self, now_ms: Optional[int] = None,
                          tracker: Optional[MarkoutTracker] = None) -> List[str]:
         """Score the fills whose horizon has passed, and turn on the speed bump of every account whose score over
-        either window has reached MARKOUT_SPEED_BUMP_Z. Returns the hotkeys turned on. tracker: the one to score, by
-        default the one kept; the scoring thread passes its own, so that after a stop and a start it never scores the
-        next one."""
+        either window has reached MARKOUT_SPEED_BUMP_Z, telling Slack; Slack also hears of every account whose score
+        reaches MARKOUT_ALERT_Z. Returns the hotkeys turned on. tracker: the one to score, by default the one kept;
+        the scoring thread passes its own, so that after a stop and a start it never scores the next one."""
         tracker = self._markouts if tracker is None else tracker
         if tracker is None:
             return []
         now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
         turned_on = []
         for hotkey in tracker.process_due(now_ms, self._speed_bump_off_ms):
-            score = tracker.highest_score(hotkey, now_ms)
-            if score.z < ValiConfig.MARKOUT_SPEED_BUMP_Z:
-                continue
             account = self.accounts.get(hotkey)
             if account is None or account.speed_bump_on or account.is_hl_linked:
+                continue
+            score = tracker.highest_score(hotkey, now_ms)
+            reached = tracker.reached_alert(hotkey, score.z)
+            if score.z < ValiConfig.MARKOUT_SPEED_BUMP_Z:
+                if reached:
+                    logger.warning(f"[MARKOUT] {hotkey} scored {score.z:.2f} over {score.clusters} merged fills in "
+                                   f"{score.window_ms // ValiConfig.DAILY_MS} days")
+                    self._alert_markout(tracker, hotkey, account, now_ms, speed_bump_on=False)
                 continue
             # An admin may have turned it off while this pass fetched its mids: the score restarts first
             done, message, _ = self.set_speed_bump(hotkey, True, "markout", now_ms=now_ms,
@@ -1056,7 +1072,80 @@ class MinerAccountManager(ValidatorBroadcastBase):
                            f"${score.notional_usd:,.0f}): {message}")
             if done:
                 turned_on.append(hotkey)
+                self._alert_markout(tracker, hotkey, account, now_ms, speed_bump_on=True)
         return turned_on
+
+    def _alert_markout(self, tracker: MarkoutTracker, hotkey: str, account: MinerAccount, now_ms: int,
+                       speed_bump_on: bool) -> None:
+        """Tell Slack (the main channel) that the account's markout score reached MARKOUT_ALERT_Z, or turned its
+        speed bump on."""
+        notifier = self._markout_slack
+        if notifier is None:
+            return
+
+        def send():
+            try:
+                text = self._markout_alert_text(tracker, hotkey, account, now_ms, speed_bump_on)
+                notifier.send_message(text, level="info", bypass_cooldown=True)
+            except Exception as e:
+                logger.error(f"[MARKOUT] Could not send the Slack alert for {hotkey}: {e}")
+
+        if self.running_unit_tests:
+            send()
+        else:
+            # Off the scoring thread, which a stalled metagraph read or webhook must not hold up: past a few minutes
+            # the quotes its fills are marked to are gone
+            threading.Thread(target=send, daemon=True, name="MarkoutAlert").start()
+
+    def _markout_alert_text(self, tracker: MarkoutTracker, hotkey: str, account: MinerAccount, now_ms: int,
+                            speed_bump_on: bool) -> str:
+        """Who the account is, its score over each window, and the other accounts on its IPs and its coldkey."""
+        entity = parse_synthetic_hotkey(hotkey)[0] if is_synthetic_hotkey(hotkey) else None
+        if entity is not None:
+            kind = f"subaccount of entity {entity}"
+        elif account.standard_account is not None:
+            kind = "standard miner"
+        else:
+            kind = "miner"
+        bucket = account.miner_bucket.value if account.miner_bucket else "no bucket"
+        lines = [
+            f"Speed bump turned on: markout score reached {ValiConfig.MARKOUT_SPEED_BUMP_Z:g}" if speed_bump_on
+            else f"Markout score reached {ValiConfig.MARKOUT_ALERT_Z:g}",
+            f"Account: {hotkey} ({kind}, {bucket})",
+        ]
+        lines.append("Score: " + ", ".join(f"{tracker.score(hotkey, now_ms, window_ms).z:.2f} over "
+                                           f"{window_ms // ValiConfig.DAILY_MS} days"
+                                           for window_ms in ValiConfig.MARKOUT_WINDOWS_MS))
+
+        shared = tracker.shared_ips(hotkey, now_ms - max(ValiConfig.MARKOUT_WINDOWS_MS))
+        if not shared:
+            lines.append("No IP noted for this account")
+        for ip, others in sorted(shared.items()):
+            # An entity's subaccounts all send from its own server: counted, not named
+            siblings = [other for other in others
+                        if entity is not None and is_synthetic_hotkey(other)
+                        and parse_synthetic_hotkey(other)[0] == entity]
+            named = [other for other in others if other not in siblings]
+            text = ", ".join(named[:MARKOUT_ALERT_NAMES]) if named else "none"
+            if len(named) > MARKOUT_ALERT_NAMES:
+                text += f" and {len(named) - MARKOUT_ALERT_NAMES} more"
+            if siblings:
+                text += f"; plus {len(siblings)} subaccounts of the same entity"
+            lines.append(f"Other accounts from IP {ip}: {text}")
+
+        owner = entity or hotkey  # a subaccount's coldkey is its entity's
+        whose = "the entity's coldkey" if entity is not None else "the same coldkey"
+        try:
+            neurons = [neuron for neuron in self._metagraph_client.get_neurons() or [] if neuron is not None]
+            coldkey = next((neuron.coldkey for neuron in neurons if neuron.hotkey == owner), None)
+            if coldkey is None:
+                lines.append(f"Coldkey unknown: {owner} is not registered on the subnet")
+            else:
+                same = [neuron.hotkey for neuron in neurons if neuron.coldkey == coldkey and neuron.hotkey != owner]
+                lines.append(f"Other hotkeys under {whose} ({coldkey}): {', '.join(same) if same else 'none'}")
+        except Exception as e:
+            lines.append(f"Could not read the coldkey from the metagraph: {e}")
+        return "\n".join(lines)
 
     def _speed_bump_off_ms(self, hotkey: str) -> Optional[int]:
         """When the account's speed bump was turned off, if it is off (only an admin turns one off): its markout

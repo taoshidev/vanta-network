@@ -617,6 +617,16 @@ class Validator(ValidatorBase):
         return False, miner_hotkey
 
 
+    def _note_request_ip(self, hotkey: str, synapse) -> None:
+        """Hand the IP an order request came from to the markout alerts, which the mothership alone sends."""
+        ip = getattr(synapse.dendrite, 'ip', None)
+        if not ip:
+            return
+        try:
+            self.miner_account_client.note_request_ip(hotkey, ip)
+        except Exception as e:
+            logger.warning(f"Could not note the request IP of {hotkey}: {e}")
+
     # This is the core validator function to receive a signal
     def _receive_signal_sync(self, synapse: template.protocol.SendSignal,
                        ) -> template.protocol.SendSignal:
@@ -652,6 +662,9 @@ class Validator(ValidatorBase):
         if subaccount_id is not None:
             synthetic_hotkey = f"{miner_hotkey}_{subaccount_id}"
             miner_hotkey = synthetic_hotkey  # Use synthetic hotkey for all downstream ops
+
+        if self.is_mothership:
+            self._note_request_ip(miner_hotkey, synapse)
 
         logger.info(f"received signal [{str(order_uuid)[:256]}] [{str(signal_dict)[:2000]}] from miner_hotkey [{miner_hotkey}] using repo version [{str(miner_repo_version)[:64]}].")
 

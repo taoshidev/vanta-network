@@ -304,6 +304,10 @@ class MinerAccountClient(RPCClientBase):
         ref_mid the mid of the quote it was priced on; notional in USD."""
         self._server.record_markout_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
 
+    def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
+        """Hand the IP a request of the account came from to the markout alerts, which the mothership alone sends."""
+        self._server.note_request_ip(hotkey, ip, now_ms)
+
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""
         return self._server.get_collateral_account_size(hotkey, timestamp_ms)

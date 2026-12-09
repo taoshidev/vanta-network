@@ -1,15 +1,22 @@
 """
 The markout score: each fill a trader's request makes marked to our own mid 3s later, fills up to 3s apart merged,
 Z = sum / sqrt(sum of squares) over 7 days and over 30. At 5 in either the mothership turns the account's speed bump
-on; after an admin turns it off the score starts again.
+on; after an admin turns it off the score starts again. Slack hears of each speed bump it turns on and of each score
+reaching 3, with the accounts on the same IPs and coldkey, and every fill scored goes to the day's markout log.
 """
+import csv
 import os
+import shutil
+import tempfile
+from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from shared_objects.rpc.rpc_server_base import RPCServerBase
 from shared_objects.rpc.server_registry import ServerRegistry
 from tests.vali_tests.base_objects.test_base import TestBase
-from vali_objects.miner_account.markout import SETTLE_MS, MarkoutTracker, last_mid
+from vali_objects.enums.miner_bucket_enum import MinerBucket
+from vali_objects.miner_account.markout import HOUR_MS, MARKOUT_LOG_COLUMNS, SETTLE_MS, MarkoutTracker, last_mid
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from vali_objects.miner_account.miner_account_server import MinerAccountServer
 from vali_objects.miner_account.speed_bump import SpeedBump
@@ -27,6 +34,14 @@ CLOSED = DUE + ValiConfig.MARKOUT_MERGE_MS  # and its cluster closes this long a
 SPACED = 10_000  # fills this far apart are clusters of their own
 # Priced at 128 with the mid at 129 three seconds later, a $1,280 buy marks out at exactly +$10
 REF, UP, DOWN, NOTIONAL = 128.0, 129.0, 127.0, 1280.0
+MONTH = max(ValiConfig.MARKOUT_WINDOWS_MS)
+
+
+def log_rows(log_dir, ms):
+    """The rows of the markout log of ms's day."""
+    day = datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+    with open(os.path.join(log_dir, f"{day}.csv"), newline="") as f:
+        return list(csv.reader(f))
 
 
 class MidsMixin:
@@ -176,6 +191,70 @@ class TestMarkoutTracker(MidsMixin, TestBase):
         for hotkey in (MINER, OTHER):
             self.assertEqual(reloaded.score(hotkey, now_ms), self.tracker.score(hotkey, now_ms))
 
+    def test_every_fill_scored_goes_to_the_log_of_its_day(self):
+        log_dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, log_dir, ignore_errors=True)
+        tracker = MarkoutTracker(self.mid_at, log_dir=log_dir)
+        self.fill(tracker.record_fill, T, side=1, mid=UP)
+        self.fill(tracker.record_fill, T + SPACED, side=-1, mid=131.0)  # moved over 2%: no markout
+        tracker.record_fill(MINER, TradePair.ETHUSDC, T + 2 * SPACED, 1, REF, NOTIONAL)  # no mid at all
+        tracker.process_due(T + 2 * SPACED + DUE, lambda hotkey: None)
+        self.fill(tracker.record_fill, T + 3 * SPACED, side=-1, mid=DOWN)
+        tracker.process_due(T + 3 * SPACED + DUE, lambda hotkey: None)
+
+        self.assertEqual(log_rows(log_dir, T), [
+            list(MARKOUT_LOG_COLUMNS),
+            [str(T), MINER, "BTCUSDC", "1", "128.0", "129.0", "1280.0", "10.0"],
+            [str(T + SPACED), MINER, "BTCUSDC", "-1", "128.0", "131.0", "1280.0", ""],
+            [str(T + 2 * SPACED), MINER, "ETHUSDC", "1", "128.0", "", "1280.0", ""],
+            [str(T + 3 * SPACED), MINER, "BTCUSDC", "-1", "128.0", "127.0", "1280.0", "10.0"],
+        ])
+
+    def test_the_ips_an_account_sends_from_name_the_others_on_them(self):
+        tracker = self.tracker
+        for hotkey, ip in ((MINER, "1.1.1.1"), (OTHER, "1.1.1.1"), (MINER, "2.2.2.2"), (OTHER, "3.3.3.3")):
+            tracker.note_request_ip(hotkey, ip, T)
+        self.assertEqual(tracker.shared_ips(MINER, T), {"1.1.1.1": [OTHER], "2.2.2.2": []})
+
+        # Kept over the longest window, to the hour, and saved with the scores
+        later_ms = T + MONTH + HOUR_MS
+        tracker.note_request_ip(MINER, "2.2.2.2", later_ms)
+        self.assertEqual(tracker.shared_ips(MINER, later_ms - MONTH), {"2.2.2.2": []})
+        reloaded = MarkoutTracker(self.mid_at)
+        reloaded.load(tracker.snapshot_if_changed(later_ms))
+        self.assertEqual(reloaded.shared_ips(MINER, 0), {"2.2.2.2": []})
+        self.assertEqual(reloaded.shared_ips(OTHER, 0), {})
+
+    def test_an_account_reaches_the_alert_once_until_it_falls_back_below(self):
+        tracker = self.tracker
+        self.assertFalse(tracker.reached_alert(MINER, 2.9))
+        self.assertTrue(tracker.reached_alert(MINER, 3.0))
+        self.assertFalse(tracker.reached_alert(MINER, 4.5))
+        self.assertFalse(tracker.reached_alert(MINER, 2.9))
+        self.assertTrue(tracker.reached_alert(MINER, 3.1))
+        reloaded = MarkoutTracker(self.mid_at)
+        reloaded.load(tracker.snapshot_if_changed(T))
+        self.assertFalse(reloaded.reached_alert(MINER, 3.2))
+
+    def test_a_restarted_score_can_reach_the_alert_again(self):
+        self.fill(self.tracker.record_fill, T)
+        self.process(T + CLOSED)
+        self.assertTrue(self.tracker.reached_alert(MINER, 3.0))
+        # An admin turns the speed bump off: the score restarts with the account's next fill
+        self.off_ms = T + CLOSED
+        self.fill(self.tracker.record_fill, self.off_ms + SPACED)
+        self.process(self.off_ms + SPACED + DUE)
+        self.assertTrue(self.tracker.reached_alert(MINER, 3.0))
+
+    def test_a_score_whose_fills_all_left_the_window_can_reach_the_alert_again(self):
+        self.fill(self.tracker.record_fill, T)
+        self.process(T + CLOSED)
+        self.assertTrue(self.tracker.reached_alert(MINER, 3.0))
+        later_ms = T + MONTH + HOUR_MS
+        self.tracker.snapshot_if_changed(later_ms)
+        self.assertEqual(self.tracker.score(MINER, later_ms, MONTH).clusters, 0)
+        self.assertTrue(self.tracker.reached_alert(MINER, 3.0))
+
 
 class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
 
@@ -184,6 +263,7 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
         self.manager = self.new_manager()
         self.remove_scores_file()
         self.addCleanup(self.remove_scores_file)
+        self.addCleanup(shutil.rmtree, self.manager.MARKOUT_LOG_DIR, ignore_errors=True)
         self.manager.sync_miner_account_sizes_data({})
         for hotkey in (MINER, OTHER):
             self.manager.set_miner_account_size(hotkey, 300.0, T - 1)
@@ -283,6 +363,100 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
         self.assertTrue(reloaded.start_markouts(mid_at=self.mid_at))
         self.assertEqual(reloaded._markouts.score(MINER, now_ms).clusters, 1)
 
+    def test_slack_hears_once_when_a_score_reaches_3(self):
+        slack = self.manager._markout_slack = MagicMock()
+        now_ms = self.trade(8, T)  # sqrt(8): under 3
+        self.manager.process_markouts(now_ms)
+        slack.send_message.assert_not_called()
+
+        now_ms = self.trade(1, now_ms)  # 3
+        self.manager.process_markouts(now_ms)
+        slack.send_message.assert_called_once()
+        self.assertTrue(slack.send_message.call_args.args[0].startswith("Markout score reached 3\n"))
+        self.assertEqual(slack.send_message.call_args.kwargs, {"level": "info", "bypass_cooldown": True})
+
+        # Still 3 or more: not again
+        now_ms = self.trade(3, now_ms)  # 120 / sqrt(1200)
+        self.manager.process_markouts(now_ms)
+        self.assertEqual(slack.send_message.call_count, 1)
+
+        # Below 3, then 3 again: again
+        for i in range(2):
+            self.fill(self.manager.record_markout_fill, now_ms + i * SPACED, mid=DOWN)
+        now_ms += SPACED + CLOSED  # 100 / sqrt(1400)
+        self.manager.process_markouts(now_ms)
+        self.assertEqual(slack.send_message.call_count, 1)
+        self.manager.process_markouts(self.trade(2, now_ms))  # 120 / sqrt(1600)
+        self.assertEqual(slack.send_message.call_count, 2)
+
+    def test_slack_hears_when_a_score_turns_the_speed_bump_on(self):
+        slack = self.manager._markout_slack = MagicMock()
+        now_ms = self.trade(9, T)
+        self.manager.process_markouts(now_ms)
+        now_ms = self.trade(16, now_ms)
+        self.assertEqual(self.manager.process_markouts(now_ms), [MINER])
+        self.assertEqual(slack.send_message.call_count, 2)
+        self.assertTrue(slack.send_message.call_args.args[0].startswith(
+            "Speed bump turned on: markout score reached 5\n"))
+
+        # On: nothing more, whatever the score
+        self.manager.process_markouts(self.trade(5, now_ms))
+        self.assertEqual(slack.send_message.call_count, 2)
+
+    def test_an_alert_says_who_the_account_is_and_who_shares_its_ips_and_coldkey(self):
+        slack = self.manager._markout_slack = MagicMock()
+        self.manager.accounts[MINER].miner_bucket = MinerBucket.MAINCOMP
+        for hotkey, ip in ((MINER, "1.1.1.1"), (OTHER, "1.1.1.1"), (MINER, "2.2.2.2"), (OTHER, "3.3.3.3")):
+            self.manager.note_request_ip(hotkey, ip, T)
+        metagraph = self.manager._metagraph_client = MagicMock()
+        metagraph.get_neurons.return_value = [SimpleNamespace(hotkey=MINER, coldkey="cold"), None,
+                                              SimpleNamespace(hotkey="twin", coldkey="cold"),
+                                              SimpleNamespace(hotkey=OTHER, coldkey="warm")]
+        self.manager.process_markouts(self.trade(25, T))
+        self.assertEqual(slack.send_message.call_args.args[0].split("\n"), [
+            "Speed bump turned on: markout score reached 5",
+            f"Account: {MINER} (miner, MAINCOMP)",
+            "Score: 5.00 over 7 days, 5.00 over 30 days",
+            f"Other accounts from IP 1.1.1.1: {OTHER}",
+            "Other accounts from IP 2.2.2.2: none",
+            "Other hotkeys under the same coldkey (cold): twin",
+        ])
+
+        # The metagraph out of reach: the alert still goes
+        metagraph.get_neurons.side_effect = RuntimeError("down")
+        self.manager.process_markouts(self.trade(9, T, hotkey=OTHER))
+        lines = slack.send_message.call_args.args[0].split("\n")
+        self.assertEqual(lines[1], f"Account: {OTHER} (miner, no bucket)")
+        self.assertEqual(lines[-3:], [
+            f"Other accounts from IP 1.1.1.1: {MINER}",
+            "Other accounts from IP 3.3.3.3: none",
+            "Could not read the coldkey from the metagraph: down",
+        ])
+
+    def test_an_alert_on_a_subaccount_counts_the_other_subaccounts_of_its_entity(self):
+        slack = self.manager._markout_slack = MagicMock()
+        subaccount = "entity_hotkey_1"
+        self.manager.get_or_create(subaccount)
+        outsiders = [f"outsider{i:02d}" for i in range(11)]
+        for hotkey in [subaccount, "entity_hotkey_3", "entity_hotkey_4", *outsiders]:
+            self.manager.note_request_ip(hotkey, "9.9.9.9", T)
+        self.manager._metagraph_client = MagicMock()
+        self.manager._metagraph_client.get_neurons.return_value = [SimpleNamespace(hotkey="entity_hotkey",
+                                                                                   coldkey="ecold")]
+        self.manager.process_markouts(self.trade(9, T, hotkey=subaccount))
+        lines = slack.send_message.call_args.args[0].split("\n")
+        self.assertEqual(lines[1], f"Account: {subaccount} (subaccount of entity entity_hotkey, no bucket)")
+        self.assertEqual(lines[-2:], [
+            f"Other accounts from IP 9.9.9.9: {', '.join(outsiders[:10])} and 1 more; "
+            "plus 2 subaccounts of the same entity",
+            "Other hotkeys under the entity's coldkey (ecold): none",
+        ])
+
+    def test_the_mothership_logs_every_fill_it_scores(self):
+        self.manager.process_markouts(self.trade(2, T))
+        rows = log_rows(self.manager.MARKOUT_LOG_DIR, T)
+        self.assertEqual([row[:2] for row in rows[1:]], [[str(T), MINER], [str(T + SPACED), MINER]])
+
     def test_an_hl_linked_subaccount_is_never_scored(self):
         now_ms = self.trade(30, T, hotkey=HL_SUBACCOUNT)
         self.assertEqual(self.manager.process_markouts(now_ms), [])
@@ -293,6 +467,7 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
         peer = MinerAccountManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
         self.assertFalse(peer.start_markouts(mid_at=self.mid_at))
         self.fill(peer.record_markout_fill, T)
+        peer.note_request_ip(MINER, "1.1.1.1", T)
         self.assertEqual(peer.process_markouts(T + CLOSED), [])
         self.assertIsNone(peer._markouts)
         # Nor does the mothership start twice
@@ -323,16 +498,20 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
                          [(TradePair.BTCUSDC, T - 5_000, T), (TradePair.BTCUSDC, T - 60_000, T)])
 
     def test_the_account_server_starts_the_score_with_its_daemon(self):
+        slack = MagicMock()
         with patch.object(ServerRegistry, "register"):
-            server = MinerAccountServer(running_unit_tests=True, start_server=False,
+            server = MinerAccountServer(running_unit_tests=True, start_server=False, slack_notifier=slack,
                                         connection_mode=RPCConnectionMode.LOCAL)
         server._manager.is_mothership = True
         with patch.object(RPCServerBase, "start_daemon") as start_daemon:
             server.start_daemon()
         start_daemon.assert_called_once()
         self.assertIsNotNone(server._manager._markouts)
+        self.assertIs(server._manager._markout_slack, slack)
         server.record_markout_fill(MINER, TradePair.BTCUSDC, T, 1, REF, NOTIONAL)
         self.assertEqual(len(server._manager._markouts._pending), 1)
+        server.note_request_ip(MINER, "1.1.1.1", T)
+        self.assertEqual(server._manager._markouts.shared_ips(MINER, T), {"1.1.1.1": []})
 
         with patch.object(RPCServerBase, "stop_daemon") as stop_daemon:
             server.stop_daemon()

@@ -3,12 +3,16 @@ The markout score, which finds latency arbitrage. A fill's markout is how far ou
 MARKOUT_HORIZON_MS after it, times its size: a trader who fills on prices we have not caught up with yet sees markouts
 come out positive far more often than chance. An account's score is Z = sum / sqrt(sum of squares) of its markouts
 over each of MARKOUT_WINDOWS_MS, its fills at most MARKOUT_MERGE_MS apart counting as one, since their markouts
-overlap. The mothership alone keeps it.
+overlap. The mothership alone keeps it, with the IPs each account's requests came from, for its alerts, and a log of
+every fill it scored.
 """
+import csv
 import math
+import os
 import threading
 from dataclasses import dataclass
-from typing import Callable, Dict, List, Optional, Set
+from datetime import datetime, timezone
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from shared_objects.log import logger
 from vali_objects.enums.order_source_enum import OrderSource
@@ -30,6 +34,13 @@ HOUR_MS = 60 * 60 * 1000
 # The mothership's scoring thread: how often it scores due fills, and how often it saves the scores
 MARKOUT_INTERVAL_S = 0.5
 MARKOUT_SAVE_INTERVAL_MS = 60_000
+# The markout log has a file a UTC day, a row a fill: ref_mid is the mid of the quote it was priced on, horizon_mid
+# our mid MARKOUT_HORIZON_MS after it. A fill left out of the score has no markout_usd, and no horizon_mid if no
+# mid was found.
+MARKOUT_LOG_COLUMNS = ("fill_ms", "hotkey", "trade_pair", "side", "ref_mid", "horizon_mid", "notional_usd",
+                       "markout_usd")
+# How many other accounts a Slack alert names on each of the account's IPs; it counts the rest
+MARKOUT_ALERT_NAMES = 10
 
 
 def last_mid(price_sources: Optional[List[PriceSource]], at_ms: int) -> Optional[float]:
@@ -76,10 +87,12 @@ class MarkoutScore:
 
 class MarkoutTracker:
     """An account's markouts summed by the hour over the window, so the score needs no per-fill history. mid_at(trade
-    pair, ms) gives our own mid at a time; it is called outside the lock, as process_due's off_ms_of is."""
+    pair, ms) gives our own mid at a time; it is called outside the lock, as process_due's off_ms_of is. With a
+    log_dir, every fill scored is appended to the markout log there."""
 
-    def __init__(self, mid_at: Callable[[TradePair, int], Optional[float]]):
+    def __init__(self, mid_at: Callable[[TradePair, int], Optional[float]], log_dir: Optional[str] = None):
         self._mid_at = mid_at
+        self._log_dir = log_dir
         self._lock = threading.Lock()
         self._pending: List[PendingFill] = []
         self._open: Dict[str, _Cluster] = {}  # the cluster each account is still adding to
@@ -87,6 +100,10 @@ class MarkoutTracker:
         self._hours: Dict[str, Dict[int, List[float]]] = {}
         # When each account's score last restarted (an admin turned its speed bump off): no fill before counts
         self._reset_ms: Dict[str, int] = {}
+        # hotkey -> IP -> the last hour a request of the account came from it, over the longest window
+        self._ips: Dict[str, Dict[str, int]] = {}
+        # The accounts Slack has heard reached MARKOUT_ALERT_Z, until they fall back below it
+        self._alerted: Set[str] = set()
         self._dirty = False
 
     def record_fill(self, hotkey: str, trade_pair: TradePair, fill_ms: int, side: int, ref_mid: float,
@@ -109,7 +126,12 @@ class MarkoutTracker:
             return set()
         off_ms = {hotkey: off_ms_of(hotkey) for hotkey in hotkeys}
         # A fill without a usable mid adds no markout, but still joins the fills around it into one
-        scored = [(fill, self._markout(fill)) for fill in sorted(due, key=lambda fill: fill.fill_ms)]
+        scored = [(fill, *self._markout(fill)) for fill in sorted(due, key=lambda fill: fill.fill_ms)]
+        if scored and self._log_dir:
+            try:
+                append_markout_log(self._log_dir, scored)
+            except Exception as e:
+                logger.error(f"[MARKOUT] Could not log {len(scored)} fills: {e}")
 
         touched = set()
         with self._lock:
@@ -118,8 +140,9 @@ class MarkoutTracker:
                     self._reset_ms[hotkey] = restart_ms
                     self._hours.pop(hotkey, None)
                     self._open.pop(hotkey, None)
+                    self._alerted.discard(hotkey)
                     self._dirty = True
-            for fill, markout in scored:
+            for fill, _, markout in scored:
                 if fill.fill_ms <= self._reset_ms.get(fill.hotkey, 0):
                     continue
                 cluster = self._open.get(fill.hotkey)
@@ -142,17 +165,20 @@ class MarkoutTracker:
             self._prune(now_ms, touched)
         return touched
 
-    def _markout(self, fill: PendingFill) -> Optional[float]:
-        """side x (mid at the horizon - mid it was priced on) / that mid x notional, or None without a usable mid."""
+    def _markout(self, fill: PendingFill) -> Tuple[Optional[float], Optional[float]]:
+        """Our mid at the fill's horizon, and its markout: side x (that mid - the mid it was priced on) / the latter x
+        notional. Both None without a usable mid, the markout None too where the mid moved over MARKOUT_MAX_MOVE."""
         try:
             mid = self._mid_at(fill.trade_pair, fill.fill_ms + ValiConfig.MARKOUT_HORIZON_MS)
         except Exception as e:
             logger.warning(f"[MARKOUT] No mid for {fill.trade_pair.trade_pair_id} at the horizon of a fill of "
                            f"{fill.hotkey}: {e}")
-            return None
-        if not mid or mid <= 0 or fill.ref_mid <= 0 or abs(mid / fill.ref_mid - 1) > ValiConfig.MARKOUT_MAX_MOVE:
-            return None
-        return fill.side * (mid - fill.ref_mid) / fill.ref_mid * fill.notional
+            return None, None
+        if not mid or mid <= 0:
+            return None, None
+        if fill.ref_mid <= 0 or abs(mid / fill.ref_mid - 1) > ValiConfig.MARKOUT_MAX_MOVE:
+            return mid, None
+        return mid, fill.side * (mid - fill.ref_mid) / fill.ref_mid * fill.notional
 
     def _close(self, hotkey: str) -> None:
         """Add the account's open cluster to its hour, unless none of its fills had a markout. Caller holds _lock."""
@@ -169,17 +195,25 @@ class MarkoutTracker:
         self._dirty = True
 
     def _prune(self, now_ms: int, hotkeys) -> None:
-        """Drop the hours that have left the longest window. Caller holds _lock."""
+        """Drop the hours and the IPs that have left the longest window. An account left with no score is no longer
+        one Slack heard reached MARKOUT_ALERT_Z. Caller holds _lock."""
         start_ms = now_ms - max(ValiConfig.MARKOUT_WINDOWS_MS)
         for hotkey in list(hotkeys):
             hours = self._hours.get(hotkey)
-            if hours is None:
-                continue
-            for hour in [hour for hour in hours if hour + HOUR_MS <= start_ms]:
-                del hours[hour]
-                self._dirty = True
-            if not hours:
-                del self._hours[hotkey]
+            if hours is not None:
+                for hour in [hour for hour in hours if hour + HOUR_MS <= start_ms]:
+                    del hours[hour]
+                    self._dirty = True
+                if not hours:
+                    del self._hours[hotkey]
+                    self._alerted.discard(hotkey)
+            ips = self._ips.get(hotkey)
+            if ips is not None:
+                for ip in [ip for ip, hour in ips.items() if hour + HOUR_MS <= start_ms]:
+                    del ips[ip]
+                    self._dirty = True
+                if not ips:
+                    del self._ips[hotkey]
 
     def score(self, hotkey: str, now_ms: int, window_ms: Optional[int] = None) -> MarkoutScore:
         """The account's score over window_ms (by default the shortest of MARKOUT_WINDOWS_MS), from its closed
@@ -202,10 +236,43 @@ class MarkoutTracker:
         with self._lock:
             return self._reset_ms.get(hotkey, 0)
 
-    def snapshot_if_changed(self, now_ms: int) -> Optional[dict]:
-        """The scores to save, if they changed since the last snapshot."""
+    def reached_alert(self, hotkey: str, z: float) -> bool:
+        """Whether the account's score z has just reached MARKOUT_ALERT_Z: true once, then not until it has fallen
+        below it or the score restarted."""
         with self._lock:
-            self._prune(now_ms, list(self._hours))
+            if z < ValiConfig.MARKOUT_ALERT_Z:
+                if hotkey in self._alerted:
+                    self._alerted.discard(hotkey)
+                    self._dirty = True
+                return False
+            if hotkey in self._alerted:
+                return False
+            self._alerted.add(hotkey)
+            self._dirty = True
+            return True
+
+    def note_request_ip(self, hotkey: str, ip: str, ms: int) -> None:
+        """Note that a request of the account came from ip at ms (kept to the hour)."""
+        hour = ms - ms % HOUR_MS
+        with self._lock:
+            ips = self._ips.setdefault(hotkey, {})
+            if ips.get(ip, -1) < hour:
+                ips[ip] = hour
+                self._dirty = True
+
+    def shared_ips(self, hotkey: str, since_ms: int) -> Dict[str, List[str]]:
+        """Each IP the account's requests came from since since_ms (to the hour), with the other accounts whose
+        requests came from it since then."""
+        with self._lock:
+            mine = [ip for ip, hour in self._ips.get(hotkey, {}).items() if hour + HOUR_MS > since_ms]
+            return {ip: sorted(other for other, ips in self._ips.items()
+                               if other != hotkey and ip in ips and ips[ip] + HOUR_MS > since_ms)
+                    for ip in mine}
+
+    def snapshot_if_changed(self, now_ms: int) -> Optional[dict]:
+        """The scores to save, with the IPs and the accounts alerted, if they changed since the last snapshot."""
+        with self._lock:
+            self._prune(now_ms, set(self._hours) | set(self._ips))
             if not self._dirty:
                 return None
             self._dirty = False
@@ -213,6 +280,8 @@ class MarkoutTracker:
                 "hours": {hotkey: {str(hour): list(sums) for hour, sums in hours.items()}
                           for hotkey, hours in self._hours.items()},
                 "reset_ms": dict(self._reset_ms),
+                "ips": {hotkey: dict(ips) for hotkey, ips in self._ips.items()},
+                "alerted": sorted(self._alerted),
             }
 
     def mark_unsaved(self) -> None:
@@ -226,5 +295,27 @@ class MarkoutTracker:
                           for hour, sums in by_hour.items()}
                  for hotkey, by_hour in (data.get("hours") or {}).items()}
         reset_ms = {hotkey: int(ms) for hotkey, ms in (data.get("reset_ms") or {}).items()}
+        ips = {hotkey: {ip: int(hour) for ip, hour in by_ip.items()}
+               for hotkey, by_ip in (data.get("ips") or {}).items()}
+        alerted = set(data.get("alerted") or [])
         with self._lock:
-            self._hours, self._reset_ms = hours, reset_ms
+            self._hours, self._reset_ms, self._ips, self._alerted = hours, reset_ms, ips, alerted
+
+
+def append_markout_log(log_dir: str, scored: List[Tuple[PendingFill, Optional[float], Optional[float]]]) -> None:
+    """Append each fill, with its mid at the horizon and its markout, to the markout log of its UTC day."""
+    by_day: Dict[str, list] = {}
+    for fill, mid, markout in scored:
+        day = datetime.fromtimestamp(fill.fill_ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+        by_day.setdefault(day, []).append([fill.fill_ms, fill.hotkey, fill.trade_pair.trade_pair_id, fill.side,
+                                           fill.ref_mid, "" if mid is None else mid, fill.notional,
+                                           "" if markout is None else markout])
+    os.makedirs(log_dir, exist_ok=True)
+    for day, rows in by_day.items():
+        path = os.path.join(log_dir, f"{day}.csv")
+        is_new = not os.path.exists(path)
+        with open(path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if is_new:
+                writer.writerow(MARKOUT_LOG_COLUMNS)
+            writer.writerows(rows)

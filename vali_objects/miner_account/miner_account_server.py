@@ -130,7 +130,7 @@ class MinerAccountServer(RPCServerBase):
     def start_daemon(self):
         super().start_daemon()
         # The mothership scores fills for latency arbitrage (markouts) from here on
-        self._manager.start_markouts()
+        self._manager.start_markouts(slack_notifier=self.slack_notifier)
 
     def stop_daemon(self):
         self._manager.stop_markouts()
@@ -388,6 +388,10 @@ class MinerAccountServer(RPCServerBase):
                             notional: float) -> None:
         """Take a trader's fill for the markout score, which the mothership alone keeps."""
         self._manager.record_markout_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
+
+    def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
+        """Note the IP a request of the account came from, for the markout alerts the mothership alone sends."""
+        self._manager.note_request_ip(hotkey, ip, now_ms)
 
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""
