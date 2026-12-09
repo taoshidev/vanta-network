@@ -625,7 +625,7 @@ class EntityMinerRestServer(MinerRestServer):
 
     # ==================== Endpoint URL Registration ====================
 
-    def _send_endpoint_url(self, secrets: dict):
+    def _send_endpoint_url(self, miner_secrets: dict):
         """
         Send the entity miner's public endpoint URL to the validator at startup.
 
@@ -633,9 +633,9 @@ class EntityMinerRestServer(MinerRestServer):
         entity_endpoint_url in miner_secrets.json.
 
         Args:
-            secrets: The loaded miner secrets dict
+            miner_secrets: The loaded miner secrets dict
         """
-        endpoint_url = os.environ.get("ENTITY_MINER_ENDPOINT_URL") or secrets.get("entity_endpoint_url")
+        endpoint_url = os.environ.get("ENTITY_MINER_ENDPOINT_URL") or miner_secrets.get("entity_endpoint_url")
 
         if not endpoint_url:
             logger.info("[ENTITY-GW] No endpoint URL configured (set ENTITY_MINER_ENDPOINT_URL or entity_endpoint_url in secrets)")

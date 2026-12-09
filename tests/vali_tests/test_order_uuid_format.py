@@ -145,6 +145,63 @@ class TestRateLimiterPrune(unittest.TestCase):
             rl.is_allowed("new")
         self.assertEqual(set(rl.requests_history), {"new"})
 
+    def test_concurrent_callers_keep_every_count(self):
+        import threading
+        from unittest.mock import patch
+        from shared_objects.rate_limiter import RateLimiter
+        rl = RateLimiter(max_requests_per_window=10_000, rate_limit_window_duration_seconds=60)
+        clock = {"t": 1000.0}
+
+        def caller(n):
+            for i in range(500):
+                rl.is_allowed(f"k{n}-{i % 50}")
+                rl.is_allowed("shared")
+
+        with patch("shared_objects.rate_limiter.time.time", side_effect=lambda: clock["t"]):
+            rl.is_allowed("seed")
+            clock["t"] = 1100.0  # the next call prunes while the others write
+            threads = [threading.Thread(target=caller, args=(n,)) for n in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+        self.assertEqual(rl.requests_history["shared"][1], 8 * 500)
+
+
+class TestLimitOrderCountOutsideUnitTests(unittest.TestCase):
+
+    def test_unfilled_count_is_served_in_production(self):
+        from unittest.mock import MagicMock
+        from vali_objects.utils.limit_order.limit_order_server import LimitOrderServer
+        server = object.__new__(LimitOrderServer)
+        server.running_unit_tests = False
+        server._manager = MagicMock()
+        server._manager._count_unfilled_orders_for_hotkey.return_value = 7
+        self.assertEqual(server.count_unfilled_orders_for_hotkey_rpc("5HK"), 7)
+
+
+class TestGatewaySetEndpoint(unittest.TestCase):
+
+    def test_set_endpoint_is_sent_with_a_nonce(self):
+        import json
+        import os
+        from unittest.mock import MagicMock, patch
+        from bittensor_wallet import Keypair
+        from vanta_api.entity_miner_rest_server import EntityMinerRestServer
+        gw = object.__new__(EntityMinerRestServer)
+        gw._coldkey = Keypair.create_from_uri("//Alice")
+        gw._hotkey = Keypair.create_from_uri("//Bob")
+        gw._validator_url = "http://validator"
+        with patch.dict(os.environ, {"ENTITY_MINER_ENDPOINT_URL": ""}), \
+                patch("requests.post", return_value=MagicMock(status_code=200)) as post:
+            gw._send_endpoint_url({"entity_endpoint_url": "https://gw.example"})
+        post.assert_called_once()
+        payload = post.call_args.kwargs["json"]
+        self.assertTrue(payload["nonce"])
+        signed = {k: payload[k] for k in ("endpoint_url", "entity_coldkey", "entity_hotkey", "nonce", "timestamp")}
+        signed["action"] = "set_endpoint"
+        self.assertTrue(gw._coldkey.verify(json.dumps(signed, sort_keys=True).encode(), bytes.fromhex(payload["signature"])))
+
 
 if __name__ == "__main__":
     unittest.main()

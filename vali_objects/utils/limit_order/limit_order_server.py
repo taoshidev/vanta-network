@@ -367,9 +367,6 @@ class LimitOrderServer(RPCServerBase):
         Returns:
             Count of unfilled orders
         """
-        if not self.running_unit_tests:
-            raise Exception('count_unfilled_orders_for_hotkey_rpc can only be called in unit test mode')
-
         return self._manager._count_unfilled_orders_for_hotkey(miner_hotkey)
 
     def get_position_for_rpc(self, hotkey, order):
