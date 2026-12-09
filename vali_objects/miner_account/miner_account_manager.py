@@ -23,6 +23,8 @@ from vali_objects.vali_config import TradePairCategory, ValiConfig, RPCConnectio
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
 from vali_objects.miner_account.account_snapshot import AccountSnapshot
+from vali_objects.miner_account.markout import (MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS, MID_LOOKBACKS_MS,
+                                                MarkoutTracker, last_mid)
 from vali_objects.miner_account.speed_bump import SpeedBump
 from vali_objects.miner_account.standard_miner import StandardMinerAccount
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
@@ -419,6 +421,12 @@ class MinerAccountManager(ValidatorBroadcastBase):
         self.REGISTERED_AFTER_CUTOFF_FILE = ValiBkpUtils.get_registered_after_cutoff_file_location(
             running_unit_tests=running_unit_tests
         )
+        self.MARKOUT_SCORES_FILE = ValiBkpUtils.get_markout_scores_file_location(running_unit_tests=running_unit_tests)
+
+        # The markout score (latency arbitrage), kept on the mothership alone between start_markouts and stop_markouts
+        self._markouts: Optional[MarkoutTracker] = None
+        self._markouts_stop: Optional[threading.Event] = None  # stops the scoring thread
+        self._live_price_client = None  # for the mid at a fill's horizon, made when first needed
 
         # Load from disk
         self._load_accounts_from_disk()
@@ -921,11 +929,12 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
     # ==================== Speed Bump ====================
 
-    def set_speed_bump(self, hotkey: str, on: bool, source: str,
-                       now_ms: Optional[int] = None) -> Tuple[bool, str, Optional[SpeedBump]]:
+    def set_speed_bump(self, hotkey: str, on: bool, source: str, now_ms: Optional[int] = None,
+                       refuse_if_off_after_ms: Optional[int] = None) -> Tuple[bool, str, Optional[SpeedBump]]:
         """Turn a miner's or subaccount's speed bump on or off, as the mothership alone does (the others take its
         broadcast). Returns whether it is now as asked, a message, and the record held. An HL-linked subaccount is
-        refused: its orders are never held."""
+        refused: its orders are never held. refuse_if_off_after_ms is the markout score's: it counts fills from then,
+        so a speed bump turned off after then is one an admin turned off since, which the score must restart for."""
         now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
         if not self.is_mothership:
             return False, "Speed bumps are set on the mothership", None
@@ -939,6 +948,9 @@ class MinerAccountManager(ValidatorBroadcastBase):
             state = "on" if on else "off"
             if account.speed_bump_on == on:
                 return True, f"The speed bump of {hotkey} is already {state}", held
+            if (on and held is not None and refuse_if_off_after_ms is not None
+                    and held.changed_ms > refuse_if_off_after_ms):
+                return False, f"The speed bump of {hotkey} was turned off after the fills asking to turn it on", held
             # A change always lands after the one held, so every validator takes it
             bump = SpeedBump(on, max(now_ms, held.changed_ms + 1) if held else now_ms, source)
             account.speed_bump = bump
@@ -970,6 +982,122 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
         return self._handle_incoming_broadcast(synapse_data=bumps_data, sender_hotkey=sender_hotkey,
                                                broadcast_name="SpeedBumps", update_callback=adopt)
+
+    # ==================== Markout Score ====================
+
+    def start_markouts(self, mid_at=None) -> bool:
+        """On the mothership, start keeping the markout score from the one saved, scoring fills on a thread of its
+        own (none in unit tests, which call process_markouts). The other validators keep none and take the
+        mothership's speed bumps. mid_at(trade pair, ms) gives our mid at a time; by default the live feeds'.
+        Returns whether it started."""
+        if not self.is_mothership or self._markouts is not None:
+            return False
+        tracker = MarkoutTracker(mid_at or self._live_mid_at)
+        try:
+            tracker.load(ValiUtils.get_vali_json_file_dict(self.MARKOUT_SCORES_FILE))
+        except Exception as e:
+            logger.error(f"[MARKOUT] Unreadable markout scores, starting from none: {e}")
+        self._markouts = tracker
+        if not self.running_unit_tests:
+            self._markouts_stop = threading.Event()
+            threading.Thread(target=self._markout_loop, args=(tracker, self._markouts_stop), daemon=True,
+                             name="MarkoutScore").start()
+        logger.info("[MARKOUT] Keeping the markout score")
+        return True
+
+    def stop_markouts(self, now_ms: Optional[int] = None) -> None:
+        """Stop keeping the markout score, saving it first; start_markouts takes it up again."""
+        tracker, self._markouts = self._markouts, None
+        if tracker is None:
+            return
+        if self._markouts_stop is not None:
+            self._markouts_stop.set()
+        try:
+            self._save_markouts(tracker, TimeUtil.now_in_millis() if now_ms is None else now_ms)
+        except Exception as e:
+            logger.error(f"[MARKOUT] Could not save the markout scores: {e}")
+
+    def record_markout_fill(self, hotkey: str, trade_pair, fill_ms: int, side: int, ref_mid: float,
+                            notional: float) -> None:
+        """Take a trader's fill for the markout score: side 1 bought, -1 sold; ref_mid the mid of the quote it was
+        priced on; notional in USD. Dropped where no score is kept (not the mothership) and for an HL-linked
+        subaccount, which is never scored."""
+        tracker = self._markouts
+        if tracker is None:
+            return
+        account = self.accounts.get(hotkey)
+        if account is not None and account.is_hl_linked:
+            return
+        tracker.record_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
+
+    def process_markouts(self, now_ms: Optional[int] = None,
+                         tracker: Optional[MarkoutTracker] = None) -> List[str]:
+        """Score the fills whose horizon has passed, and turn on the speed bump of every account whose score over
+        either window has reached MARKOUT_SPEED_BUMP_Z. Returns the hotkeys turned on. tracker: the one to score, by
+        default the one kept; the scoring thread passes its own, so that after a stop and a start it never scores the
+        next one."""
+        tracker = self._markouts if tracker is None else tracker
+        if tracker is None:
+            return []
+        now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
+        turned_on = []
+        for hotkey in tracker.process_due(now_ms, self._speed_bump_off_ms):
+            score = tracker.highest_score(hotkey, now_ms)
+            if score.z < ValiConfig.MARKOUT_SPEED_BUMP_Z:
+                continue
+            account = self.accounts.get(hotkey)
+            if account is None or account.speed_bump_on or account.is_hl_linked:
+                continue
+            # An admin may have turned it off while this pass fetched its mids: the score restarts first
+            done, message, _ = self.set_speed_bump(hotkey, True, "markout", now_ms=now_ms,
+                                                   refuse_if_off_after_ms=tracker.reset_ms_of(hotkey))
+            logger.warning(f"[MARKOUT] {hotkey} scored {score.z:.2f} over {score.clusters} merged fills in "
+                           f"{score.window_ms // ValiConfig.DAILY_MS} days (markouts ${score.markout_usd:,.0f} on "
+                           f"${score.notional_usd:,.0f}): {message}")
+            if done:
+                turned_on.append(hotkey)
+        return turned_on
+
+    def _speed_bump_off_ms(self, hotkey: str) -> Optional[int]:
+        """When the account's speed bump was turned off, if it is off (only an admin turns one off): its markout
+        score restarts from then."""
+        account = self.accounts.get(hotkey)
+        bump = account.speed_bump if account is not None else None
+        return bump.changed_ms if bump is not None and not bump.on else None
+
+    def _live_mid_at(self, trade_pair, at_ms: int) -> Optional[float]:
+        """Our own mid at at_ms: the last quote at or before it in the live feeds."""
+        if self._live_price_client is None:
+            from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
+            self._live_price_client = LivePriceFetcherClient(connection_mode=self.connection_mode,
+                                                             running_unit_tests=self.running_unit_tests)
+        for lookback_ms in MID_LOOKBACKS_MS:
+            sources = self._live_price_client.get_ws_price_sources_in_window(trade_pair, at_ms - lookback_ms, at_ms)
+            mid = last_mid(sources, at_ms)
+            if mid is not None:
+                return mid
+        return None
+
+    def _markout_loop(self, tracker: MarkoutTracker, stop: threading.Event) -> None:
+        last_save_ms = 0
+        while not stop.wait(MARKOUT_INTERVAL_S):
+            try:
+                self.process_markouts(tracker=tracker)
+                now_ms = TimeUtil.now_in_millis()
+                if now_ms - last_save_ms >= MARKOUT_SAVE_INTERVAL_MS:
+                    last_save_ms = now_ms
+                    self._save_markouts(tracker, now_ms)
+            except Exception as e:
+                logger.error(f"[MARKOUT] Scoring failed: {e}")
+
+    def _save_markouts(self, tracker: MarkoutTracker, now_ms: int) -> None:
+        data = tracker.snapshot_if_changed(now_ms)
+        if data is not None:
+            try:
+                ValiBkpUtils.write_file(self.MARKOUT_SCORES_FILE, data)
+            except Exception:
+                tracker.mark_unsaved()  # so that the next save writes it
+                raise
 
     def _collateral_size(self, account: MinerAccount, timestamp_ms: Optional[int]) -> float:
         # The minimum collateral rule never binds a standard miner, which posts no minimum: it reads as meeting it

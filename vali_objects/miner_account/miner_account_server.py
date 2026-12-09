@@ -127,6 +127,15 @@ class MinerAccountServer(RPCServerBase):
         self.daemon_interval_s = MinerAccountServer._seconds_until_next_utc_hour()
         return f"MinerAccount daemon iteration complete. Snapshots taken: {count}."
 
+    def start_daemon(self):
+        super().start_daemon()
+        # The mothership scores fills for latency arbitrage (markouts) from here on
+        self._manager.start_markouts()
+
+    def stop_daemon(self):
+        self._manager.stop_markouts()
+        super().stop_daemon()
+
     # ==================== Setup Methods ====================
 
     def set_is_mothership(self, is_mothership: bool):
@@ -374,6 +383,11 @@ class MinerAccountServer(RPCServerBase):
             synapse.error_message = f"Error processing the speed bumps: {e}"
             logger.error(f"Exception in receive_speed_bumps: {e}")
         return synapse
+
+    def record_markout_fill(self, hotkey: str, trade_pair, fill_ms: int, side: int, ref_mid: float,
+                            notional: float) -> None:
+        """Take a trader's fill for the markout score, which the mothership alone keeps."""
+        self._manager.record_markout_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
 
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""

@@ -2671,8 +2671,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if not self.can_access_tier(api_key, 500):
             return jsonify({'error': 'Speed bump endpoint requires tier 500 access'}), 403
 
-        data = request.get_json(silent=True) or {}
-        on = data.get('on')
+        data = request.get_json(silent=True)
+        on = data.get('on') if isinstance(data, dict) else None
         if not isinstance(on, bool):
             return jsonify({'error': 'on must be true or false'}), 400
 

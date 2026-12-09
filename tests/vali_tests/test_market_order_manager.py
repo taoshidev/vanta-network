@@ -760,6 +760,45 @@ class TestMarketOrderManager(TestBase):
         self.assertIsNone(Order.from_dict(saved).received_ms)
 
     # ============================================================================
+    # Test: fills handed to the markout score
+    # ============================================================================
+
+    def test_each_fill_is_handed_to_the_markout_score(self):
+        with patch.object(self.market_order_manager._miner_account_client, "record_markout_fill") as record:
+            opened, _ = self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0)
+            closed, _ = self.execute(self.DEFAULT_MINER_HOTKEY, "order_2", OrderType.FLAT, 1010.0)
+
+        self.assertEqual(record.call_count, 2)
+        for call, order, side, mid in zip(record.call_args_list, (opened, closed), (1, -1), (1000.0, 1010.0)):
+            hotkey, trade_pair, fill_ms, call_side, ref_mid, notional = call.args
+            self.assertEqual((hotkey, trade_pair, call_side, ref_mid, notional),
+                             (self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR, side, mid, abs(order.value)))
+            self.assertAlmostEqual(fill_ms, TimeUtil.now_in_millis(), delta=60_000)
+
+    def test_a_hyperliquid_fill_is_not_scored(self):
+        with patch.object(self.market_order_manager._miner_account_client, "record_markout_fill") as record:
+            self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0,
+                         order_src=OrderSource.HYPERLIQUID)
+        record.assert_not_called()
+
+    def test_a_resting_order_fill_is_not_scored(self):
+        # A resting order fills when our own quotes reach it: there is nothing to time against them
+        with patch.object(self.market_order_manager._miner_account_client, "record_markout_fill") as record:
+            self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0,
+                         order_src=OrderSource.LIMIT_FILLED)
+            self.execute(self.DEFAULT_MINER_HOTKEY, "order_2", OrderType.FLAT, 1010.0,
+                         order_src=OrderSource.BRACKET_FILLED)
+        record.assert_not_called()
+
+    def test_the_markout_score_never_fails_an_order(self):
+        with patch.object(self.market_order_manager._miner_account_client, "record_markout_fill",
+                          side_effect=RuntimeError("down")):
+            order, position = self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0)
+        self.assertEqual(position.orders[-1].order_uuid, "order_1")
+        stored = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)
+        self.assertEqual([o.order_uuid for p in stored for o in p.orders], ["order_1"])
+
+    # ============================================================================
     # Test: equity fills from Nasdaq Basic quotes
     # ============================================================================
 

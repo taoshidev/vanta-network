@@ -14,6 +14,7 @@ from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from vali_objects.miner_account.miner_account_server import MinerAccountServer
 from vali_objects.miner_account.speed_bump import SpeedBump
+from vali_objects.statistics.miner_statistics_manager import MinerStatisticsManager
 from vali_objects.vali_config import RPCConnectionMode, ValiConfig
 from vanta_api.validator_rest_server import ValidatorRestServer
 
@@ -193,7 +194,7 @@ class TestSpeedBumpEndpoint(TestBase):
         self.server.is_valid_api_key.return_value = False
         self.assertEqual(self.post({"on": True}).status_code, 401)
         self.server.is_valid_api_key.return_value = True
-        for body in ({}, {"on": "true"}, {"on": 1}, None):
+        for body in ({}, {"on": "true"}, {"on": 1}, None, [1], "on"):
             with self.subTest(body=body):
                 self.assertEqual(self.post(body).status_code, 400)
         self.server._miner_account_client.set_speed_bump.assert_not_called()
@@ -204,3 +205,20 @@ class TestSpeedBumpEndpoint(TestBase):
         response = self.post({"on": False})
         self.assertEqual((response.status_code, response.get_json()["error"]),
                          (400, "Speed bumps are set on the mothership"))
+
+
+class TestSpeedBumpInStatistics(TestBase):
+
+    def test_statistics_show_only_whether_it_is_on(self):
+        stats = object.__new__(MinerStatisticsManager)
+        stats._miner_account_client = MagicMock()
+        stats._miner_account_client.get_miner_account_size.return_value = 300.0
+        record = {"account_size": 300.0}
+        for bump, shown in ((SpeedBump(True, T, "markout").to_dict(), True),
+                            (SpeedBump(False, T, "admin").to_dict(), False), (None, False)):
+            with self.subTest(bump=bump):
+                stats._miner_account_client.accounts_dict.return_value = {
+                    MINER: [record, {"buying_power": 1.0, "speed_bump": bump}]}
+                info = stats.prepare_account_sizes({MINER: None}, T)[MINER]["account_size_statistics"]
+                self.assertIs(info["speed_bump"], shown)
+                self.assertEqual(info["account_sizes"], [record, {"buying_power": 1.0, "speed_bump": shown}])

@@ -554,6 +554,10 @@ class MinerStatisticsManager:
             account_records = account_size_object.get(hotkey, [])
             # cash_balance and total_borrowed_amount are stored on the last record
             last_record = account_records[-1] if account_records else {}
+            if "speed_bump" in last_record:
+                # Statistics show only whether the speed bump is on, as the dashboards do
+                last_record = dict(last_record, speed_bump=bool((last_record["speed_bump"] or {}).get("on")))
+                account_records = account_records[:-1] + [last_record]
 
             result[hotkey] = {
                 "account_size_statistics": {

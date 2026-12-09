@@ -3,6 +3,7 @@
 Modularize the logic that was originally in validator.py. No IPC communication here.
 """
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
+from vali_objects.miner_account.markout import MARKOUT_SOURCES
 from vali_objects.miner_account.miner_account_manager import MinerAccount
 from vali_objects.trade_pair import TradePairSource
 from vali_objects.vali_dataclasses.price_source import PriceSource
@@ -180,7 +181,23 @@ class MarketOrderManager():
                 slippage, is_hl_taker, trigger_price, received_ms=received_ms,
             )
             logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} completed in {TimeUtil.now_in_millis() - _start}ms")
-            return OrderExecution(order, position, binding_cap)
+
+        # Once the fill is saved and the position lock released
+        self._record_markout_fill(hotkey, trade_pair, order)
+        return OrderExecution(order, position, binding_cap)
+
+    def _record_markout_fill(self, hotkey: str, trade_pair: TradePair, order: Order) -> None:
+        """Hand a fill a trader's request made to the markout score, priced on the mid of the quote it filled on. The
+        mothership scores it and the other validators drop it; a failure here never fails the order."""
+        if order.src not in MARKOUT_SOURCES:
+            return
+        try:
+            ref_mid = (order.bid + order.ask) / 2 if order.bid > 0 and order.ask > 0 else order.price
+            self._miner_account_client.record_markout_fill(
+                hotkey, trade_pair, TimeUtil.now_in_millis(), 1 if order.quantity > 0 else -1, ref_mid,
+                abs(order.value))
+        except Exception as e:
+            logger.error(f"[MARKOUT] Could not hand fill {order.order_uuid} of {hotkey} to the markout score: {e}")
 
     def _find_committed_order(
         self,

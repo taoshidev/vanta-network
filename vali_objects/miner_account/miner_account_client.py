@@ -298,6 +298,12 @@ class MinerAccountClient(RPCClientBase):
         """Receive a SpeedBumps synapse (for axon attachment)."""
         return self._server.receive_speed_bumps_rpc(synapse)
 
+    def record_markout_fill(self, hotkey: str, trade_pair, fill_ms: int, side: int, ref_mid: float,
+                            notional: float) -> None:
+        """Hand a trader's fill to the markout score, which the mothership alone keeps: side 1 bought, -1 sold;
+        ref_mid the mid of the quote it was priced on; notional in USD."""
+        self._server.record_markout_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
+
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""
         return self._server.get_collateral_account_size(hotkey, timestamp_ms)
