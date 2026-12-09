@@ -985,6 +985,11 @@ class MinerAccountManager(ValidatorBroadcastBase):
         return self._handle_incoming_broadcast(synapse_data=bumps_data, sender_hotkey=sender_hotkey,
                                                broadcast_name="SpeedBumps", update_callback=adopt)
 
+    def get_speed_bumped_hotkeys(self) -> List[str]:
+        """The accounts whose speed bump is on, whose requests the validator holds (ValiConfig.SPEED_BUMP_MS)."""
+        with self._accounts_lock:
+            return [hotkey for hotkey, account in self.accounts.items() if account.speed_bump_on]
+
     # ==================== Markout Score ====================
 
     def start_markouts(self, mid_at=None, slack_notifier=None) -> bool:
@@ -1035,9 +1040,10 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
     def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
         """Note the IP a request of the account came from, for the markout alerts. Kept where the score is (the
-        mothership), and never broadcast or put in the checkpoint."""
+        mothership), and never broadcast or put in the checkpoint. Not for a hotkey with no account (one sent for a
+        subaccount never created, whose order is refused), so requests cannot grow the IPs kept without end."""
         tracker = self._markouts
-        if tracker is None or not ip:
+        if tracker is None or not ip or hotkey not in self.accounts:
             return
         tracker.note_request_ip(hotkey, ip, TimeUtil.now_in_millis() if now_ms is None else now_ms)
 

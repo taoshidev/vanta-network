@@ -1,6 +1,8 @@
 import math
 from typing import NamedTuple
 
+from vali_objects.enums.order_type_enum import OrderType
+from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_config import ValiConfig
 from vali_objects.trade_pair import TradePair
 
@@ -84,3 +86,49 @@ def convert_order_sizes(
     leverage = value / balance
 
     return quantity, leverage, value
+
+
+def validate_sltp_against_price(order_type, stop_loss, take_profit, reference_price, order_uuid=None):
+    """
+    Validate stop loss and take profit values against a reference price.
+
+    Args:
+        order_type: OrderType.LONG or OrderType.SHORT
+        stop_loss: Stop loss price (or None)
+        take_profit: Take profit price (or None)
+        reference_price: The price to validate against (fill price or limit price)
+        order_uuid: Optional order UUID for error messages
+
+    Raises:
+        SignalException: If validation fails
+    """
+    order_id = f"[{order_uuid}]" if order_uuid else ""
+
+    if order_type == OrderType.LONG:
+        # For LONG: SL must be below reference, TP must be above reference
+        if stop_loss is not None and stop_loss >= reference_price:
+            raise SignalException(
+                f"Invalid LONG bracket order {order_id}: "
+                f"stop_loss ({stop_loss}) must be < reference_price ({reference_price})"
+            )
+        if take_profit is not None and take_profit <= reference_price:
+            raise SignalException(
+                f"Invalid LONG bracket order {order_id}: "
+                f"take_profit ({take_profit}) must be > reference_price ({reference_price})"
+            )
+    elif order_type == OrderType.SHORT:
+        # For SHORT: SL must be above reference, TP must be below reference
+        if stop_loss is not None and stop_loss <= reference_price:
+            raise SignalException(
+                f"Invalid SHORT bracket order {order_id}: "
+                f"stop_loss ({stop_loss}) must be > reference_price ({reference_price})"
+            )
+        if take_profit is not None and take_profit >= reference_price:
+            raise SignalException(
+                f"Invalid SHORT bracket order {order_id}: "
+                f"take_profit ({take_profit}) must be < reference_price ({reference_price})"
+            )
+    else:
+        raise SignalException(
+            f"Invalid order type for bracket order {order_id}: {order_type}. Must be LONG or SHORT"
+        )

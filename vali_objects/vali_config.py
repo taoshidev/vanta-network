@@ -358,6 +358,11 @@ class ValiConfig:
     MARKOUT_SPEED_BUMP_Z = 5.0
     MARKOUT_ALERT_Z = 3.0
     MARKOUT_MAX_MOVE = 0.02  # a fill whose mid moved more than this over the horizon is left out as bad data
+    # Every request from an account whose speed bump is on is processed SPEED_BUMP_MS after it arrived, as if it
+    # arrived then. A fill at that time takes no websocket price older than SPEED_BUMP_MS: it takes the REST prices
+    # instead (one without a bid and ask with the spread of the newest quote), and a market order is refused if there
+    # are none.
+    SPEED_BUMP_MS = 3000
     # Cross-process order/sync coordination (spec R2.4): an in-flight order registration on
     # CommonDataServer older than this is treated as abandoned (the producer — e.g. vanta-orders —
     # crashed mid-order) and reaped, so it can't block position sync forever. Must comfortably

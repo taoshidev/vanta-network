@@ -14,9 +14,11 @@ Focuses on:
 - Quote (bid/ask) handling
 """
 import unittest
+from unittest.mock import patch
 from time_util.time_util import TimeUtil
-from vali_objects.vali_config import TradePair
-from vali_objects.vali_dataclasses.price_source import PriceSource
+from vali_objects.enums.order_type_enum import OrderType
+from vali_objects.vali_config import TradePair, ValiConfig
+from vali_objects.vali_dataclasses.price_source import NASDAQ_BASIC_SOURCE, POLYGON_WS_SOURCE, PriceSource
 from vali_objects.price_fetcher.live_price_fetcher import LivePriceFetcher
 from vali_objects.utils.vali_utils import ValiUtils
 
@@ -396,6 +398,107 @@ class TestLivePriceFetcher(unittest.TestCase):
 
         # Crypto should always be open
         self.assertTrue(is_open)
+
+
+class TestMaxPriceAge(unittest.TestCase):
+    """max_price_age_ms (a request the account's speed bump held): no websocket price older than it is used. Such a
+    price sends the pair to REST, and when REST has nothing the pair has no price at all."""
+
+    def setUp(self):
+        self.fetcher = LivePriceFetcher(secrets=ValiUtils.get_secrets(running_unit_tests=True), disable_ws=True,
+                                        running_unit_tests=True)
+        self.now_ms = TimeUtil.now_in_millis()
+
+    def source(self, price, age_ms, websocket=True, source="test"):
+        return PriceSource(source=source, timespan_ms=0, open=price, close=price, high=price, low=price, vwap=price,
+                           start_ms=self.now_ms - age_ms, websocket=websocket, lag_ms=0, bid=price, ask=price)
+
+    def btc_prices(self, websocket_age_ms, rest=None, **kwargs):
+        """BTCUSDC (Hyperliquid) from a websocket price of the given age and, when asked, a REST price."""
+        websocket = self.source(100.0, websocket_age_ms)
+        with patch.object(self.fetcher.hyperliquid_data_service, "get_closes_websocket",
+                          return_value={TradePair.BTCUSDC: websocket}), \
+                patch.object(self.fetcher, "dual_rest_get",
+                             return_value=({}, {}, {TradePair.BTCUSDC: rest} if rest else {})) as rest_get:
+            sources = self.fetcher.get_sorted_price_sources_for_trade_pair(TradePair.BTCUSDC, self.now_ms, **kwargs)
+        return [s.close for s in sources] if sources else None, rest_get.called
+
+    def test_a_price_within_the_age_is_used(self):
+        self.assertEqual(self.btc_prices(2000, max_price_age_ms=3000), ([100.0], False))
+
+    def test_an_older_price_goes_to_rest(self):
+        rest = self.source(101.0, 0, websocket=False)
+        self.assertEqual(self.btc_prices(4000, rest=rest, max_price_age_ms=3000), ([101.0], True))
+
+    def test_an_older_price_is_not_used_when_rest_has_nothing(self):
+        self.assertEqual(self.btc_prices(4000, max_price_age_ms=3000), (None, True))
+
+    def test_without_it_the_usual_age_holds(self):
+        self.assertEqual(self.btc_prices(4000), ([100.0], False))
+        # Older than WEBSOCKET_PRICE_MAX_AGE_MS: REST first, then the websocket price when REST has nothing
+        self.assertEqual(self.btc_prices(ValiConfig.WEBSOCKET_PRICE_MAX_AGE_MS + 1000), ([100.0], True))
+
+    def test_a_younger_fmv_stands_in_for_an_older_nasdaq_quote(self):
+        # Within WEBSOCKET_PRICE_MAX_AGE_MS the Nasdaq Basic quote replaces FMV, but it is older than the hold
+        quote = self.source(100.0, 5000, source=NASDAQ_BASIC_SOURCE)
+        fmv = self.source(100.5, 500, source=POLYGON_WS_SOURCE)
+        with patch.object(self.fetcher, "nasdaq_quotes_enabled", return_value=True), \
+                patch.object(self.fetcher, "databento_data_service", None), \
+                patch.object(self.fetcher.polygon_nasdaq_basic_data_service, "get_closes_websocket",
+                             return_value={TradePair.AAPL: quote}), \
+                patch.object(self.fetcher.polygon_data_service, "get_closes_websocket",
+                             return_value={TradePair.AAPL: fmv}), \
+                patch.object(self.fetcher, "dual_rest_get", return_value=({}, {}, {})):
+            held = self.fetcher.get_sorted_price_sources_for_trade_pair(TradePair.AAPL, self.now_ms,
+                                                                        max_price_age_ms=3000)
+            not_held = self.fetcher.get_sorted_price_sources_for_trade_pair(TradePair.AAPL, self.now_ms)
+        self.assertEqual([s.source for s in held], [POLYGON_WS_SOURCE])
+        self.assertEqual([s.source for s in not_held], [NASDAQ_BASIC_SOURCE])
+
+    def test_a_rest_price_without_a_bid_and_ask_takes_the_spread_of_the_older_quote(self):
+        # Too old to fill on, the quote 99.9 / 100.1 still gives the spread. Hyperliquid's REST has the mid alone.
+        quote = PriceSource(source="test", open=100.0, close=100.0, start_ms=self.now_ms - 4000, websocket=True,
+                            bid=99.9, ask=100.1)
+        for mid, bid, ask in ((100.0, 99.9, 100.1),  # the book has not changed: the quote's own bid and ask
+                              (101.0, 100.899, 101.101)):  # it has moved: the same spread around the new mid
+            rest = PriceSource(source="test_rest", open=mid, close=mid, start_ms=self.now_ms)
+            with patch.object(self.fetcher.hyperliquid_data_service, "get_closes_websocket",
+                              return_value={TradePair.BTCUSDC: quote}), \
+                    patch.object(self.fetcher, "dual_rest_get", return_value=({}, {}, {TradePair.BTCUSDC: rest})):
+                held = self.fetcher.get_sorted_price_sources_for_trade_pair(TradePair.BTCUSDC, self.now_ms,
+                                                                            max_price_age_ms=3000)
+                not_held = self.fetcher.get_sorted_price_sources_for_trade_pair(
+                    TradePair.BTCUSDC, self.now_ms + ValiConfig.WEBSOCKET_PRICE_MAX_AGE_MS)
+            self.assertEqual(len(held), 1)
+            self.assertAlmostEqual(held[0].bid, bid)
+            self.assertAlmostEqual(held[0].ask, ask)
+            # A buy lifts that ask
+            self.assertAlmostEqual(held[0].parse_appropriate_price(self.now_ms, False, OrderType.LONG, OrderType.LONG),
+                                   ask)
+            self.assertEqual((rest.bid, rest.ask), (0.0, 0.0))
+            # An order not held fills on a REST price as before, at its mid
+            self.assertEqual([(s.bid, s.ask) for s in not_held if not s.websocket], [(0.0, 0.0)])
+
+    def test_an_equity_bar_takes_the_spread_of_the_newest_quote(self):
+        quote = PriceSource(source=NASDAQ_BASIC_SOURCE, open=100.0, close=100.0, start_ms=self.now_ms - 5000,
+                            websocket=True, bid=99.9, ask=100.1)
+        fmv = self.source(100.0, 6000, source=POLYGON_WS_SOURCE)
+        bar = PriceSource(source="test_rest", open=100.0, close=100.0, start_ms=self.now_ms - 1000)
+        # The Nasdaq Basic quote is the newest. Without it FMV is, a quote with no spread: the bar still gets a bid
+        # and ask, which the equity slippage model needs.
+        for nasdaq_quotes, spread in (({TradePair.AAPL: quote}, (99.9, 100.1)), ({}, (100.0, 100.0))):
+            with patch.object(self.fetcher, "nasdaq_quotes_enabled", return_value=True), \
+                    patch.object(self.fetcher, "databento_data_service", None), \
+                    patch.object(self.fetcher.polygon_nasdaq_basic_data_service, "get_closes_websocket",
+                                 return_value=nasdaq_quotes), \
+                    patch.object(self.fetcher.polygon_data_service, "get_closes_websocket",
+                                 return_value={TradePair.AAPL: fmv}), \
+                    patch.object(self.fetcher, "dual_rest_get", return_value=({TradePair.AAPL: bar}, {}, {})):
+                held = self.fetcher.get_sorted_price_sources_for_trade_pair(TradePair.AAPL, self.now_ms,
+                                                                            max_price_age_ms=3000)
+            self.assertEqual([s.source for s in held], ["test_rest"])
+            self.assertAlmostEqual(held[0].bid, spread[0])
+            self.assertAlmostEqual(held[0].ask, spread[1])
 
 
 if __name__ == '__main__':

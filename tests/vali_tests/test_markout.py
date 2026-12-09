@@ -433,12 +433,19 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
             "Could not read the coldkey from the metagraph: down",
         ])
 
+    def test_only_the_ips_of_accounts_that_exist_are_kept(self):
+        # A request sent for a subaccount never created is refused, and would grow the IPs kept without end
+        self.manager.note_request_ip(MINER, "1.1.1.1", T)
+        self.manager.note_request_ip(f"{MINER}_7", "1.1.1.1", T)
+        self.assertEqual(self.manager._markouts.shared_ips(MINER, 0), {"1.1.1.1": []})
+
     def test_an_alert_on_a_subaccount_counts_the_other_subaccounts_of_its_entity(self):
         slack = self.manager._markout_slack = MagicMock()
         subaccount = "entity_hotkey_1"
         self.manager.get_or_create(subaccount)
         outsiders = [f"outsider{i:02d}" for i in range(11)]
         for hotkey in [subaccount, "entity_hotkey_3", "entity_hotkey_4", *outsiders]:
+            self.manager.get_or_create(hotkey)
             self.manager.note_request_ip(hotkey, "9.9.9.9", T)
         self.manager._metagraph_client = MagicMock()
         self.manager._metagraph_client.get_neurons.return_value = [SimpleNamespace(hotkey="entity_hotkey",
@@ -510,6 +517,7 @@ class TestMarkoutsOnTheMothership(MidsMixin, TestBase):
         self.assertIs(server._manager._markout_slack, slack)
         server.record_markout_fill(MINER, TradePair.BTCUSDC, T, 1, REF, NOTIONAL)
         self.assertEqual(len(server._manager._markouts._pending), 1)
+        server._manager.get_or_create(MINER)
         server.note_request_ip(MINER, "1.1.1.1", T)
         self.assertEqual(server._manager._markouts.shared_ips(MINER, T), {"1.1.1.1": []})
 

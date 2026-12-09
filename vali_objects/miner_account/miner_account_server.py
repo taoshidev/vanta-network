@@ -370,6 +370,10 @@ class MinerAccountServer(RPCServerBase):
         """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record)."""
         return self._manager.set_speed_bump(hotkey, on, source)
 
+    def get_speed_bumped_hotkeys(self) -> list:
+        """The accounts whose speed bump is on."""
+        return self._manager.get_speed_bumped_hotkeys()
+
     def receive_speed_bumps_rpc(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
         """Receive a SpeedBumps synapse (RPC method for the axon handler)."""
         try:

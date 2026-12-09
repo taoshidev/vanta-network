@@ -11,6 +11,7 @@ from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.exceptions.bracket_order_exception import BracketOrderException
 from shared_objects.locks.position_lock import PositionLocks
+from vali_objects.utils.limit_order.order_utils import validate_sltp_against_price
 from vali_objects.utils.limit_order.order_trigger import (
     build_limit_price_sources,
     evaluate_order_trigger,
@@ -159,49 +160,7 @@ class LimitOrderManager(CacheController):
     # ==================== Validation Helper Methods ====================
 
     def _validate_sltp_against_price(self, order_type, stop_loss, take_profit, reference_price, order_uuid=None):
-        """
-        Validate stop loss and take profit values against a reference price.
-
-        Args:
-            order_type: OrderType.LONG or OrderType.SHORT
-            stop_loss: Stop loss price (or None)
-            take_profit: Take profit price (or None)
-            reference_price: The price to validate against (fill price or limit price)
-            order_uuid: Optional order UUID for error messages
-
-        Raises:
-            SignalException: If validation fails
-        """
-        order_id = f"[{order_uuid}]" if order_uuid else ""
-
-        if order_type == OrderType.LONG:
-            # For LONG: SL must be below reference, TP must be above reference
-            if stop_loss is not None and stop_loss >= reference_price:
-                raise SignalException(
-                    f"Invalid LONG bracket order {order_id}: "
-                    f"stop_loss ({stop_loss}) must be < reference_price ({reference_price})"
-                )
-            if take_profit is not None and take_profit <= reference_price:
-                raise SignalException(
-                    f"Invalid LONG bracket order {order_id}: "
-                    f"take_profit ({take_profit}) must be > reference_price ({reference_price})"
-                )
-        elif order_type == OrderType.SHORT:
-            # For SHORT: SL must be above reference, TP must be below reference
-            if stop_loss is not None and stop_loss <= reference_price:
-                raise SignalException(
-                    f"Invalid SHORT bracket order {order_id}: "
-                    f"stop_loss ({stop_loss}) must be > reference_price ({reference_price})"
-                )
-            if take_profit is not None and take_profit >= reference_price:
-                raise SignalException(
-                    f"Invalid SHORT bracket order {order_id}: "
-                    f"take_profit ({take_profit}) must be < reference_price ({reference_price})"
-                )
-        else:
-            raise SignalException(
-                f"Invalid order type for bracket order {order_id}: {order_type}. Must be LONG or SHORT"
-            )
+        validate_sltp_against_price(order_type, stop_loss, take_profit, reference_price, order_uuid)
 
     def _validate_bracket_order(self, order, open_position, reference_price=None):
         """
@@ -399,10 +358,14 @@ class LimitOrderManager(CacheController):
         if self._is_transitioning_to_pro(miner_hotkey):
             raise SignalException(PRO_TRANSITION_REJECTION)
 
-    def process_limit_order(self, miner_hotkey, order, is_edit=False):
+    def process_limit_order(self, miner_hotkey, order, is_edit=False, max_price_age_ms=None, from_stop_limit=False):
         """
         RPC method to process a limit order or bracket order.
         Handles both new orders and edits (replacing existing order with same UUID).
+        max_price_age_ms: how old the price checked to fill the order on arrival may be (older goes to REST, and
+        with no price the order rests); None = WEBSOCKET_PRICE_MAX_AGE_MS.
+        from_stop_limit: the order is the limit order of a stop-limit that just triggered, so a fill on arrival is one
+        the market triggered, which the markout score leaves out.
 
         Validation responsibilities:
         - OrderProcessor (for edits): Order exists, is unfilled, trade pair matches
@@ -495,7 +458,8 @@ class LimitOrderManager(CacheController):
             )
 
             # Check if order can be filled immediately (only if market is open)
-            price_sources = self.live_price_fetcher.get_sorted_price_sources_for_trade_pair(trade_pair, order.processed_ms)
+            price_sources = self.live_price_fetcher.get_sorted_price_sources_for_trade_pair(
+                trade_pair, order.processed_ms, max_price_age_ms=max_price_age_ms)
             if price_sources and self.live_price_fetcher.is_market_open(trade_pair, order.processed_ms):
                 _ps = price_sources[0]
                 _, trigger_price, _ = evaluate_order_trigger(miner_hotkey, order, open_position, [_ps])
@@ -522,7 +486,9 @@ class LimitOrderManager(CacheController):
                     if o.order_uuid == order_uuid:
                         orders_list.pop(i)
                         break
-            fill_error = self._fill_limit_order_with_price_source(miner_hotkey, order, price_sources[0], None, is_market_order=True)
+            fill_error = self._fill_limit_order_with_price_source(miner_hotkey, order, price_sources[0], None,
+                                                                  is_market_order=True,
+                                                                  score_markout=not from_stop_limit)
             if fill_error:
                 raise SignalException(fill_error)
             logger.info(f"Filled order {order_uuid} @ market price {price_sources[0].close}")
@@ -1244,7 +1210,7 @@ class LimitOrderManager(CacheController):
 
         # 3. Process the child limit order (reuses all existing limit order logic including immediate fill check)
         try:
-            self.process_limit_order(miner_hotkey, child_order)
+            self.process_limit_order(miner_hotkey, child_order, from_stop_limit=True)
             logger.info(
                 f"[STOP_LIMIT] Created child limit order {child_uuid} from stop-limit {order.order_uuid}"
             )
@@ -1259,8 +1225,10 @@ class LimitOrderManager(CacheController):
                 order.src = OrderSource.STOP_LIMIT_CANCELLED
                 self._write_to_disk(miner_hotkey, order)
 
-    def _fill_limit_order_with_price_source(self, miner_hotkey, order, price_source, trigger_price, is_market_order=False, is_taker=None):
-        """Fill a limit order and update position. Returns error message on failure, None on success."""
+    def _fill_limit_order_with_price_source(self, miner_hotkey, order, price_source, trigger_price, is_market_order=False, is_taker=None,
+                                            score_markout=True):
+        """Fill a limit order and update position. Returns error message on failure, None on success.
+        score_markout: whether the fill counts in the markout score."""
         from vali_objects.utils.limit_order.order_utils import OrderSize
         trade_pair = order.trade_pair
         fill_time = price_source.start_ms
@@ -1313,6 +1281,7 @@ class LimitOrderManager(CacheController):
                 is_hl_taker=is_taker,
                 enforce_cooldown=is_market_order,
                 received_ms=order.received_ms,
+                score_markout=score_markout,
             )
 
             if not result:

@@ -101,6 +101,12 @@ class TestSpeedBumpThroughTheManager(TestBase):
         self.assertTrue(self.manager.accounts[SUBACCOUNT].speed_bump_on)
         self.assertFalse(self.manager.accounts[MINER].speed_bump_on)
 
+    def test_it_lists_the_accounts_whose_speed_bump_is_on(self):
+        self.manager.set_speed_bump(MINER, True, "admin", now_ms=T)
+        self.manager.set_speed_bump(SUBACCOUNT, True, "markout", now_ms=T)
+        self.manager.set_speed_bump(SUBACCOUNT, False, "admin", now_ms=T + 1)
+        self.assertEqual(self.manager.get_speed_bumped_hotkeys(), [MINER])
+
     def test_it_rides_the_disk_the_checkpoint_and_a_reset(self):
         bump = self.manager.set_speed_bump(MINER, True, "markout", now_ms=T)[2]
         self.manager.re_init_account_sizes()
@@ -205,6 +211,25 @@ class TestSpeedBumpEndpoint(TestBase):
         response = self.post({"on": False})
         self.assertEqual((response.status_code, response.get_json()["error"]),
                          (400, "Speed bumps are set on the mothership"))
+
+
+class TestSpeedBumpInCollateralData(TestBase):
+
+    def test_the_collateral_data_shows_only_whether_it_is_on(self):
+        server = object.__new__(ValidatorRestServer)
+        server._get_api_key_safe = MagicMock(return_value="key")
+        server.is_valid_api_key = MagicMock(return_value=True)
+        server._contract_client = MagicMock()
+        server._miner_account_client = MagicMock()
+        server._miner_account_client.accounts_dict.return_value = {
+            MINER: [{"account_size": 300.0}, {"buying_power": 1.0, "speed_bump": SpeedBump(True, T, "markout").to_dict()}],
+            SUBACCOUNT: [{"buying_power": 1.0, "speed_bump": None}]}
+        app = Flask(__name__)
+        app.config["TESTING"] = True
+        app.route("/collateral/", methods=["GET"])(server.get_all_collateral_data)
+        data = app.test_client().get("/collateral/").get_json()["data"]
+        self.assertEqual(data, {MINER: [{"account_size": 300.0}, {"buying_power": 1.0, "speed_bump": True}],
+                                SUBACCOUNT: [{"buying_power": 1.0, "speed_bump": False}]})
 
 
 class TestSpeedBumpInStatistics(TestBase):

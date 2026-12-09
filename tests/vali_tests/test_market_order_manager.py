@@ -790,6 +790,13 @@ class TestMarketOrderManager(TestBase):
                          order_src=OrderSource.BRACKET_FILLED)
         record.assert_not_called()
 
+    def test_a_fill_its_caller_leaves_out_is_not_scored(self):
+        # A stop-limit's limit order that fills as the stop triggers: a fill the market triggered
+        with patch.object(self.market_order_manager._miner_account_client, "record_markout_fill") as record:
+            self.execute(self.DEFAULT_MINER_HOTKEY, "order_1", OrderType.LONG, 1000.0, value=500.0,
+                         score_markout=False)
+        record.assert_not_called()
+
     def test_the_markout_score_never_fails_an_order(self):
         with patch.object(self.market_order_manager._miner_account_client, "record_markout_fill",
                           side_effect=RuntimeError("down")):
@@ -797,6 +804,83 @@ class TestMarketOrderManager(TestBase):
         self.assertEqual(position.orders[-1].order_uuid, "order_1")
         stored = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)
         self.assertEqual([o.order_uuid for p in stored for o in p.orders], ["order_1"])
+
+    # ============================================================================
+    # Test: a request the account's speed bump held (max_price_age_ms, bracket_orders)
+    # ============================================================================
+
+    def stored_order_uuids(self):
+        stored = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)
+        return [o.order_uuid for p in stored for o in p.orders]
+
+    def test_an_order_is_priced_on_no_price_older_than_max_price_age_ms(self):
+        now_ms = TimeUtil.now_in_millis()
+        with patch.object(self.market_order_manager._live_price_client, "get_sorted_price_sources_for_trade_pair",
+                          return_value=[self.create_test_price_source(1000.0, start_ms=now_ms)]) as prices:
+            for i, max_price_age_ms in enumerate((ValiConfig.SPEED_BUMP_MS, None)):
+                self.market_order_manager.execute_order(
+                    self.DEFAULT_MINER_HOTKEY, f"order_{i}", self.DEFAULT_TRADE_PAIR, ExecutionType.MARKET,
+                    OrderType.LONG, OrderSize(value=500.0), now_ms=now_ms + i, enforce_cooldown=False,
+                    max_price_age_ms=max_price_age_ms,
+                )
+        self.assertEqual([c.kwargs["max_price_age_ms"] for c in prices.call_args_list], [ValiConfig.SPEED_BUMP_MS, None])
+
+    def test_an_order_with_no_price_young_enough_is_refused(self):
+        with patch.object(self.market_order_manager._live_price_client, "get_sorted_price_sources_for_trade_pair",
+                          return_value=None), self.assertRaises(SignalException) as ctx:
+            self.market_order_manager.execute_order(
+                self.DEFAULT_MINER_HOTKEY, "order_1", self.DEFAULT_TRADE_PAIR, ExecutionType.MARKET, OrderType.LONG,
+                OrderSize(value=500.0), enforce_cooldown=False, max_price_age_ms=ValiConfig.SPEED_BUMP_MS,
+            )
+        self.assertIn("no live prices", str(ctx.exception))
+        self.assertEqual(self.stored_order_uuids(), [])
+
+    def test_close_positions_prices_every_close_with_max_price_age_ms(self):
+        now_ms = TimeUtil.now_in_millis()
+        for i, trade_pair in enumerate([TradePair.BTCUSDC, TradePair.ETHUSDC]):
+            self.execute(self.DEFAULT_MINER_HOTKEY, f"open_{i}", OrderType.LONG, 1000.0, value=500.0,
+                         trade_pair=trade_pair, now_ms=now_ms + i)
+
+        with patch.object(self.market_order_manager._live_price_client, "get_sorted_price_sources_for_trade_pair",
+                          side_effect=lambda tp, t, **_: [self.create_test_price_source(1000.0, start_ms=t)]) as prices:
+            closed = self.market_order_manager.close_positions(
+                hotkey=self.DEFAULT_MINER_HOTKEY, close_all=True, now_ms=now_ms + 10000,
+                max_price_age_ms=ValiConfig.SPEED_BUMP_MS,
+            )
+
+        self.assertEqual(sorted(closed), [TradePair.BTCUSDC.trade_pair_id, TradePair.ETHUSDC.trade_pair_id])
+        self.assertEqual([c.kwargs["max_price_age_ms"] for c in prices.call_args_list], [ValiConfig.SPEED_BUMP_MS] * 2)
+
+    def test_an_order_whose_brackets_are_crossed_at_the_fill_price_is_refused_whole(self):
+        # Filled at 1000: a LONG's stop loss must be below it and its take profit above, a SHORT's the other way
+        crossed = [(OrderType.LONG, 500.0, {"stop_loss": 1000.0}), (OrderType.LONG, 500.0, {"take_profit": 995.0}),
+                   (OrderType.SHORT, -500.0, {"stop_loss": 990.0}), (OrderType.SHORT, -500.0, {"take_profit": 1005.0})]
+        for i, (order_type, value, bracket) in enumerate(crossed):
+            with self.subTest(order_type=order_type, bracket=bracket), self.assertRaises(SignalException):
+                self.execute(self.DEFAULT_MINER_HOTKEY, f"order_{i}", order_type, 1000.0, value=value,
+                             bracket_orders=[{"stop_loss": 990.0}, bracket] if order_type == OrderType.LONG else [bracket])
+        self.assertEqual(self.stored_order_uuids(), [])
+
+        _, position = self.execute(self.DEFAULT_MINER_HOTKEY, "order_ok", OrderType.LONG, 1000.0, value=500.0,
+                                   bracket_orders=[{"stop_loss": 990.0, "take_profit": 1010.0}, {"trailing_percent": 0.01}])
+        self.assertFalse(position.is_closed_position)
+        self.assertEqual(self.stored_order_uuids(), ["order_ok"])
+
+    def test_brackets_are_checked_against_the_position_they_would_protect(self):
+        now_ms = TimeUtil.now_in_millis()
+        self.execute(self.DEFAULT_MINER_HOTKEY, "open", OrderType.LONG, 1000.0, value=800.0, now_ms=now_ms)
+
+        # A reducing order's stop loss would have to suit both the SHORT order and the LONG position, which no price
+        # does: this one, above the fill, fails the LONG position's check
+        with self.assertRaises(SignalException):
+            self.execute(self.DEFAULT_MINER_HOTKEY, "reduce", OrderType.SHORT, 1000.0, value=-200.0, now_ms=now_ms + 1,
+                         bracket_orders=[{"stop_loss": 1010.0}])
+        self.assertEqual(self.stored_order_uuids(), ["open"])
+
+        # An order that closes the position places no brackets, so they refuse nothing
+        _, position = self.execute(self.DEFAULT_MINER_HOTKEY, "close", OrderType.FLAT, 1000.0, now_ms=now_ms + 2,
+                                   bracket_orders=[{"stop_loss": 1010.0}])
+        self.assertTrue(position.is_closed_position)
 
     # ============================================================================
     # Test: equity fills from Nasdaq Basic quotes

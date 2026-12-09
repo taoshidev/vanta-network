@@ -65,6 +65,9 @@ class MarketOrderServer(RPCServerBase):
         now_ms=None,
         enforce_cooldown=True,
         received_ms=None,
+        max_price_age_ms=None,
+        bracket_orders=None,
+        score_markout=True,
     ):
         from vali_objects.enums.order_source_enum import OrderSource
         if order_src is None:
@@ -86,10 +89,13 @@ class MarketOrderServer(RPCServerBase):
             now_ms=now_ms,
             enforce_cooldown=enforce_cooldown,
             received_ms=received_ms,
+            max_price_age_ms=max_price_age_ms,
+            bracket_orders=bracket_orders,
+            score_markout=score_markout,
         )
 
     def close_positions_rpc(self, hotkey, position_uuids=None, close_all=False, now_ms=None,
-                            received_ms=None) -> list[str]:
+                            received_ms=None, max_price_age_ms=None) -> list[str]:
         """Returns the trade_pair_ids to cancel bracket orders on (see MarketOrderManager.close_positions)."""
         return self._manager.close_positions(
             hotkey=hotkey,
@@ -97,6 +103,7 @@ class MarketOrderServer(RPCServerBase):
             close_all=close_all,
             now_ms=now_ms,
             received_ms=received_ms,
+            max_price_age_ms=max_price_age_ms,
         )
 
     def clear_order_cooldown_cache_rpc(self):

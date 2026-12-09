@@ -1,5 +1,6 @@
 import threading
 import time
+from dataclasses import replace
 from typing import List, Optional, Tuple, Dict
 
 import numpy as np
@@ -201,9 +202,11 @@ class LivePriceFetcher:
     def unified_candle_fetcher(self, trade_pair, start_date, order_date, timespan="day"):
         return self.polygon_data_service.unified_candle_fetcher(trade_pair, start_date, order_date, timespan=timespan)
 
-    def sorted_valid_price_sources(self, price_events: List[PriceSource | None], current_time_ms: int, filter_recent_only=True) -> List[PriceSource] | None:
+    def sorted_valid_price_sources(self, price_events: List[PriceSource | None], current_time_ms: int, filter_recent_only=True,
+                                   max_price_age_ms: int | None = None) -> List[PriceSource] | None:
         """
         Sorts a list of price events by their recency and validity.
+        max_price_age_ms: with filter_recent_only, how old the newest event may be; None = WEBSOCKET_PRICE_MAX_AGE_MS.
         """
         valid_events = [event for event in price_events if event]
         if not valid_events:
@@ -219,7 +222,8 @@ class LivePriceFetcher:
         if not best_event:
             return None
 
-        if filter_recent_only and best_event.time_delta_from_now_ms(current_time_ms) > ValiConfig.WEBSOCKET_PRICE_MAX_AGE_MS:
+        max_age_ms = ValiConfig.WEBSOCKET_PRICE_MAX_AGE_MS if max_price_age_ms is None else max_price_age_ms
+        if filter_recent_only and best_event.time_delta_from_now_ms(current_time_ms) > max_age_ms:
             return None
 
         return PriceSource.non_null_events_sorted(valid_events, current_time_ms)
@@ -290,15 +294,20 @@ class LivePriceFetcher:
         winning_event = PriceSource.get_winning_event(price_sources, time_ms)
         return winning_event.parse_best_best_price_legacy(time_ms), price_sources
 
-    def get_sorted_price_sources_for_trade_pair(self, trade_pair: TradePair, time_ms: int, live=True) -> List[PriceSource] | None:
-        temp = self.get_tp_to_sorted_price_sources([trade_pair], time_ms, live)
+    def get_sorted_price_sources_for_trade_pair(self, trade_pair: TradePair, time_ms: int, live=True,
+                                                max_price_age_ms: int | None = None) -> List[PriceSource] | None:
+        temp = self.get_tp_to_sorted_price_sources([trade_pair], time_ms, live, max_price_age_ms=max_price_age_ms)
         return temp.get(trade_pair)
 
     def get_tp_to_sorted_price_sources(self, trade_pairs: List[TradePair], time_ms: int, live=True,
-                                       websocket_only=False) -> Dict[TradePair, List[PriceSource]]:
+                                       websocket_only=False, max_price_age_ms: int | None = None) -> Dict[TradePair, List[PriceSource]]:
         """
         Retrieves the latest prices for multiple trade pairs, leveraging both WebSocket and REST APIs as needed.
         websocket_only: the newest websocket price of any age, no Databento or REST (marks closed markets).
+        max_price_age_ms: a pair whose newest websocket price is older than this goes to REST, and a websocket price
+        older than this is never used, not even when REST has nothing (the pair then has no prices). A REST price
+        without a bid and ask then takes the spread of the newest quote. None keeps WEBSOCKET_PRICE_MAX_AGE_MS, with
+        the websocket prices kept for when REST has nothing.
         """
         if not time_ms:
             time_ms = TimeUtil.now_in_millis()
@@ -350,7 +359,8 @@ class LivePriceFetcher:
                 events = PriceSource.apply_nasdaq_fmv_rule([e for e in events if e])
                 sources = PriceSource.non_null_events_sorted(events, time_ms) if events else None
             else:
-                sources = self.sorted_valid_price_sources(events, time_ms, filter_recent_only=True)
+                sources = self.sorted_valid_price_sources(events, time_ms, filter_recent_only=True,
+                                                          max_price_age_ms=max_price_age_ms)
             if sources:
                 results[tp] = sources
             else:
@@ -382,6 +392,21 @@ class LivePriceFetcher:
                     rest_prices_polygon.get(tp),
                     rest_prices_tiingo.get(tp),
                 ]
+            if max_price_age_ms is not None:
+                # The newest quote, too old to fill on, still gives the spread: a REST price without a bid and ask
+                # (Hyperliquid's REST has the mid alone, a Polygon equity bar neither) takes it around its price, so
+                # the order still pays it. FMV counts as a quote with no spread, which still gives the equity slippage
+                # model the bid and ask it needs.
+                quotes = [e for e in events + [websocket_prices_nasdaq.get(tp)]
+                          if e and e.websocket and 0 < (e.bid or 0) <= (e.ask or 0)]
+                quote = max(quotes, key=lambda e: e.start_ms) if quotes else None
+                events = [e for e in events
+                          if e and (not e.websocket or e.time_delta_from_now_ms(time_ms) <= max_price_age_ms)]
+                if quote:
+                    half_spread = (quote.ask - quote.bid) / (quote.ask + quote.bid)
+                    events = [replace(e, bid=e.close * (1 - half_spread), ask=e.close * (1 + half_spread))
+                              if not e.websocket and e.close and not ((e.bid or 0) > 0 and (e.ask or 0) > 0) else e
+                              for e in events]
 
             sources = self.sorted_valid_price_sources(events, time_ms, filter_recent_only=False)
             if sources:

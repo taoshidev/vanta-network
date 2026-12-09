@@ -20,7 +20,7 @@ from vali_objects.trade_pair import TradePair
 from vali_objects.utils.leverage_utils import get_max_order_size
 from vali_objects.vali_dataclasses.order import Order
 from vali_objects.enums.order_source_enum import OrderSource
-from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_sizes
+from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_sizes, validate_sltp_against_price
 from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
 from vali_objects.position_management.position_manager_client import PositionManagerClient
@@ -88,6 +88,15 @@ class MarketOrderManager():
         now_ms: int | None = None,
         enforce_cooldown: bool = True,
         received_ms: int | None = None,  # when the validator received the request behind this order; None if no request did
+        # When the order is priced here (no price_sources given): how old the newest websocket price may be; older
+        # goes to REST and is refused if REST has nothing. None = WEBSOCKET_PRICE_MAX_AGE_MS.
+        max_price_age_ms: int | None = None,
+        # The stop losses and take profits the request attached: the whole order is refused if they are invalid at the
+        # fill price, instead of filling and leaving the position without them
+        bracket_orders: list[dict] | None = None,
+        # Whether the fill counts in the markout score: not for a stop-limit's limit order that fills as the stop
+        # triggers, a fill the market triggered
+        score_markout: bool = True,
     ) -> tuple[Order, Position] | None:
         _start = TimeUtil.now_in_millis()
         now_ms = now_ms or _start
@@ -136,12 +145,14 @@ class MarketOrderManager():
                     raise SignalException(err)
 
             if not price_sources:
-                price_sources = self._live_price_client.get_sorted_price_sources_for_trade_pair(trade_pair, now_ms)
+                price_sources = self._live_price_client.get_sorted_price_sources_for_trade_pair(
+                    trade_pair, now_ms, max_price_age_ms=max_price_age_ms)
                 if not price_sources:
                     raise SignalException(f"Order Rejected: no live prices being found for {trade_pair.trade_pair_id}. Please try again.")
 
             if fill_price is None:
                 fill_price = price_sources[0].parse_appropriate_price(now_ms, trade_pair.is_forex, order_type, position_type)
+
 
             usd_base_rate = self._live_price_client.get_usd_base_conversion(trade_pair, now_ms, fill_price, order_type, position_type)
             quote_usd_rate = self._live_price_client.get_quote_usd_conversion(trade_pair, now_ms, fill_price, order_type, position_type)
@@ -178,12 +189,13 @@ class MarketOrderManager():
                 execution_type, order_type, order_size,
                 order_uuid, now_ms, price_sources, order_src,
                 fill_price, usd_base_rate, quote_usd_rate,
-                slippage, is_hl_taker, trigger_price, received_ms=received_ms,
+                slippage, is_hl_taker, trigger_price, received_ms=received_ms, bracket_orders=bracket_orders,
             )
             logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} completed in {TimeUtil.now_in_millis() - _start}ms")
 
         # Once the fill is saved and the position lock released
-        self._record_markout_fill(hotkey, trade_pair, order)
+        if score_markout:
+            self._record_markout_fill(hotkey, trade_pair, order)
         return OrderExecution(order, position, binding_cap)
 
     def _record_markout_fill(self, hotkey: str, trade_pair: TradePair, order: Order) -> None:
@@ -253,6 +265,7 @@ class MarketOrderManager():
         is_hl_taker: bool | None = None,
         trigger_price: float | None = None,
         received_ms: int | None = None,
+        bracket_orders: list[dict] | None = None,
     ) -> Order:
         """Build and execute an order. Caller must hold the position lock."""
         trade_pair = position.trade_pair
@@ -285,6 +298,18 @@ class MarketOrderManager():
         if self._is_effective_close(position, order_type, quantity, value):
             order_type = OrderType.FLAT
             quantity, leverage, value = -position.net_quantity, -position.net_leverage, -position.net_value
+
+        if bracket_orders and order_type != OrderType.FLAT:
+            # The checks LimitOrderManager.create_sltp_order makes once the order has filled and left the position
+            # open, against the order's side and the position's, made before anything is filled
+            for side in dict.fromkeys((order_type, position.position_type)):
+                for i, bracket in enumerate(bracket_orders):
+                    validate_sltp_against_price(
+                        side,
+                        float(bracket['stop_loss']) if bracket.get('stop_loss') is not None else None,
+                        float(bracket['take_profit']) if bracket.get('take_profit') is not None else None,
+                        fill_price, f"{order_uuid}-bracket-{i}",
+                    )
 
         is_buy = order_type == position.position_type
         # add_order can flip this to FLAT, and correlated exposure has to be released from the
@@ -395,8 +420,10 @@ class MarketOrderManager():
         return order, binding_cap
 
     def close_positions(self, hotkey: str, position_uuids: list[str] | None = None, close_all: bool = False,
-                        now_ms: int | None = None, received_ms: int | None = None) -> list[str]:
-        """Close every open position of the hotkey (close_all) or the ones named in position_uuids.
+                        now_ms: int | None = None, received_ms: int | None = None,
+                        max_price_age_ms: int | None = None) -> list[str]:
+        """Close every open position of the hotkey (close_all) or the ones named in position_uuids, each priced as
+        execute_order prices it with max_price_age_ms.
 
         Returns the trade_pair_ids whose bracket orders the caller should cancel, as plain strings
         so the list crosses RPC as it is: the pair of each position this call closed and, for a
@@ -446,6 +473,7 @@ class MarketOrderManager():
                     now_ms=now_ms,
                     enforce_cooldown=False,
                     received_ms=received_ms,
+                    max_price_age_ms=max_price_age_ms,
                 )
                 # None: the position was already gone (a stop or another order closed it since the
                 # listing above), and its brackets belong to whatever closed it. Otherwise the
