@@ -215,7 +215,8 @@ class TestSpeedBumpEndpoint(TestBase):
 
 class TestSpeedBumpInCollateralData(TestBase):
 
-    def test_the_collateral_data_shows_only_whether_it_is_on(self):
+    def test_the_collateral_data_carries_the_full_record(self):
+        # As the checkpoint does: when it was turned on or off, and by the score or an admin
         server = object.__new__(ValidatorRestServer)
         server._get_api_key_safe = MagicMock(return_value="key")
         server.is_valid_api_key = MagicMock(return_value=True)
@@ -228,8 +229,10 @@ class TestSpeedBumpInCollateralData(TestBase):
         app.config["TESTING"] = True
         app.route("/collateral/", methods=["GET"])(server.get_all_collateral_data)
         data = app.test_client().get("/collateral/").get_json()["data"]
-        self.assertEqual(data, {MINER: [{"account_size": 300.0}, {"buying_power": 1.0, "speed_bump": True}],
-                                SUBACCOUNT: [{"buying_power": 1.0, "speed_bump": False}]})
+        self.assertEqual(data, {MINER: [{"account_size": 300.0},
+                                        {"buying_power": 1.0,
+                                         "speed_bump": {"on": True, "changed_ms": T, "source": "markout"}}],
+                                SUBACCOUNT: [{"buying_power": 1.0, "speed_bump": None}]})
 
 
 class TestSpeedBumpInStatistics(TestBase):

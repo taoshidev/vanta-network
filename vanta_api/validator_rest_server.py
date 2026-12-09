@@ -1515,11 +1515,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if hotkey_filter and hotkey_filter in data:
                 data = {hotkey_filter: data[hotkey_filter]}
 
-            # Only whether the speed bump is on, as the dashboards and statistics show it
-            for records in data.values():
-                if records and "speed_bump" in records[-1]:
-                    records[-1]["speed_bump"] = bool((records[-1]["speed_bump"] or {}).get("on"))
-
             # Return consistent response format
             return jsonify({
                 'status': 'success',
