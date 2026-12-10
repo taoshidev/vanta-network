@@ -730,6 +730,11 @@ class ValiConfig:
     # From the start, once this many standard accounts are open (record not closed, hotkey not eliminated, those opened
     # before the start included), a new opening is refused until one closes
     STANDARD_MINER_SLOT_CAP = 2_300
+    # From the start, a launch promotion takes this share off the collateral percentage of the first
+    # STANDARD_MINER_PROMO_OPENINGS discounted openings, one per coldkey. A discounted account keeps its place however
+    # it ends, and a coldkey's later accounts open at the full percentage without taking one.
+    STANDARD_MINER_PROMO_DISCOUNT = 0.2
+    STANDARD_MINER_PROMO_OPENINGS = 200
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.

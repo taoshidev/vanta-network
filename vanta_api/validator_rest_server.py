@@ -1554,7 +1554,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         What opening this hotkey's trading account would give now, for each drawdown tier that is open, from its current
         collateral: the tier's limits and collateral percentage, and before the drawdown tiers' start the account size
         and locked theta, from it each fixed size ("sizes") with its deposit, its locked theta and whether the
-        collateral covers it; "miner_share" is the share of every payout the account's miner would be paid. Read only
+        collateral covers it; "miner_share" is the share of every payout the account's miner would be paid, and the
+        "promo_" fields the launch discount of the hotkey's coldkey, already taken off the prices. Read only
         and public; vanta-cli shows it before the miner confirms a tier, and sends that tier's percentage with the
         opening.
 
@@ -1709,7 +1710,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         ValiConfig.STANDARD_MINER_ACCOUNT_SIZES) and confirmed_collateral_pct (the collateral percentage the
         miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.4.0 on. Before the
         drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
-        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II);
+        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and the
+        first account of miner_coldkey takes the launch discount while discounted openings are left;
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
         is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
         whichever of the three the request carries; nonce and timestamp are single use within the NonceManager window,
@@ -1804,6 +1806,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         try:
             opened, message, account = self.contract_manager.open_standard_miner_account(data['miner_hotkey'], leverage_tier,
+                                                                                         coldkey=data['miner_coldkey'],
                                                                                          **chosen_terms)
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")

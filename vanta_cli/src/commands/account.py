@@ -193,6 +193,13 @@ def open_account(
     elif (quote.get("miner_share") or 1) < 1:
         console.print(f"You are paid {quote['miner_share']:.0%} of every payout; the other "
                       f"{1 - quote['miner_share']:.0%} goes to the other miners.")
+    if quote.get("promo_discount"):
+        console.print(f"[green]Launch promotion: the collateral above is {quote['promo_discount']:.0%} off. Each "
+                      f"coldkey gets this discount once, on one account ({quote.get('promo_openings_left') or 0:,} "
+                      f"discounted openings left).[/green]")
+    elif quote.get("promo_coldkey_used"):
+        console.print("[dim]Each coldkey gets the launch discount once, and this coldkey has had it: the collateral "
+                      "above is the full price.[/dim]")
     for tier, terms in quote["tiers"].items():
         if not terms.get("can_open"):
             console.print(f"[red]{tier}: {escape(terms.get('reason') or 'cannot open')}[/red]")
@@ -294,6 +301,8 @@ def open_account(
             table.add_row("Account size", f"${account.get('account_size') or 0:,.2f}")
             table.add_row("Leverage tier", f"{tier} ({LEVERAGE_TIERS.get(tier, '')})")
             table.add_row("Drawdown tier", str(account.get('drawdown_tier')))
+            if account.get('promo_discount'):
+                table.add_row("Launch discount", f"{account['promo_discount']:.0%} off the collateral")
             if (account.get('miner_share') or 1) < 1:
                 table.add_row("Paid to you", f"{account['miner_share']:.0%} of every payout")
             table.add_row("Asset class", str(account.get('asset_class')))

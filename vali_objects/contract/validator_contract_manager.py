@@ -113,8 +113,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._account_locks_guard = threading.Lock()
         # One opening at a time from the open-account count to the record write, so two cannot take the last slot
         self._opening_lock = threading.Lock()
-        # (counted at ms, count) of the open standard accounts, reused by quotes for OPEN_ACCOUNTS_QUOTE_TTL_MS
-        self._open_account_count_cache: Optional[tuple[int, int]] = None
+        # (counted at ms, opening generation, count) of the open standard accounts, reused by quotes for
+        # OPEN_ACCOUNTS_QUOTE_TTL_MS while no opening has landed since
+        self._open_account_count_cache: Optional[tuple[int, int, int]] = None
+        # (counted at ms, opening generation, _promo_usage()) of the launch promotion, reused the same way
+        self._promo_usage_cache: Optional[tuple[int, int, tuple[int, frozenset]]] = None
+        # Bumped by every opening, so a count a quote took before it, even one stored after it, is never reused
+        self._opening_generation = 0
 
         # Create RPC clients (forward compatibility - no parameter passing)
         self._position_client = PositionManagerClient(
@@ -766,11 +771,14 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
     def open_standard_miner_account(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
                                     confirmed_collateral_pct: Optional[float] = None,
-                                    account_size: Optional[int] = None) -> tuple[bool, str, Optional[dict]]:
+                                    account_size: Optional[int] = None,
+                                    coldkey: Optional[str] = None) -> tuple[bool, str, Optional[dict]]:
         """Mothership only: open a hotkey's account, locking collateral at today's price, and broadcast it. Before the
         tiers' start the size follows the collateral. From it a request opens on Boost II only, names its drawdown tier,
         one of the fixed account sizes and the collateral percentage the miner confirmed from the quote, and is refused
-        if the percentage is now higher or the slot cap is reached; openings are counted and priced one at a time.
+        if the percentage is now higher or the slot cap is reached; openings are counted and priced one at a time. The
+        coldkey is the one that signed the request, checked to own the hotkey: from the start its first account takes
+        the launch discount while discounted openings are left (see _promo_terms); without one there is no discount.
         Returns (opened, message for the miner, record dict); an opened account comes back, a missing step redone."""
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Account openings are only processed by the mothership validator", None
@@ -783,17 +791,23 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         active = self._tiers_active(now_ms)
                         if active and None in (drawdown_tier, account_size, confirmed_collateral_pct):
                             raise OpeningRejected(UPGRADE_MESSAGE)
+                        promo_discount = (self._promo_terms(coldkey, self._promo_usage())["promo_discount"] if active
+                                          else 0.0)
                         terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms,
-                                                    self._open_standard_account_count() if active else 0)
+                                                    self._open_standard_account_count() if active else 0,
+                                                    promo_discount)
                         self._check_account_size(account_size, terms["account_sizes"])
                         if confirmed_collateral_pct is not None:
                             check_confirmed_collateral_pct(confirmed_collateral_pct, terms["percentage"])
                         record = open_account(collateral_theta, price_usd, leverage_tier,
                                               MinerAssetClass.ALL_MARKETS.value, now_ms,
                                               drawdown_tier=terms["drawdown_tier"], percentage=terms["percentage"],
-                                              account_size=account_size, miner_share=terms["miner_share"])
+                                              account_size=account_size, miner_share=terms["miner_share"],
+                                              opening_coldkey=coldkey, promo_discount=terms["promo_discount"])
                         self._trade_all_markets(hotkey)  # after every refusal, so a refused opening keeps the selection
                         record = self._miner_account_client.open_standard_account(hotkey, record)
+                        # Quotes count again from here, so none prices a slot or a discount this opening just took
+                        self._opening_generation += 1
                     repeat = False
                 else:  # an opened account comes back, a missing step redone
                     repeat = self._challenge_period_client.has_miner(hotkey)
@@ -809,19 +823,21 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             self._add_opening_state(hotkey, record)
         if repeat:
             return True, "This hotkey already opened its account", record.to_dict()
+        discount = f", with the {record.promo_discount:.0%} launch discount" if record.promo_discount else ""
         message = (f"Opened a ${record.account_size:,.2f} account at tier {record.opening_leverage_tier}, drawdown tier "
                    f"{record.drawdown_tier}, locking {record.locked_theta:.4f} theta at "
-                   f"${record.opening_price_usd:,.4f} per theta")
+                   f"${record.opening_price_usd:,.4f} per theta{discount}")
         logger.info(f"{hotkey}: {message}")
         return True, message, record.to_dict()
 
     def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> dict:
         """Mothership only: what opening the hotkey's account would give now, by drawdown tier, from its collateral:
         before the tiers' start the one size the collateral covers, from it each fixed size with its deposit and
-        whether the collateral covers it, and the share of every payout the miner would be paid. Writes nothing and
-        takes no lock: the opening counts the open accounts and prices again under its lock, so a quote that went stale
-        is refused there rather than honored. An opened hotkey gets only its drawdown tier, since the record itself is
-        not public."""
+        whether the collateral covers it, and the share of every payout the miner would be paid. From the start the
+        prices take off the launch discount of the coldkey that owns the hotkey in the last metagraph sync, when it
+        has one (see _promo_terms). Writes nothing and takes no lock: the opening counts the open accounts and the
+        discounted openings and prices again under its lock, so a quote that went stale is refused there rather than
+        honored. An opened hotkey gets only its drawdown tier, since the record itself is not public."""
         if not self.running_unit_tests and not self.is_mothership:
             return {"error": "Opening quotes are only given by the mothership validator"}
         try:
@@ -833,6 +849,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         now_ms = TimeUtil.now_in_millis()
         active = self._tiers_active(now_ms)
         open_accounts = self._cached_open_account_count(now_ms)
+        promo = (self._promo_terms(self._owner_coldkey(hotkey), self._cached_promo_usage(now_ms)) if active
+                 else {"promo_discount": 0.0, "promo_openings_left": None, "promo_coldkey_used": False})
 
         def quoted(drawdown_tier: str, percentage: float, account_size: Optional[int] = None) -> StandardMinerAccount:
             return open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value, now_ms,
@@ -857,7 +875,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     "collateral_pct": None, "account_size": None, "locked_theta": None, "sizes": None,
                     "can_open": False, "reason": None}
             try:
-                terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms, open_accounts if active else 0)
+                terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms, open_accounts if active else 0,
+                                            promo["promo_discount"])
                 tier["collateral_pct"] = terms["percentage"]
                 if terms["account_sizes"] is None:  # before the start: the one size the collateral covers
                     opening = quoted(drawdown_tier, terms["percentage"])
@@ -875,26 +894,65 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 "theta_price_usd": price_usd, "collateral_theta": collateral_theta, "open_accounts": open_accounts,
                 "slot_cap": ValiConfig.STANDARD_MINER_SLOT_CAP,
                 "over_cap": active and open_accounts >= ValiConfig.STANDARD_MINER_SLOT_CAP,
-                "miner_share": ValiConfig.STANDARD_MINER_MINER_SHARE if active else 1.0, "tiers": tiers}
+                "miner_share": ValiConfig.STANDARD_MINER_MINER_SHARE if active else 1.0, **promo, "tiers": tiers}
 
     def _cached_open_account_count(self, now_ms: int) -> int:
-        """The open-account count, counted again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap."""
-        cached = self._open_account_count_cache
-        if cached is None or now_ms - cached[0] >= OPEN_ACCOUNTS_QUOTE_TTL_MS:
-            cached = (now_ms, self._open_standard_account_count())
+        """The open-account count, counted again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap, and
+        after every opening."""
+        generation, cached = self._opening_generation, self._open_account_count_cache
+        if cached is None or cached[1] != generation or now_ms - cached[0] >= OPEN_ACCOUNTS_QUOTE_TTL_MS:
+            cached = (now_ms, generation, self._open_standard_account_count())
             self._open_account_count_cache = cached
-        return cached[1]
+        return cached[2]
+
+    def _promo_usage(self) -> tuple[int, frozenset]:
+        """The launch promotion's discounted openings so far and the coldkeys that had them, from every record: a
+        closed account's and an eliminated hotkey's too, so a discount is never handed out again."""
+        discounted = [record for record in self._miner_account_client.get_standard_accounts().values()
+                      if record.promo_discount]
+        return len(discounted), frozenset(record.opening_coldkey for record in discounted)
+
+    def _cached_promo_usage(self, now_ms: int) -> tuple[int, frozenset]:
+        """_promo_usage, counted again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap, and after every
+        opening."""
+        generation, cached = self._opening_generation, self._promo_usage_cache
+        if cached is None or cached[1] != generation or now_ms - cached[0] >= OPEN_ACCOUNTS_QUOTE_TTL_MS:
+            cached = (now_ms, generation, self._promo_usage())
+            self._promo_usage_cache = cached
+        return cached[2]
+
+    @staticmethod
+    def _promo_terms(coldkey: Optional[str], usage: tuple[int, frozenset]) -> dict:
+        """The launch promotion for an opening by this coldkey, given _promo_usage: the share it takes off the
+        collateral percentage (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT for the coldkey's first account while
+        discounted openings are left, else 0), the discounted openings left, and whether the coldkey had its
+        discount. An unknown coldkey gets none."""
+        used, coldkeys = usage
+        left = max(0, ValiConfig.STANDARD_MINER_PROMO_OPENINGS - used)
+        coldkey_used = coldkey is not None and coldkey in coldkeys
+        eligible = coldkey is not None and left > 0 and not coldkey_used
+        discount = ValiConfig.STANDARD_MINER_PROMO_DISCOUNT if eligible else 0.0
+        return {"promo_discount": discount, "promo_openings_left": left, "promo_coldkey_used": coldkey_used}
+
+    def _owner_coldkey(self, hotkey: str) -> Optional[str]:
+        """The coldkey that owns the hotkey in the last metagraph sync, or None."""
+        for neuron in self._metagraph_client.get_neurons():
+            if neuron is not None and neuron.hotkey == hotkey:
+                return neuron.coldkey
+        return None
 
     def _tiers_active(self, now_ms: int) -> bool:
         """Whether the drawdown tiers' pricing applies; only the mothership reads the switch."""
         start = ValiConfig.standard_miner_tiers_start_ms(self.is_testnet)
         return start is not None and now_ms >= start
 
-    def _opening_terms(self, leverage_tier: int, drawdown_tier: Optional[str], now_ms: int, open_accounts: int) -> dict:
-        """The drawdown tier, collateral percentage, account sizes and miner share of an opening now, or
-        OpeningRejected. Before the tiers' start only the standard tier opens, at the leverage tier's percentage, sized
-        from the collateral (account_sizes None), paid in full. From it, only on Boost II and only while fewer than the
-        slot cap are open, at one of the fixed sizes and the drawdown tier's percentage, paid the miner share."""
+    def _opening_terms(self, leverage_tier: int, drawdown_tier: Optional[str], now_ms: int, open_accounts: int,
+                       promo_discount: float = 0.0) -> dict:
+        """The drawdown tier, collateral percentage, account sizes, miner share and launch discount of an opening now,
+        or OpeningRejected. Before the tiers' start only the standard tier opens, at the leverage tier's percentage,
+        sized from the collateral (account_sizes None), paid in full, with no discount. From it, only on Boost II and
+        only while fewer than the slot cap are open, at one of the fixed sizes and the drawdown tier's percentage less
+        promo_discount, paid the miner share."""
         if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
             raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
         if not self._tiers_active(now_ms):
@@ -902,7 +960,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 raise OpeningRejected("Only the standard drawdown tier is open for now")
             return dict(drawdown_tier="standard",
                         percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier], account_sizes=None,
-                        miner_share=1.0)
+                        miner_share=1.0, promo_discount=0.0)
         # Refused rather than changed: the leverage tier is one of the terms the miner signed
         boost_ii = ValiConfig.STANDARD_MINER_LEVERAGE_TIER
         if leverage_tier != boost_ii:
@@ -913,9 +971,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             raise OpeningRejected(f"All {ValiConfig.STANDARD_MINER_SLOT_CAP:,} standard account slots are taken; try "
                                   f"again once an account closes")
         return dict(drawdown_tier=drawdown_tier,
-                    percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER[drawdown_tier],
+                    percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER[drawdown_tier]
+                    * (1 - promo_discount),
                     account_sizes=ValiConfig.STANDARD_MINER_ACCOUNT_SIZES,
-                    miner_share=ValiConfig.STANDARD_MINER_MINER_SHARE)
+                    miner_share=ValiConfig.STANDARD_MINER_MINER_SHARE, promo_discount=promo_discount)
 
     @staticmethod
     def _check_account_size(account_size, account_sizes) -> None:

@@ -695,7 +695,8 @@ class TestOpeningTransport(TestBase):
         self.assertGreater(ContractClient.RPC_CALL_TIMEOUT_S, RPCClientBase.RPC_CALL_TIMEOUT_S)
 
     def test_an_opening_request_reaches_the_manager_with_every_field_in_order(self):
-        fields = (NEW, 3, "medium", 0.014, 50_000)  # hotkey, leverage tier, drawdown tier, confirmed %, account size
+        # hotkey, leverage tier, drawdown tier, confirmed %, account size, signing coldkey
+        fields = (NEW, 3, "medium", 0.014, 50_000, "coldkey")
         client = ContractClient(running_unit_tests=True)
         client._invoke_rpc = Mock(return_value=(False, "refused", None))
         client.open_standard_miner_account(*fields)
@@ -788,9 +789,9 @@ class TestTieredOpening(TestBase):
         super().tearDown()
 
     def _open(self, hotkey=NEW, drawdown_tier="standard", confirmed_pct=TIERED_PCT["standard"], leverage_tier=BOOST_II,
-              account_size=50_000):
+              account_size=50_000, coldkey=None):
         return self.mothership.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_pct,
-                                                           account_size)
+                                                           account_size, coldkey)
 
     def test_each_tier_opens_at_its_own_percentage_with_its_limits(self):
         for tier, hotkey in TIER_MINERS.items():
@@ -861,16 +862,20 @@ class TestTieredOpening(TestBase):
                              (False, "The account size cannot be chosen yet; it follows the collateral"))
             # A newer vanta-cli confirms the leverage tier's percentage; an older one sends neither field. Any leverage
             # tier opens, not only Boost II, and the size follows the collateral.
-            opened, message, newer = self._open(NEW, "standard", PCT, leverage_tier=TIER, account_size=None)
+            opened, message, newer = self._open(NEW, "standard", PCT, leverage_tier=TIER, account_size=None,
+                                                coldkey="coldkey_a")
             self.assertTrue(opened, message)
             opened, message, older = self.mothership.open_standard_miner_account(SECOND, TIER)
             self.assertTrue(opened, message)
         for record_dict in (newer, older):
             opened_record = StandardMinerAccount.from_dict(record_dict)
             self.assertEqual(
-                (opened_record.drawdown_tier, opened_record.opening_leverage_tier, opened_record.miner_share),
-                ("standard", TIER, 1.0))
+                (opened_record.drawdown_tier, opened_record.opening_leverage_tier, opened_record.miner_share,
+                 opened_record.promo_discount), ("standard", TIER, 1.0, 0.0))  # no launch discount before the start
             self.assertAlmostEqual(opened_record.account_size, 10 * PRICE / PCT)
+        # The signing coldkey is recorded whenever it is known
+        self.assertEqual([StandardMinerAccount.from_dict(record_dict).opening_coldkey
+                          for record_dict in (newer, older)], ["coldkey_a", None])
 
     def test_a_price_above_the_confirmed_one_opens_nothing(self):
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
@@ -932,6 +937,157 @@ class TestTieredOpening(TestBase):
         self.assertTrue(outcomes[1][0], outcomes[1][1])
         self.assertEqual(outcomes[0], (False, "All 2 standard account slots are taken; try again once an account "
                                               "closes"))
+
+    # ── The launch promotion ──────────────────────────────────────────────────
+
+    def test_the_launch_discount_goes_to_each_coldkeys_first_account_while_any_are_left(self):
+        promo_pct = TIERED_PCT["medium"] * (1 - ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
+        with patch.object(ValiConfig, "STANDARD_MINER_PROMO_OPENINGS", 2):
+            # A coldkey's first account opens at the discount: $560 of the $1,000 is locked
+            opened, message, first = self._open(NEW, "medium", promo_pct, coldkey="coldkey_a")
+            self.assertTrue(opened, message)
+            self.assertTrue(message.endswith(", with the 20% launch discount"), message)
+            first = StandardMinerAccount.from_dict(first)
+            self.assertEqual((first.promo_discount, first.opening_coldkey), (0.2, "coldkey_a"))
+            self.assertAlmostEqual(first.locked_theta, 50_000 * promo_pct / PRICE)
+            # Its next account pays the full percentage, so the discounted one it confirmed is refused
+            self.assertEqual(self._open(SECOND, "medium", promo_pct, coldkey="coldkey_a")[:2],
+                             (False, "The collateral percentage is now 1.40%, above the 1.12% you confirmed; run the "
+                                     "command again to see the new price"))
+            opened, message, second = self._open(SECOND, "medium", TIERED_PCT["medium"], coldkey="coldkey_a")
+            self.assertTrue(opened, message)
+            self.assertNotIn("launch discount", message)
+            second = StandardMinerAccount.from_dict(second)
+            self.assertEqual((second.promo_discount, second.opening_coldkey), (0.0, "coldkey_a"))
+            self.assertAlmostEqual(second.locked_theta, 50_000 * TIERED_PCT["medium"] / PRICE)
+            # An opening with no coldkey has nobody to give the discount to
+            opened, message, unsigned = self._open(TIER_MINERS["medium"])
+            self.assertEqual(StandardMinerAccount.from_dict(unsigned).promo_discount, 0.0)
+            # Neither full-price account took a discounted opening: another coldkey takes the last one, and after it
+            # every coldkey pays in full
+            self.assertEqual(self.mothership._promo_usage(), (1, frozenset({"coldkey_a"})))
+            opened, message, third = self._open(TIER_MINERS["standard"], coldkey="coldkey_b")
+            self.assertEqual(StandardMinerAccount.from_dict(third).promo_discount, 0.2)
+            opened, message, fourth = self._open(TIER_MINERS["high"], "high", TIERED_PCT["high"], coldkey="coldkey_c")
+            self.assertTrue(opened, message)
+            self.assertEqual(StandardMinerAccount.from_dict(fourth).promo_discount, 0.0)
+
+    def test_a_discounted_account_keeps_its_place_and_a_refused_opening_takes_none(self):
+        # Two discounted openings were made: one account has since closed, the other hotkey was eliminated
+        self.account_client.set_standard_account("closed", record(closed_at_ms=NOW_MS, opening_coldkey="coldkey_a",
+                                                                  promo_discount=0.2))
+        self.elimination_client.append_elimination_row("eliminated", EliminationReason.INACTIVE)
+        self.account_client.set_standard_account("eliminated", record(opening_coldkey="coldkey_b", promo_discount=0.2))
+        self.assertEqual(self.mothership._promo_usage(), (2, frozenset({"coldkey_a", "coldkey_b"})))
+        with patch.object(ValiConfig, "STANDARD_MINER_PROMO_OPENINGS", 3):
+            # Neither coldkey gets a second discount
+            opened, message, again = self._open(SECOND, coldkey="coldkey_a")
+            self.assertTrue(opened, message)
+            self.assertEqual(StandardMinerAccount.from_dict(again).promo_discount, 0.0)
+            # A refused opening takes nothing: $1,000 does not cover a $100K High account even at the discount ($1,520)
+            self.assertFalse(self._open(NEW, "high", TIERED_PCT["high"], account_size=100_000, coldkey="coldkey_c")[0])
+            self.assertEqual(self.mothership._promo_usage()[0], 2)
+            opened, message, last = self._open(NEW, coldkey="coldkey_c")
+            self.assertEqual(StandardMinerAccount.from_dict(last).promo_discount, 0.2)
+            # None is left: closing or eliminating an account never gives its discounted opening back
+            opened, message, after = self._open(TIER_MINERS["medium"], coldkey="coldkey_d")
+            self.assertTrue(opened, message)
+            self.assertEqual(StandardMinerAccount.from_dict(after).promo_discount, 0.0)
+
+    def test_two_openings_at_once_never_take_more_discounts_than_are_left(self):
+        for label, hotkeys, coldkeys, left in (
+                ("two coldkeys, one discount left", (NEW, SECOND), ("coldkey_a", "coldkey_b"), 1),
+                ("one coldkey, many left", (TIER_MINERS["medium"], TIER_MINERS["high"]), ("coldkey_c", "coldkey_c"),
+                 50)):
+            with self.subTest(label):
+                results = {}
+                barrier = threading.Barrier(2)
+
+                def open_for(hotkey, coldkey):
+                    barrier.wait()
+                    results[hotkey] = self._open(hotkey, coldkey=coldkey)
+
+                used = self.mothership._promo_usage()[0]
+                with patch.object(ValiConfig, "STANDARD_MINER_PROMO_OPENINGS", used + left):
+                    threads = [threading.Thread(target=open_for, args=pair) for pair in zip(hotkeys, coldkeys)]
+                    for thread in threads:
+                        thread.start()
+                    for thread in threads:
+                        thread.join()
+                # Both open, at the full percentage they confirmed or below it, and exactly one at the discount
+                self.assertTrue(all(opened for opened, _, _ in results.values()), results)
+                self.assertEqual(sorted(record_dict["promo_discount"] for _, _, record_dict in results.values()),
+                                 [0.0, 0.2])
+
+    def test_a_discount_survives_a_reload_and_a_sync(self):
+        opened, message, _ = self._open(NEW, coldkey="coldkey_a")
+        self.assertTrue(opened, message)
+        usage = self.mothership._promo_usage()
+        self.assertEqual(usage, (1, frozenset({"coldkey_a"})))
+        checkpoint = self.account_client.accounts_dict()
+        self.account_client.re_init_account_sizes()  # read back from disk
+        self.assertEqual(self.mothership._promo_usage(), usage)
+        self.account_client.sync_miner_account_sizes_data(checkpoint)  # the snapshot auto-sync hands a validator
+        self.assertEqual(self.mothership._promo_usage(), usage)
+
+    def test_the_quote_takes_off_the_launch_discount_of_the_hotkeys_coldkey(self):
+        owners = {NEW: "coldkey_a", SECOND: "coldkey_a", TIER_MINERS["medium"]: "coldkey_b"}
+        self.mothership._owner_coldkey = Mock(side_effect=owners.get)
+        with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+            quote = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)
+        self.assertEqual((quote["promo_discount"], quote["promo_openings_left"], quote["promo_coldkey_used"]),
+                         (0.2, ValiConfig.STANDARD_MINER_PROMO_OPENINGS, False))
+        for tier, terms in quote["tiers"].items():
+            with self.subTest(tier=tier):
+                pct = TIERED_PCT[tier] * (1 - ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
+                self.assertAlmostEqual(terms["collateral_pct"], pct)
+                self.assertEqual([size["deposit_usd"] for size in terms["sizes"]],
+                                 [round(account_size * pct, 2) for account_size in (25_000, 50_000, 100_000)])
+        # The quoted percentage is what the opening accepts
+        opened, message, _ = self._open(NEW, "medium", quote["tiers"]["medium"]["collateral_pct"], coldkey="coldkey_a")
+        self.assertTrue(opened, message)
+        # The opening makes quotes count again at once, inside the ten seconds they otherwise reuse their counts: the
+        # same coldkey's next hotkey is quoted the full price, another coldkey's the discount, and a hotkey whose
+        # coldkey is not known none
+        with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+            same = self.mothership.quote_standard_miner_opening(SECOND, BOOST_II)
+            other = self.mothership.quote_standard_miner_opening(TIER_MINERS["medium"], BOOST_II)
+            unknown = self.mothership.quote_standard_miner_opening(TIER_MINERS["high"], BOOST_II)
+        self.assertEqual((same["promo_discount"], same["promo_coldkey_used"], same["open_accounts"]), (0.0, True, 1))
+        self.assertAlmostEqual(same["tiers"]["medium"]["collateral_pct"], TIERED_PCT["medium"])
+        left = ValiConfig.STANDARD_MINER_PROMO_OPENINGS - 1
+        self.assertEqual((other["promo_discount"], other["promo_openings_left"], other["promo_coldkey_used"]),
+                         (0.2, left, False))
+        self.assertEqual((unknown["promo_discount"], unknown["promo_openings_left"], unknown["promo_coldkey_used"]),
+                         (0.0, left, False))
+
+    def test_a_count_a_quote_took_while_an_opening_landed_is_not_reused(self):
+        self.mothership._owner_coldkey = Mock(side_effect={SECOND: "coldkey_a"}.get)
+        promo_pct = TIERED_PCT["medium"] * (1 - ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
+        real_usage, counted = self.mothership._promo_usage, []
+
+        def usage_while_an_opening_lands():
+            usage = real_usage()
+            if not counted:  # the quote's count: coldkey_a's first account opens before the quote stores it
+                counted.append(usage)
+                self.assertTrue(self._open(NEW, "medium", promo_pct, coldkey="coldkey_a")[0])
+            return usage
+
+        with patch.object(self.mothership, "_promo_usage", side_effect=usage_while_an_opening_lands), \
+                patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+            racing = self.mothership.quote_standard_miner_opening(SECOND, BOOST_II)
+            after = self.mothership.quote_standard_miner_opening(SECOND, BOOST_II)
+        # The racing quote priced on its count from before the opening (an opening at that price is refused); the next
+        # one, inside the same ten seconds, counts again
+        self.assertEqual(racing["promo_discount"], 0.2)
+        self.assertEqual((after["promo_discount"], after["promo_coldkey_used"], after["open_accounts"]), (0.0, True, 1))
+
+    def test_the_owner_coldkey_comes_from_the_metagraph(self):
+        neurons = [None, SimpleNamespace(hotkey=SECOND, coldkey="coldkey_b"),
+                   SimpleNamespace(hotkey=NEW, coldkey="coldkey_a")]
+        with patch.object(self.mothership._metagraph_client, "get_neurons", return_value=neurons):
+            self.assertEqual(self.mothership._owner_coldkey(NEW), "coldkey_a")
+            self.assertIsNone(self.mothership._owner_coldkey(TIER_MINERS["high"]))
 
     # ── The quote ─────────────────────────────────────────────────────────────
 
@@ -1001,6 +1157,8 @@ class TestTieredOpening(TestBase):
         self.assertEqual((quote["rules_active"], quote["over_cap"], list(quote["tiers"])), (False, False, ["standard"]))
         standard = quote["tiers"]["standard"]
         self.assertEqual((standard["collateral_pct"], standard["sizes"], quote["miner_share"]), (PCT, None, 1.0))
+        self.assertEqual((quote["promo_discount"], quote["promo_openings_left"], quote["promo_coldkey_used"]),
+                         (0.0, None, False))
         self.assertAlmostEqual(standard["account_size"], 10 * PRICE / PCT)  # sized from the collateral
 
     def test_the_quote_for_an_opened_or_a_refused_hotkey(self):

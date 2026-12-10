@@ -74,6 +74,8 @@ The tier's limits apply until the pro challenge; from the pro challenge on, ever
 
 **Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before {START_DATE} included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
 
+**Launch promotion.** From {START_DATE}, the first 200 discounted openings lock 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once, on the first account it opens from {START_DATE}; its later accounts lock the full percentage and do not use up one of the 200. A refused opening uses up nothing, and an account opened at the discount keeps its place even if it is later closed or eliminated. The quote shows whether your opening gets the discount and how many discounted openings are left.
+
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
 An account opened before {START_DATE} keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.

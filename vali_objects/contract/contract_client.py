@@ -108,11 +108,12 @@ class ContractClient(RPCClientBase):
 
     def open_standard_miner_account(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
                                     confirmed_collateral_pct: Optional[float] = None,
-                                    account_size: Optional[int] = None) -> tuple:
+                                    account_size: Optional[int] = None, coldkey: Optional[str] = None) -> tuple:
         """Open a standard miner's account: (opened, message for the miner, record dict). Not retried: a transport
         error goes back to the miner, who sends a fresh request."""
         return self._invoke_rpc("open_standard_miner_account_rpc",
-                                args=(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct, account_size),
+                                args=(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct, account_size,
+                                      coldkey),
                                 retry=False)
 
     def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:

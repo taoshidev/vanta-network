@@ -41,6 +41,12 @@ class StandardMinerAccount:
     # The share of every payout the miner is paid, fixed at opening (ValiConfig.STANDARD_MINER_MINER_SHARE from
     # the tiers' start). A record from before the tiers has none and is paid in full.
     miner_share: float = 1.0
+    # The coldkey that signed the opening, which owned the hotkey then. A record from before it was kept has none.
+    opening_coldkey: Optional[str] = None
+    # The share the launch promotion took off the collateral percentage at opening
+    # (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT), 0 for none. A discounted record holds one of the promotion's openings
+    # and uses up its coldkey's discount for good, whatever happens to the account.
+    promo_discount: float = 0.0
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -72,6 +78,14 @@ class StandardMinerAccount:
                 or not 0 < self.miner_share <= 1):
             raise ValueError(f"miner_share must be a number above 0 and at most 1, not {self.miner_share!r}")
         object.__setattr__(self, "miner_share", float(self.miner_share))
+        if self.opening_coldkey is not None and not isinstance(self.opening_coldkey, str):
+            raise ValueError(f"opening_coldkey must be an address, not {self.opening_coldkey!r}")
+        if (isinstance(self.promo_discount, bool) or not isinstance(self.promo_discount, (int, float))
+                or not 0 <= self.promo_discount < 1):
+            raise ValueError(f"promo_discount must be a number from 0 up to below 1, not {self.promo_discount!r}")
+        object.__setattr__(self, "promo_discount", float(self.promo_discount))
+        if self.promo_discount and not self.opening_coldkey:
+            raise ValueError("a discounted opening must name the coldkey that had the discount")
 
     @property
     def is_closed(self) -> bool:
@@ -204,11 +218,13 @@ def _collateral_short_error(collateral_usd: float, account_size: float, percenta
 
 def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, opened_at_ms: int, *,
                  drawdown_tier: str = "standard", percentage: Optional[float] = None,
-                 account_size: Optional[float] = None, miner_share: float = 1.0) -> StandardMinerAccount:
+                 account_size: Optional[float] = None, miner_share: float = 1.0, opening_coldkey: Optional[str] = None,
+                 promo_discount: float = 0.0) -> StandardMinerAccount:
     """Lock the theta the account size requires at the collateral percentage and this price; collateral beyond it
     stays free. The size is the one given (chosen by the miner from the tiers' start), else the collateral's USD value
     over the percentage, from the minimum up to the maximum size. Without a percentage, the leverage tier's applies.
-    miner_share is the share of every payout the miner will be paid."""
+    miner_share is the share of every payout the miner will be paid. opening_coldkey and promo_discount are recorded
+    as given: the percentage is the one charged, any launch discount already taken off."""
     if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
         raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
     if percentage is None:
@@ -230,6 +246,7 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
         opened_at_ms=opened_at_ms, opening_leverage_tier=leverage_tier, asset_class=asset_class,
         account_size=account_size, locked_theta=min(collateral_theta, account_size * percentage / price_usd),
         opening_price_usd=price_usd, drawdown_tier=drawdown_tier, miner_share=miner_share,
+        opening_coldkey=opening_coldkey, promo_discount=promo_discount,
     )
 
 

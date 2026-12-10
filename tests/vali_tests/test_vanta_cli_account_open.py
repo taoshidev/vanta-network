@@ -46,6 +46,10 @@ def _quote(collateral_usd):
 QUOTE = _quote(1_000.0)  # every tier opens; Medium's and High's $100K are not covered
 LOW_QUOTE = _quote(400.0)  # Standard and Medium at $25K only, High at no size
 SLOTS_TAKEN = "All 2,300 standard account slots are taken; try again once an account closes"
+# The quote for a coldkey's first account while discounted openings are left: every percentage 20% off
+PROMO_QUOTE = {**QUOTE, "promo_discount": 0.2, "promo_openings_left": 137, "promo_coldkey_used": False,
+               "tiers": {"standard": _tier(0.03, 0.05, 0.008, 1_000.0), "medium": _tier(0.04, 0.07, 0.0112, 1_000.0),
+                         "high": _tier(0.05, 0.08, 0.0152, 1_000.0)}}
 FULL_QUOTE = {**QUOTE, "can_open": False, "open_accounts": 2300, "over_cap": True,
               "tiers": {tier: {**terms, "collateral_pct": None, "sizes": None, "can_open": False, "reason": SLOTS_TAKEN}
                         for tier, terms in QUOTE["tiers"].items()}}
@@ -86,13 +90,14 @@ class TestAccountOpenCommand(unittest.TestCase):
         self.wallet.get_coldkey.return_value = self.coldkey
         self.requests = []
 
-    def _run(self, *args, quote=QUOTE, keys=""):
-        """quote answers every quote request, or is a function of the leverage tier the request asks for."""
+    def _run(self, *args, quote=QUOTE, keys="", opened=OPENED):
+        """quote answers every quote request, or is a function of the leverage tier the request asks for; opened
+        answers the opening."""
         def api(endpoint, payload=None, method="POST", base_url=None):
             self.requests.append((method, endpoint, payload))
             if endpoint.startswith("/account/quote/"):
                 return quote(int(endpoint.rsplit("=", 1)[1])) if callable(quote) else quote
-            return OPENED
+            return opened
 
         with patch.object(account, "wallet_ask", return_value=self.wallet), \
                 patch.object(account, "make_api_request", side_effect=api), \
@@ -127,6 +132,27 @@ class TestAccountOpenCommand(unittest.TestCase):
         text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt"))
         for deposit in ("$250", "$500", "$1,000", "$350", "$700", "$1,400", "$475", "$950", "$1,900", "✗"):
             self.assertIn(deposit, text)
+
+    def test_the_launch_discount_is_shown_and_its_percentage_signed(self):
+        discounted = {**OPENED, "account": {**OPENED["account"], "promo_discount": 0.2, "locked_theta": 5.6}}
+        text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt",
+                               quote=PROMO_QUOTE, opened=discounted))
+        self.assertIn("Launch promotion: the collateral above is 20% off. Each coldkey gets this discount once, on "
+                      "one account (137 discounted openings left)", text)
+        for deposit in ("$200", "$400", "$800", "$280", "$560", "$1,120", "$380", "$760", "$1,520"):
+            self.assertIn(deposit, text)
+        self.assertEqual(self._opening()["confirmed_collateral_pct"], 0.0112)
+        self.assertIn("│ Launch discount │ 20% off the collateral │", text)
+        # A coldkey that had its discount is told the prices are the full ones
+        self.requests.clear()
+        text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt",
+                               quote={**QUOTE, "promo_discount": 0.0, "promo_openings_left": 137,
+                                      "promo_coldkey_used": True}))
+        self.assertIn("Each coldkey gets the launch discount once, and this coldkey has had it: the collateral above "
+                      "is the full price", text)
+        self.assertNotIn("Launch promotion", text)
+        self.assertNotIn("Launch discount", text)
+        self.assertEqual(self._opening()["confirmed_collateral_pct"], 0.014)
 
     def test_the_tier_and_the_size_are_asked_among_those_that_can_open(self):
         # With $400, High covers no size and Medium only $25K, which is then taken without asking
