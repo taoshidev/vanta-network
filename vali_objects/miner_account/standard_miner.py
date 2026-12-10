@@ -169,7 +169,7 @@ class OpeningRejected(ValueError):
 # The answer, from the tiers' start, to a request without the drawdown tier, the account size or the confirmed
 # collateral percentage
 UPGRADE_MESSAGE = ("Opening an account now needs a drawdown tier, an account size and the collateral percentage you "
-                   "confirmed, which this vanta-cli does not send. Update to vanta-cli 3.3.0 or later: "
+                   "confirmed, which this vanta-cli does not send. Update to vanta-cli 3.4.0 or later: "
                    f"{ValiConfig.VANTA_CLI_UPDATE_STEPS}.")
 
 

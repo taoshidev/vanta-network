@@ -974,7 +974,7 @@ A miner whose hotkey registered after the standard account cutoff block opens it
   "nonce": "a-single-use-string",
   "timestamp": 1751409821967,
   "signature": "1234567890abcdef...",
-  "version": "3.3.0"
+  "version": "3.4.0"
 }
 ```
 

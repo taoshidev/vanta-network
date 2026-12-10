@@ -1701,13 +1701,13 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<the coldkey signature, hex without 0x>",
-            "version": "3.3.0"
+            "version": "3.4.0"
           }'
 
         leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. drawdown_tier
         (one of ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS), account_size (one of
         ValiConfig.STANDARD_MINER_ACCOUNT_SIZES) and confirmed_collateral_pct (the collateral percentage the
-        miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.3.0 on. Before the
+        miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.4.0 on. Before the
         drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
         needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II);
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
@@ -1745,7 +1745,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
                 return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
 
-            # The terms the miner chose, sent and signed by vanta-cli 3.3.0 on; an older request carries none
+            # The terms the miner chose, sent and signed by vanta-cli 3.4.0 on; an older request carries none
             chosen_terms = {field: data[field] for field in ("drawdown_tier", "account_size",
                                                              "confirmed_collateral_pct") if field in data}
             if "drawdown_tier" in chosen_terms and (

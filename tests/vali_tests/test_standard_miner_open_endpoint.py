@@ -18,7 +18,7 @@ from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 from vanta_cli.src.commands.account import opening_request
 
-# What the server requires, and what vanta-cli 3.3.0 signs on top of it (plus account_size once the drawdown tiers
+# What the server requires, and what vanta-cli 3.4.0 signs on top of it (plus account_size once the drawdown tiers
 # start)
 REQUIRED_FIELDS = ("leverage_tier", "miner_coldkey", "miner_hotkey", "nonce", "timestamp")
 SIGNED_FIELDS = REQUIRED_FIELDS + ("drawdown_tier", "confirmed_collateral_pct")
