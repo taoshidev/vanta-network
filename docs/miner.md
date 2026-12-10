@@ -72,13 +72,13 @@ A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standar
 
 The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages).
 
-**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before {START_DATE} included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
+**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
 
-**Launch promotion.** From {START_DATE}, the first 200 discounted openings lock 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once, on the first account it opens from {START_DATE}; its later accounts lock the full percentage and do not use up one of the 200. A refused opening uses up nothing, and an account opened at the discount keeps its place even if it is later closed or eliminated. The quote shows whether your opening gets the discount and how many discounted openings are left.
+**Launch promotion.** From 2026-12-12 00:00 UTC, the first 200 discounted openings lock 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once, on the first account it opens from 2026-12-12 00:00 UTC; its later accounts lock the full percentage and do not use up one of the 200. A refused opening uses up nothing, and an account opened at the discount keeps its place even if it is later closed or eliminated. The quote shows whether your opening gets the discount and how many discounted openings are left.
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
-An account opened before {START_DATE} keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.
+An account opened before 2026-12-12 00:00 UTC keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.
 
 ### Stages
 
@@ -99,7 +99,7 @@ The tier's limits are a 3% daily loss limit and a 5% drawdown limit for Standard
 
 ### Payouts
 
-A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from {START_DATE} on is paid 80% of that amount, and the other 20% goes to the other miners. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
+A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from 2026-12-12 00:00 UTC on is paid 80% of that amount, and the other 20% goes to the other miners. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
 
 ### Withdrawals, closing and elimination
 
@@ -855,7 +855,7 @@ The request carries the percentage you confirmed, so a price that rose in betwee
 vanta account open --drawdown-tier medium --account-size 50000
 ```
 
-Before {START_DATE} the command asks for the leverage tier instead (`--tier`), and the account size follows your collateral.
+Before 2026-12-12 00:00 UTC the command asks for the leverage tier instead (`--tier`), and the account size follows your collateral.
 
 # Miner Dashboard
 

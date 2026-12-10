@@ -738,8 +738,8 @@ class ValiConfig:
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.
-    STANDARD_MINER_TIERS_START_MS = None
-    STANDARD_MINER_TIERS_START_MS_TESTNET = None
+    STANDARD_MINER_TIERS_START_MS = 1797033600000  # 2026-12-12 00:00:00 UTC
+    STANDARD_MINER_TIERS_START_MS_TESTNET = 1797033600000  # 2026-12-12 00:00:00 UTC
     # The leverage tier a standard miner trades from SUBACCOUNT_FUNDED on, whatever tier it opened on
     STANDARD_MINER_FUNDED_LEVERAGE_TIER = 3
 

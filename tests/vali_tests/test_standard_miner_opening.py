@@ -563,6 +563,10 @@ class TestOpeningTransport(TestBase):
         mothership_hotkey = patch.object(ValiConfig, "MOTHERSHIP_HOTKEY_TESTNET", MOTHERSHIP)
         mothership_hotkey.start()
         self.addCleanup(mothership_hotkey.stop)
+        # The transport is tested on openings without the drawdown tier terms, which only the rules before the start take
+        tiers_start = patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None)
+        tiers_start.start()
+        self.addCleanup(tiers_start.stop)
         self.mothership = self._manager(MOTHERSHIP, is_mothership=True)
         self.mothership.set_test_collateral_balance(NEW, int(5.5 * RAO))
         self.mothership._broadcast_to_validators = Mock()
