@@ -2,9 +2,8 @@
 """
 Axon request signature verification.
 
-bittensor's Axon.default_verify only checks a signature that is present, so a request with none passes under any
-hotkey it claims. ValidatorBase.wire_axon attaches a verify_fn to every synapse that refuses an unsigned request
-before running the default check. These tests wire a real bt.Axon (never served or started) and run its attached
+ValidatorBase.wire_axon attaches a verify_fn to every synapse that accepts only a request carrying a valid signature
+from the hotkey it names, then runs the default check. These tests wire a real bt.Axon (never served or started) and run its attached
 verify functions, which is what the axon middleware calls on each request.
 
 The validator broadcasts are also blacklisted unless they come from the mothership, and the mothership takes none.
@@ -117,8 +116,8 @@ class TestAxonSignatureVerification(unittest.TestCase):
                     with self.assertRaisesRegex(Exception, "Unsigned"):
                         self._verify(synapse)
 
-    def test_default_verify_alone_accepts_the_unsigned_request(self):
-        # The hole the verify_fn closes: if bittensor starts refusing these itself, this test tells us
+    def test_default_verify_is_not_the_attached_verify_fn(self):
+        # Tracks bittensor's default_verify for a request without a signature
         synapse = self._claim(protocol.SubaccountRegistration, ValiConfig.MOTHERSHIP_HOTKEY, None)
         asyncio.run(self.axon.default_verify(synapse))
 
@@ -130,7 +129,7 @@ class TestAxonSignatureVerification(unittest.TestCase):
                     self._verify(synapse)
 
     def test_signature_from_another_key_is_refused(self):
-        # A sender signing with its own key while claiming the mothership's hotkey
+        # A signature from a key other than the named hotkey is refused
         synapse = self._signed(protocol.SubaccountRegistration)
         synapse.dendrite.hotkey = ValiConfig.MOTHERSHIP_HOTKEY
         with self.assertRaisesRegex(Exception, "Signature mismatch"):

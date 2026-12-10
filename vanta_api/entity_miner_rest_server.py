@@ -1519,7 +1519,7 @@ class EntityMinerRestServer(MinerRestServer):
 
         try:
             # The validator rebuilds this exact dict to verify; nonce + timestamp make it single use.
-            # pro_account_size is signed only when sent, so an omitted size is not signed as null.
+            # pro_account_size is part of the signed message when sent.
             signed_fields = {
                 "entity_coldkey": self._coldkey.ss58_address,
                 "entity_hotkey": self._hotkey.ss58_address,

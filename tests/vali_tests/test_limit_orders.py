@@ -1581,9 +1581,9 @@ class TestLimitOrders(TestBase):
                 self.assertEqual(bracket_orders[0].order_uuid, expected_bracket_uuid)
 
     # ============================================================================
-    # Test: Anti-Gaming Validation for Market Orders with SLTP
-    # These tests verify that _create_sltp_order properly validates SL/TP against
-    # the fill price to prevent gaming the system.
+    # Test: SL/TP Validation for Market Orders
+    # These tests verify that _create_sltp_order accepts SL/TP only on the
+    # protective side of the fill price.
     # ============================================================================
 
     def test_create_sltp_order_long_rejects_sl_above_fill_price(self):

@@ -16,11 +16,7 @@ from shared_objects.locks.subtensor_lock import get_subtensor_lock
 
 
 class HotkeyBoundAxon(bt.Axon):
-    """Axon that refuses a request whose body names a different hotkey than the one that signed it.
-
-    Signature and blacklist run on the headers, but the forward function is given the synapse parsed from the
-    body, and the body hash does not cover dendrite.hotkey.
-    """
+    """Axon that accepts a request only when the body's dendrite.hotkey is the hotkey that signed the headers."""
 
     async def verify_body_integrity(self, request: Request) -> dict:
         body_dict = await super().verify_body_integrity(request)
@@ -134,9 +130,8 @@ class ValidatorBase:
     def broadcast_blacklist_fn(self, synapse) -> Tuple[bool, str]:
         """Blacklist for the validator broadcasts: only the mothership sends them, and the mothership takes none.
 
-        Refused here, before the request body is read, rather than left to each receiver's verify_broadcast_sender
-        (which still checks). The axon runs this on the claimed hotkey before verify_fn checks its signature, and
-        a request has to pass both.
+        Applied before the request body is read; each receiver's verify_broadcast_sender also checks. A request
+        must pass both this and verify_fn.
         """
         from vali_objects.utils.vali_utils import ValiUtils
         sender_hotkey = synapse.dendrite.hotkey

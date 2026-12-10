@@ -659,7 +659,7 @@ class EntityManager(ValidatorBroadcastBase):
                             f"[ENTITY_MANAGER] {entity_hotkey} collateral after fee {current_balance - required_theta:.2f} < required {required_min_theta:.2f} theta (non-blocking)"
                         )
 
-                # Decrement collateral cache immediately to prevent double-spend before daemon slashes on-chain
+                # Reserve the fee in the collateral cache at creation; the daemon settles it on-chain
                 if required_theta > 0:
                     self._entity_collateral_client.offset_collateral_cache(entity_hotkey, -required_theta)
 

@@ -3207,7 +3207,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 sig_dict["hl_address"] = hl_address
                 if payout_address is not None:
                     sig_dict["payout_address"] = payout_address
-            # Signed only when sent, so a legacy request without them verifies unchanged
+            # Each optional field that is sent is part of the signed message
             for name, value in (("intraday_drawdown_threshold", intraday_drawdown_threshold), ("bucket", bucket),
                                 ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold),
                                 ("drawdown_criteria", data.get('drawdown_criteria')), ("leverage_tier", leverage_tier),
@@ -3564,8 +3564,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': f'Subaccount {synthetic_hotkey} does not belong to entity {entity_hotkey}'}), 403
 
             # The signature binds the target subaccount and the size asked for; nonce + timestamp
-            # make it single use. pro_account_size is signed only when sent, so a request that omits
-            # it verifies against the same dict the gateway signed.
+            # make it single use. pro_account_size is part of the signed message when sent.
             signed_fields = {
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,

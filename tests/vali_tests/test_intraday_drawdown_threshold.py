@@ -222,7 +222,7 @@ def validator(keys):
 
 def _signed_create_body(keys, hl: bool = False, unsigned: dict | None = None, **options) -> dict:
     """A create body as the gateway sends it: the base field set, a nonce and a timestamp plus any options, all
-    signed with the action. `unsigned` is merged in after signing, to model a request altered in transit."""
+    signed with the action. `unsigned` is merged in after signing."""
     coldkey, hotkey = keys
     signed = {"account_size": 100_000.0, "asset_class": "hl_all" if hl else "crypto",
               "entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address,
@@ -267,7 +267,7 @@ def test_validator_forwards_signed_instant_funded_options(validator, keys):
 
 @pytest.mark.parametrize("name", sorted(INSTANT_FUNDED))
 def test_validator_rejects_an_option_added_after_signing(validator, keys, name):
-    """Every creation option is covered by the signature: adding one in transit fails verification."""
+    """Every creation option is covered by the signature: one added after signing fails verification."""
     server, client = validator
     signed = {k: v for k, v in INSTANT_FUNDED.items() if k != name}
     body = _signed_create_body(keys, unsigned={name: INSTANT_FUNDED[name]}, **signed)

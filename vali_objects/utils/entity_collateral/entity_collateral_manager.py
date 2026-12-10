@@ -165,8 +165,8 @@ class EntityCollateralManager(CacheController):
         Adjust the cached collateral balance for an entity by a signed amount.
 
         Positive theta increments (e.g. refunding a previously reserved amount).
-        Negative theta decrements (e.g. reserving a registration fee on subaccount
-        creation before the daemon slashes it on-chain, preventing double-spend).
+        Negative theta decrements (e.g. reserving a registration fee at subaccount
+        creation, which the daemon later settles on-chain).
         The resulting balance is clamped at 0.
 
         Args:

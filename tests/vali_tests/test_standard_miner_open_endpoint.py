@@ -45,9 +45,9 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.server, self.client = _client()
         self.opening = self.server._contract_client.open_standard_miner_account
 
-    def _body(self, signed=None, drop=(), **tampered):
+    def _body(self, signed=None, drop=(), **after_signing):
         """A correctly signed request. `signed` overrides fields before signing, `drop` removes them before
-        signing, `tampered` overrides after signing."""
+        signing, `after_signing` overrides fields after signing."""
         fields = {
             "leverage_tier": 2,
             "miner_coldkey": self.coldkey.ss58_address,
@@ -60,7 +60,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
             fields.pop(field, None)
         message = json.dumps(fields, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        body.update(tampered)
+        body.update(after_signing)
         return body
 
     def _post(self, body):

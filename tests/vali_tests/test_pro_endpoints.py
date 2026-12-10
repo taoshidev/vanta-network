@@ -123,9 +123,9 @@ class TestValidatorPromoteEndpoint(unittest.TestCase):
         self.synthetic = f"{self.hotkey.ss58_address}_0"
         self.server, self.client = _validator_promote_client()
 
-    def _body(self, signed=None, drop=(), **tampered):
+    def _body(self, signed=None, drop=(), **after_signing):
         """A correctly signed request. `signed` overrides or adds fields before signing (what a gateway
-        would have sent), `drop` removes them before signing, `tampered` overrides after signing."""
+        would have sent), `drop` removes them before signing, `after_signing` overrides fields after signing."""
         fields = {
             "entity_coldkey": self.coldkey.ss58_address,
             "entity_hotkey": self.hotkey.ss58_address,
@@ -138,7 +138,7 @@ class TestValidatorPromoteEndpoint(unittest.TestCase):
             fields.pop(field, None)
         message = json.dumps(fields, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": "2.2.1"}
-        body.update(tampered)
+        body.update(after_signing)
         return body
 
     def _post(self, body):
@@ -290,7 +290,7 @@ class TestValidatorPromoteEndpoint(unittest.TestCase):
             ("timestamp", TimeUtil.now_in_millis() + 30_000),
             ("pro_account_size", ValiConfig.MAX_PRO_ACCOUNT_SIZE),
         ):
-            with self.subTest(tampered=field):
+            with self.subTest(after_signing=field):
                 body = self._body(signed={"pro_account_size": GRANTED_SIZE})
                 self.assertNotEqual(body[field], value)
                 body[field] = value
