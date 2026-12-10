@@ -254,7 +254,7 @@ class TestRecentEventTrackerRaceConditions(unittest.TestCase):
     - Threading barriers to force exact concurrent access
     - No sleeps to maximize contention
     - Large iteration counts to increase probability
-    - Direct testing of vulnerable code paths
+    - Direct testing of check-then-act code paths
     """
 
     def setUp(self):
@@ -456,7 +456,7 @@ class TestRecentEventTrackerRaceConditions(unittest.TestCase):
             """Simulates Polygon receiving forex quotes."""
             try:
                 for i in range(100):
-                    # Check if timestamp exists (TOCTOU vulnerable)
+                    # Check if timestamp exists (check-then-act)
                     if self.tracker.timestamp_exists(self.base_time):
                         # Update median - concurrent list modification!
                         bid = 1.1000 + (i * 0.0001)
@@ -728,7 +728,7 @@ class TestRecentEventTrackerRaceConditions(unittest.TestCase):
                         )
                         self.tracker.add_event(ps)
                     else:
-                        # Reader thread - this is vulnerable!
+                        # Reader thread - iterates while writers modify
                         events = self.tracker.get_events_in_range(
                             self.base_time,
                             self.base_time + 2000000
@@ -758,7 +758,7 @@ class TestRecentEventTrackerRaceConditions(unittest.TestCase):
         """
         AGGRESSIVE TEST: Directly test list iteration while modifying.
 
-        This tests the EXACT vulnerable pattern:
+        This tests the exact concurrent pattern:
         - Thread A: Iterate self.events
         - Thread B: Modify self.events via add_event()
 
@@ -860,10 +860,10 @@ class TestRecentEventTrackerRaceConditions(unittest.TestCase):
             self.tracker.add_event(ps)
 
         def index_accessor():
-            """Access by index after checking length (vulnerable pattern)."""
+            """Access by index after checking length (check-then-act pattern)."""
             try:
                 for _ in range(500):
-                    # TOCTOU vulnerable pattern
+                    # Check-then-act pattern
                     if len(self.tracker.events) > 0:
                         # Between this check and the access, cleanup could remove events!
                         last_event = self.tracker.events[-1]

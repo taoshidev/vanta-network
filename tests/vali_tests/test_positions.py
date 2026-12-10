@@ -941,9 +941,8 @@ class TestPositions(TestBase):
         `position_type` is now a required field set at construction, a zero-leverage order
         against a flat/empty position produces a zero net delta, which the flatten-detection
         in `_update_position` treats as an implicit FLAT (net_quantity + order.quantity <= 0),
-        closing the position with no PnL impact instead of raising ValueError. This looks like
-        a validation gap in position.py (zero leverage should probably still be rejected), but
-        per instructions we match current behavior here rather than "fixing" production code.
+        closing the position with no PnL impact instead of raising ValueError. This test
+        matches that current behavior of position.py.
         """
         position = deepcopy(self.default_position)
         position.position_type = None  # reset to force re-derivation from the first order added

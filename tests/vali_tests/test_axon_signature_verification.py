@@ -2,14 +2,15 @@
 """
 Axon request signature verification.
 
-bittensor's Axon.default_verify only checks a signature that is present, so a request with none passes under any
-hotkey it claims. ValidatorBase.wire_axon attaches a verify_fn to every synapse that refuses an unsigned request
-before running the default check. These tests wire a real bt.Axon (never served or started) and run its attached
+ValidatorBase.wire_axon attaches a verify_fn to every synapse that accepts only a request carrying a valid signature
+from the hotkey it names, then runs the default check. These tests wire a real bt.Axon (never served or started) and run its attached
 verify functions, which is what the axon middleware calls on each request.
 
 The validator broadcasts are also blacklisted unless they come from the mothership, and the mothership takes none.
 """
 import asyncio
+import concurrent.futures
+import json
 import socket
 import time
 import unittest
@@ -20,7 +21,7 @@ import bittensor as bt
 from bittensor_wallet import Keypair
 
 import template.protocol as protocol
-from neurons.validator_base import ValidatorBase
+from neurons.validator_base import HotkeyBoundAxon, ValidatorBase
 from vali_objects.vali_config import ValiConfig
 
 SYNAPSE_TYPES = [
@@ -72,6 +73,7 @@ class TestAxonSignatureVerification(unittest.TestCase):
         validator.metagraph_client = Mock()
         validator.subtensor = None
         validator._entity_client = _EntityClientStub()
+        validator._thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         with patch.object(bt.Axon, "serve"), patch.object(bt.Axon, "start"):
             validator.wire_axon()
         cls.validator = validator
@@ -114,8 +116,8 @@ class TestAxonSignatureVerification(unittest.TestCase):
                     with self.assertRaisesRegex(Exception, "Unsigned"):
                         self._verify(synapse)
 
-    def test_default_verify_alone_accepts_the_unsigned_request(self):
-        # The hole the verify_fn closes: if bittensor starts refusing these itself, this test tells us
+    def test_default_verify_is_not_the_attached_verify_fn(self):
+        # Tracks bittensor's default_verify for a request without a signature
         synapse = self._claim(protocol.SubaccountRegistration, ValiConfig.MOTHERSHIP_HOTKEY, None)
         asyncio.run(self.axon.default_verify(synapse))
 
@@ -127,7 +129,7 @@ class TestAxonSignatureVerification(unittest.TestCase):
                     self._verify(synapse)
 
     def test_signature_from_another_key_is_refused(self):
-        # A sender signing with its own key while claiming the mothership's hotkey
+        # A signature from a key other than the named hotkey is refused
         synapse = self._signed(protocol.SubaccountRegistration)
         synapse.dendrite.hotkey = ValiConfig.MOTHERSHIP_HOTKEY
         with self.assertRaisesRegex(Exception, "Signature mismatch"):
@@ -145,6 +147,90 @@ class TestAxonSignatureVerification(unittest.TestCase):
         self._verify(synapse)
         with self.assertRaisesRegex(Exception, "Nonce is too old"):
             self._verify(synapse)
+
+    # ==================== Body hotkey ====================
+
+    def _post(self, synapse_cls, body_edit=None):
+        """Send a dendrite-signed request through the axon app; returns (status, handler was called)."""
+        self.validator.metagraph_client.has_hotkey.return_value = True
+        synapse = self._signed(synapse_cls)
+        headers = synapse.to_headers()
+        body = synapse.model_dump()
+        if body_edit:
+            body_edit(body)
+        raw = json.dumps(body).encode()
+        scope = {
+            "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+            "path": f"/{synapse.name}", "raw_path": f"/{synapse.name}".encode(), "query_string": b"",
+            "headers": [(k.lower().encode(), str(v).encode()) for k, v in headers.items()]
+                       + [(b"content-type", b"application/json"), (b"content-length", str(len(raw)).encode())],
+            "client": ("127.0.0.1", 5555), "server": ("127.0.0.1", self.validator.config.axon.port),
+            "scheme": "http", "root_path": "",
+        }
+        status = []
+        pending = [{"type": "http.request", "body": raw, "more_body": False}]
+
+        async def receive():
+            if pending:
+                return pending.pop()
+            await asyncio.sleep(3600)
+
+        async def send(message):
+            if message["type"] == "http.response.start":
+                status.append(message["status"])
+
+        handler = Mock(side_effect=lambda s: s)
+        with patch.object(self.validator, "_receive_signal_sync", handler, create=True), \
+                patch.object(self.validator, "_get_positions", handler, create=True):
+            asyncio.run(self.axon.app(scope, receive, send))
+        return status[0], handler.called
+
+    def test_body_hotkey_matching_the_signer_reaches_the_handler(self):
+        for synapse_cls in MINER_TYPES:
+            with self.subTest(synapse=synapse_cls.__name__):
+                self.assertEqual(self._post(synapse_cls), (200, True))
+
+    def test_body_naming_another_hotkey_is_refused(self):
+        def name_victim(body):
+            body["dendrite"]["hotkey"] = self.validator_keypair.ss58_address
+
+        for synapse_cls in MINER_TYPES:
+            with self.subTest(synapse=synapse_cls.__name__):
+                status, called = self._post(synapse_cls, name_victim)
+                self.assertNotEqual(status, 200)
+                self.assertFalse(called)
+
+    def test_body_without_a_dendrite_hotkey_is_refused(self):
+        def drop_hotkey(body):
+            body["dendrite"]["hotkey"] = None
+
+        def drop_dendrite(body):
+            body.pop("dendrite")
+
+        for edit in (drop_hotkey, drop_dendrite):
+            with self.subTest(edit=edit.__name__):
+                status, called = self._post(protocol.SendSignal, edit)
+                self.assertNotEqual(status, 200)
+                self.assertFalse(called)
+
+    def test_every_synapse_checks_the_body_hotkey(self):
+        self.assertIsInstance(self.axon, HotkeyBoundAxon)
+        for synapse_cls in SYNAPSE_TYPES:
+            with self.subTest(synapse=synapse_cls.__name__):
+                synapse = self._signed(synapse_cls)
+                body = synapse.model_dump()
+
+                async def read_body():
+                    return json.dumps(body).encode()
+
+                request = SimpleNamespace(
+                    headers=synapse.to_headers(), body=read_body,
+                    url=SimpleNamespace(path=f"/{synapse.name}"),
+                )
+                asyncio.run(self.axon.verify_body_integrity(request))
+                body["dendrite"]["hotkey"] = self.validator_keypair.ss58_address
+                with self.assertRaisesRegex(ValueError, "does not match the signing hotkey"):
+                    asyncio.run(self.axon.verify_body_integrity(request))
 
     # ==================== Broadcast blacklist ====================
 

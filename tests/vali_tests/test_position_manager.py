@@ -956,13 +956,12 @@ class TestPositionManager(TestBase):
 
     def test_race_condition_stress_duplicate_positions_via_client(self):
         """
-        STRESS TEST: Try to create duplicate open positions by exploiting TOCTOU gap.
+        STRESS TEST: Concurrent saves for one miner/trade pair leave at most one open position.
 
-        This test hammers the same trade pair with concurrent RPC saves to trigger
-        the validation bypass. All threads try to create an open position for the
-        same miner/trade_pair combination simultaneously.
+        This test hammers the same trade pair with concurrent RPC saves. All threads try
+        to create an open position for the same miner/trade_pair combination simultaneously.
 
-        Expected failure: Multiple open positions for same trade pair (violates business rule)
+        Expected: at most one open position per trade pair
         """
         import threading
 

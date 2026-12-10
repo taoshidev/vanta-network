@@ -600,9 +600,9 @@ class TestValidatorLeverageTierEndpoint(unittest.TestCase):
         self.hotkey = Keypair.create_from_uri("//Bob")
         self.server, self.client = _validator_leverage_tier_client()
 
-    def _body(self, signed=None, **tampered):
+    def _body(self, signed=None, **after_signing):
         """A correctly signed request. `signed` overrides fields before signing (what a gateway would
-        have sent), `tampered` overrides after signing (what a man in the middle would change)."""
+        have sent), `after_signing` overrides fields after signing."""
         fields = {
             "entity_coldkey": self.coldkey.ss58_address,
             "entity_hotkey": self.hotkey.ss58_address,
@@ -614,7 +614,7 @@ class TestValidatorLeverageTierEndpoint(unittest.TestCase):
         fields.update(signed or {})
         message = json.dumps(fields, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": "2.2.1"}
-        body.update(tampered)
+        body.update(after_signing)
         return body
 
     def _post(self, body):
@@ -682,7 +682,7 @@ class TestValidatorLeverageTierEndpoint(unittest.TestCase):
             ("nonce", uuid.uuid4().hex),
             ("timestamp", TimeUtil.now_in_millis() + 30_000),
         ):
-            with self.subTest(tampered=field):
+            with self.subTest(after_signing=field):
                 body = self._body()
                 self.assertNotEqual(body[field], value)
                 body[field] = value

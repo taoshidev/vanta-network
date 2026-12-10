@@ -6,12 +6,26 @@ from typing import Tuple
 
 import bittensor as bt
 import logging
+from starlette.requests import Request
 from shared_objects.log import logger
 logger.setLevel(logging.INFO)
 
 import template
 from time_util.time_util import timeme
 from shared_objects.locks.subtensor_lock import get_subtensor_lock
+
+
+class HotkeyBoundAxon(bt.Axon):
+    """Axon that accepts a request only when the body's dendrite.hotkey is the hotkey that signed the headers."""
+
+    async def verify_body_integrity(self, request: Request) -> dict:
+        body_dict = await super().verify_body_integrity(request)
+        signed_hotkey = request.headers.get("bt_header_dendrite_hotkey")
+        dendrite = body_dict.get("dendrite")
+        body_hotkey = dendrite.get("hotkey") if isinstance(dendrite, dict) else None
+        if not signed_hotkey or body_hotkey != signed_hotkey:
+            raise ValueError(f"Body hotkey {body_hotkey} does not match the signing hotkey {signed_hotkey}")
+        return body_dict
 
 
 class ValidatorBase:
@@ -116,9 +130,8 @@ class ValidatorBase:
     def broadcast_blacklist_fn(self, synapse) -> Tuple[bool, str]:
         """Blacklist for the validator broadcasts: only the mothership sends them, and the mothership takes none.
 
-        Refused here, before the request body is read, rather than left to each receiver's verify_broadcast_sender
-        (which still checks). The axon runs this on the claimed hotkey before verify_fn checks its signature, and
-        a request has to pass both.
+        Applied before the request body is read; each receiver's verify_broadcast_sender also checks. A request
+        must pass both this and verify_fn.
         """
         from vali_objects.utils.vali_utils import ValiUtils
         sender_hotkey = synapse.dendrite.hotkey
@@ -257,7 +270,7 @@ class ValidatorBase:
     def wire_axon(self):
         logger.info(f"setting port [{self.config.axon.port}]")
         logger.info(f"setting external port [{self.config.axon.external_port}]")
-        self.axon = bt.Axon(
+        self.axon = HotkeyBoundAxon(
             wallet=self.wallet, port=self.config.axon.port, external_port=self.config.axon.external_port
         )
         logger.info(f"Axon {self.axon}")
