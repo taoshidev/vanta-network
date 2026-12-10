@@ -6,12 +6,30 @@ from typing import Tuple
 
 import bittensor as bt
 import logging
+from starlette.requests import Request
 from shared_objects.log import logger
 logger.setLevel(logging.INFO)
 
 import template
 from time_util.time_util import timeme
 from shared_objects.locks.subtensor_lock import get_subtensor_lock
+
+
+class HotkeyBoundAxon(bt.Axon):
+    """Axon that refuses a request whose body names a different hotkey than the one that signed it.
+
+    Signature and blacklist run on the headers, but the forward function is given the synapse parsed from the
+    body, and the body hash does not cover dendrite.hotkey.
+    """
+
+    async def verify_body_integrity(self, request: Request) -> dict:
+        body_dict = await super().verify_body_integrity(request)
+        signed_hotkey = request.headers.get("bt_header_dendrite_hotkey")
+        dendrite = body_dict.get("dendrite")
+        body_hotkey = dendrite.get("hotkey") if isinstance(dendrite, dict) else None
+        if not signed_hotkey or body_hotkey != signed_hotkey:
+            raise ValueError(f"Body hotkey {body_hotkey} does not match the signing hotkey {signed_hotkey}")
+        return body_dict
 
 
 class ValidatorBase:
@@ -257,7 +275,7 @@ class ValidatorBase:
     def wire_axon(self):
         logger.info(f"setting port [{self.config.axon.port}]")
         logger.info(f"setting external port [{self.config.axon.external_port}]")
-        self.axon = bt.Axon(
+        self.axon = HotkeyBoundAxon(
             wallet=self.wallet, port=self.config.axon.port, external_port=self.config.axon.external_port
         )
         logger.info(f"Axon {self.axon}")
