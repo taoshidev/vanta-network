@@ -64,18 +64,15 @@ from vali_objects.utils.market_order.market_order_client import MarketOrderClien
 from vali_objects.utils.mdd_checker.mdd_checker_client import MDDCheckerClient
 from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_sizes
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager, CollateralRecord
-from vali_objects.utils.order_processor import OrderProcessor
 from vali_objects.utils.vali_bkp_utils import CustomEncoder
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode, TradePairCategory, TradePair
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
-from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.order_source_enum import OrderSource
 from vali_objects.enums.drawdown_criteria_enum import DrawdownCriteria
-from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_dataclasses.fee_event import FeeType
 from vali_objects.vali_dataclasses.order import Order
 from vanta_api.base_rest_server import BaseRestServer
@@ -223,11 +220,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             connect_immediately=False,
             running_unit_tests=running_unit_tests
         )
-        self.order_processor = OrderProcessor(
-            limit_order_client=self._limit_order_client,
-            market_order_client=self.market_order_client,
-            miner_account_client=self._miner_account_client,
-        )
 
         # Clients for RPC services this REST server doesn't otherwise call directly.
         # Only used by /api/health/rpc, so they're created lazily (connect_immediately=False)
@@ -367,7 +359,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/asset-selection/update/", methods=["POST"])(self.update_asset_selection)
         self.app.route("/account/open", methods=["POST"])(self.open_account)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
-        self.app.route("/development/order", methods=["POST"])(self.process_development_order)
 
         # Account management endpoints
         self.app.route("/miner-account/rebuild/<hotkey>", methods=["POST"])(self.rebuild_miner_account)
@@ -1844,138 +1835,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error retrieving miner selections: {e}")
             return jsonify({'error': 'Internal server error retrieving miner selections'}), 500
-
-    def process_development_order(self):
-        """
-        Process development orders for testing market, limit, and cancel operations.
-        Uses fixed hotkey 'DEVELOPMENT' for all operations.
-        Requires tier 200 access.
-
-        Example requests:
-
-        # Market order
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "MARKET", "trade_pair_id": "BTCUSD", "order_type": "LONG", "leverage": 1.0}'
-
-        # Limit order
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type": application/json" \\
-          -d '{"execution_type": "LIMIT", "trade_pair_id": "BTCUSD", "order_type": "LONG", "leverage": 1.0, "limit_price": 50000.0}'
-
-        # Bracket order (requires existing position)
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "BRACKET", "trade_pair_id": "BTCUSD", "stop_loss": 48000.0, "take_profit": 52000.0}'
-
-        # Cancel specific limit order
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "LIMIT_CANCEL", "trade_pair_id": "BTCUSD", "order_uuid": "specific-uuid"}'
-
-        # Cancel all limit orders for trade pair
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "LIMIT_CANCEL", "trade_pair_id": "BTCUSD"}'
-        """
-        DEVELOPMENT_HOTKEY = ValiConfig.DEVELOPMENT_HOTKEY
-
-        # Check API key authentication
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        # Check if API key has tier 200 access
-        if not self.can_access_tier(api_key, 200):
-            return jsonify({'error': 'Development order endpoint requires tier 200 access'}), 403
-
-        try:
-            # Parse and validate request
-            if not request.is_json:
-                return jsonify({'error': 'Content-Type must be application/json'}), 400
-
-            # Log raw request data for debugging JSON parse errors
-            raw_data = request.get_data(as_text=True)
-            logger.debug(f"[DEV_ORDER] Raw request body (first 300 chars): {raw_data[:300]}")
-            logger.debug(f"[DEV_ORDER] Request body length: {len(raw_data)} chars")
-
-            try:
-                data = request.get_json()
-            except json.JSONDecodeError as e:
-                logger.error(
-                    f"[DEV_ORDER] JSON parse error at position {e.pos}: {e.msg}\n"
-                    f"  Raw body: {raw_data}\n"
-                    f"  Error context (char {max(0, e.pos-20)} to {min(len(raw_data), e.pos+20)}): "
-                    f"{raw_data[max(0, e.pos-20):min(len(raw_data), e.pos+20)]}"
-                )
-                return jsonify({
-                    'error': f'Invalid JSON at position {e.pos}: {e.msg}',
-                    'position': e.pos
-                }), 400
-
-            if not data:
-                return jsonify({'error': 'Invalid JSON body'}), 400
-
-            # Parse and validate signal through Signal class
-            from vali_objects.vali_dataclasses.order_signal import Signal
-            from vali_objects.enums.order_type_enum import OrderType
-            from vali_objects.vali_config import TradePair
-
-            trade_pair_id = data.get('trade_pair_id')
-            trade_pair = TradePair.from_trade_pair_id(trade_pair_id) if trade_pair_id else None
-            if trade_pair is not None and not isinstance(trade_pair, TradePair):
-                raise SignalException("Dynamic HL coins are not available for direct signal submission.")
-
-            signal_obj = Signal(
-                trade_pair=trade_pair,
-                order_type=OrderType.from_string(data['order_type'].upper()) if data.get('order_type') else None,
-                leverage=data.get('leverage'),
-                value=data.get('value'),
-                quantity=data.get('quantity'),
-                execution_type=ExecutionType.from_string(data.get('execution_type', 'MARKET').upper()),
-                limit_price=data.get('limit_price'),
-                stop_loss=data.get('stop_loss'),
-                stop_price=data.get('stop_price'),
-                stop_condition=data.get('stop_condition'),
-                take_profit=data.get('take_profit'),
-                trailing_stop=data.get('trailing_stop'),
-                bracket_orders=data.get('bracket_orders'),
-            )
-            try:
-                Signal.validate_order_uuids(data.get('order_uuid'), signal_obj)
-            except ValueError as e:
-                return jsonify({'error': str(e)}), 400
-
-            now_ms = TimeUtil.now_in_millis()
-
-            result = self.order_processor.process_vanta_signal(
-                hotkey=DEVELOPMENT_HOTKEY,
-                signal=signal_obj,
-                order_uuid=data.get('order_uuid'),
-                now_ms=now_ms,
-            )
-
-            # Consistent response format across all order types
-            return jsonify({
-                'status': 'success',
-                'execution_type': result.execution_type.value,
-                'order_uuid': data.get('order_uuid'),
-                'order': result.get_response_json()
-            })
-
-        except SignalException as e:
-            logger.error(f"SignalException in development order: {e}")
-            return jsonify({'error': f'Signal error: {str(e)}'}), 400
-
-        except Exception as e:
-            logger.error(f"Error processing development order: {e}")
-            logger.error(traceback.format_exc())
-            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
 
     # ============================================================================
     # ACCOUNT MANAGEMENT ENDPOINTS
