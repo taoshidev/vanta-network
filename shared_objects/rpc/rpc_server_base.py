@@ -787,6 +787,10 @@ class RPCServerBase(ABC):
             logger.warning(f"{self.service_name} daemon already started")
             return
 
+        if self.daemon_interval_s == 0:
+            logger.info(f"{self.service_name} has no daemon loop (daemon_interval_s=0) - not starting")
+            return
+
         # Start daemon thread
         self._daemon_thread = threading.Thread(
             target=self._daemon_loop,
