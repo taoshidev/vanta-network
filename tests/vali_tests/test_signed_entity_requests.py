@@ -16,6 +16,7 @@ from bittensor_wallet import Keypair
 from flask import Flask
 
 from vali_objects.vali_config import ValiConfig
+from vanta_cli.src.config import VANTA_CLI_VERSION
 from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 
@@ -100,7 +101,7 @@ class TestSignedEntityRequests(unittest.TestCase):
                 del body[missing]
                 resp = self._post("/entity/register", body)
                 self.assertEqual(resp.status_code, 400)
-                self.assertIn(ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION, resp.get_json()["error"])
+                self.assertIn(f"update vanta-cli to {VANTA_CLI_VERSION}", resp.get_json()["error"])
 
     def test_signature_is_bound_to_its_action(self):
         body = _signed("request_api_key", self.registration)

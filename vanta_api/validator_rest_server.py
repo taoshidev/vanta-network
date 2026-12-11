@@ -69,6 +69,7 @@ from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from vali_objects.utils.vali_bkp_utils import CustomEncoder
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode, TradePairCategory, TradePair
+from vanta_cli.src.config import VANTA_CLI_VERSION
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
@@ -1697,7 +1698,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             required_fields = ['asset_selection', 'miner_coldkey', 'miner_hotkey', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
             if not isinstance(data['asset_selection'], str):
                 return jsonify({'error': 'asset_selection must be a string'}), 400
 
@@ -3085,7 +3086,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             # network binds the signed request to one network, so a body signed for testnet can't register on mainnet
             if data['network'] != self.network:
@@ -3226,7 +3227,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             required_fields = ['entity_coldkey', 'entity_hotkey', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             # network binds the signed request to one network
             if data['network'] != self.network:
@@ -3393,7 +3394,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             missing_fields = [field for field in required_fields if field not in data]
             if missing_fields:
                 return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)} '
-                                         f'(signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                                         f'(update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -5070,7 +5071,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             required_fields = ['entity_coldkey', 'entity_hotkey', 'endpoint_url', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
