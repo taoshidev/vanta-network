@@ -2445,7 +2445,8 @@ curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
               "tsl": {"pct": 0.02}, // trailing_stop (if not null) — {"pct": <trailing_percent>} or {"val": <trailing_value>}
               "sp": 80.00, // stop_price (if STOP_LIMIT)
               "cond": "GTE", // stop_condition (if STOP_LIMIT) — "GTE" or "LTE"
-              "s": 0.0001 // slippage (if not null)
+              "s": 0.0001, // slippage (if not null)
+              "rp": 10.315222985026267 // realized_pnl of this fill in USD, before fees (only reducing fills have one; the position-level `rp` above is the sum of these)
             }
           },
           "uo": { // unfilled_orders (if unfilled orders)
