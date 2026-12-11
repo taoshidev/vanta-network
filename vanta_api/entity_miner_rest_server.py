@@ -41,6 +41,7 @@ from miner_config import MinerConfig
 from entity_management.entity_utils import pro_account_size_error, subaccount_creation_error
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig
+from vanta_cli.src.config import VANTA_CLI_VERSION
 from vali_objects.enums.order_error_code_enum import OrderErrorCode
 from vanta_api.miner_rest_server import MinerRestServer
 from shared_objects.pem_envelope import EnvelopeError, verify_envelope
@@ -1343,7 +1344,7 @@ class EntityMinerRestServer(MinerRestServer):
                 "nonce": nonce,
                 "timestamp": timestamp,
                 "signature": signature,
-                "version": ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION
+                "version": VANTA_CLI_VERSION
             }
             if leverage_tier is not None:
                 payload["leverage_tier"] = leverage_tier

@@ -145,8 +145,8 @@ body["signature"] = coldkey.sign(message).hex()
 
 - Each nonce is accepted once per coldkey, hotkey and action within the 5-minute window of the validator's `NonceManager`; the timestamp must fall inside that window.
 - `401`: a bad signature, a reused nonce, a timestamp outside the window, or a request signed before the validator's REST server last started (sign it again).
-- `400`: a missing field (the error names vanta-cli >= 3.3.0, `ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION`, or for `/entity/register` and `/request-api-key` 3.5.0, `ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION`), a malformed SS58 key, a signature that is not hex, or a timestamp that is not an integer.
-- vanta-cli 3.3.0 and the entity miner gateway sign requests this way; registration and API key requests need vanta-cli 3.5.0.
+- `400`: a missing field (the error asks for the latest vanta-cli, with the update steps), a malformed SS58 key, a signature that is not hex, or a timestamp that is not an integer.
+- The latest vanta-cli and the entity miner gateway sign requests this way.
 - `POST /entity/close` and `POST /account/close` sign `close_pem` / `close_account` (`true`) in place of an `action`, with `network` / `netuid` (see [Close Permissionless Entity Miner](#close-permissionless-entity-miner) and [Close Account](#close-account)).
 
 ### Command Line Options
@@ -1453,7 +1453,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 
-Each coldkey-signed endpoint signs its own `action` (or, for the closes, its own consent field), so no request verifies on another endpoint. A missing field is a 400 naming vanta-cli >= `ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION` (3.5.0); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
+Each coldkey-signed endpoint signs its own `action` (or, for the closes, its own consent field), so no request verifies on another endpoint. A missing field is a 400 asking for the latest vanta-cli; `VANTA_CLI_MINIMUM_VERSION` is unchanged.
 
 **Response:**
 ```json
@@ -1585,7 +1585,7 @@ Returns (or creates) the validator API key for a registered entity. This key gra
 }
 ```
 
-The signature is the coldkey's, hex without `0x`, over the sorted JSON of `action` (`"request_api_key"`, signed but not sent), `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp` (see [Signed Coldkey Requests](#signed-coldkey-requests)). `network` (`finney` or `test`) must be the validator's own (400 otherwise). `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce, a timestamp outside the window, or a request signed before the server last started is a 401. A missing field is a 400 naming vanta-cli >= `ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION` (3.5.0).
+The signature is the coldkey's, hex without `0x`, over the sorted JSON of `action` (`"request_api_key"`, signed but not sent), `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp` (see [Signed Coldkey Requests](#signed-coldkey-requests)). `network` (`finney` or `test`) must be the validator's own (400 otherwise). `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce, a timestamp outside the window, or a request signed before the server last started is a 401. A missing field is a 400 asking for the latest vanta-cli.
 
 **Response (200):**
 ```json

@@ -774,7 +774,7 @@ vanta entity register --wallet-name <wallet> --wallet-hotkey <entity>
 vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --network test
 ```
 
-`vanta entity register` and `vanta entity apikey` need vanta-cli 3.5.0 or later, and subaccount creation 3.3.0 or later; the validator answers an older client's request with a 400 naming the version it needs.
+`vanta entity register`, `vanta entity apikey` and subaccount creation need the latest vanta-cli; the validator answers an older client's request with a 400 asking to update.
 
 On success, the entity hotkey is assigned to the `ENTITY` bucket and receives a baseline 4× dust weight in the incentive system.
 
@@ -1071,7 +1071,7 @@ The signature is produced by signing `{"action": "entity_register", "entity_cold
 
 To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (at least 0.2, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
 
-Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window, and a request signed before the validator's REST server started is refused (sign it again); a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 naming vanta-cli >= 3.3.0 (3.5.0 for `/entity/register` and `/request-api-key`, which also sign `network`). vanta-cli 3.5.0 and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
+Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window, and a request signed before the validator's REST server started is refused (sign it again); a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 asking for the latest vanta-cli (`/entity/register` and `/request-api-key` also sign `network`). The latest vanta-cli and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
 
 #### POST /entity/create-subaccount
 
