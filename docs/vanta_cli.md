@@ -65,6 +65,8 @@ Deposit collateral to the Vanta Network.
 - `--network` - Network to connect to (default: `finney`)
 - `--amount` - Amount of Theta to deposit (prompted if omitted)
 
+If the validator answers that the deposit was not confirmed (a 503 with `outcome_unknown`), or no answer comes back (a dropped connection, a proxy's error page), the command says the deposit may still land. Check `vanta collateral list` before depositing again.
+
 #### List Collateral Balance
 ```bash
 vanta collateral list [OPTIONS]
@@ -176,7 +178,7 @@ Register your hotkey as an entity on the Vanta Network, or add a role to a regis
 
 **Additional options:**
 - `--role` - `entity_miner` (default: creates subaccounts) or `permissionless_entity_miner` (relays orders its traders sign, see [Permissionless Entity Miners](entity_miner.md#permissionless-entity-miners))
-- `--take` - Profit share of a permissionless entity miner, e.g. `0.2` for 20% (at least 0.2, below 1). Required for `permissionless_entity_miner` (prompted when omitted)
+- `--take` - Profit share of a permissionless entity miner, e.g. `0.2` for 20% (from 0.2 to 1.0, both included). Required for `permissionless_entity_miner` (prompted when omitted)
 
 ```bash
 # Register as a permissionless entity miner, or add the role to an entity miner
@@ -203,7 +205,7 @@ Request or retrieve the API key your entity miner uses to connect to validators.
 ```bash
 vanta entity close [OPTIONS]
 ```
-Close your permissionless entity miner for good: validators refuse the orders it relays, traders can no longer name it as their referral, and its referral and terminal shares stay with its traders. Signed by your coldkey for `--network`. An entity miner role the hotkey also holds, and its subaccounts, are not affected.
+Close your permissionless entity miner for good: validators refuse the orders it relays, traders can no longer name it as their referral, and its referral and terminal shares are paid to no one (they go to the other miners). Signed by your coldkey for `--network`. An entity miner role the hotkey also holds, and its subaccounts, are not affected.
 
 All entity commands accept `--wallet-name`, `--wallet-path`, `--hotkey` and `--network` as above. `register`, `create-subaccount` and `close` also accept `--prompt/--no-prompt`.
 

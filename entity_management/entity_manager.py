@@ -432,7 +432,7 @@ class EntityManager(ValidatorBroadcastBase):
         Args:
             entity_hotkey: The VANTA_ENTITY_HOTKEY
             role: EntityRole value to register
-            pem_take: Profit share of a permissionless entity miner, at least PEM_MIN_TAKE and below 1.
+            pem_take: Profit share of a permissionless entity miner, from PEM_MIN_TAKE to PEM_MAX_TAKE inclusive.
                 Required for permissionless_entity_miner, refused for entity_miner
 
         Returns:
@@ -443,8 +443,9 @@ class EntityManager(ValidatorBroadcastBase):
         is_pem = role == EntityRole.PERMISSIONLESS_ENTITY_MINER.value
         if is_pem:
             if (pem_take is None or isinstance(pem_take, bool) or not isinstance(pem_take, (int, float))
-                    or not math.isfinite(pem_take) or not ValiConfig.PEM_MIN_TAKE <= pem_take < 1):
-                return False, f"pem_take must be at least {ValiConfig.PEM_MIN_TAKE} and below 1, got {pem_take}"
+                    or not math.isfinite(pem_take) or not ValiConfig.PEM_MIN_TAKE <= pem_take <= ValiConfig.PEM_MAX_TAKE):
+                return False, (f"pem_take must be from {ValiConfig.PEM_MIN_TAKE} to {ValiConfig.PEM_MAX_TAKE}, "
+                               f"got {pem_take}")
             registration_fee = ValiConfig.PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE
         else:
             if pem_take is not None:
@@ -3130,6 +3131,15 @@ class EntityManager(ValidatorBroadcastBase):
         # Use master lock: modifying entities dict
         with self._entities_lock:
             for entity_hotkey, incoming_entity in incoming_entities.items():
+                # A take outside PEM_MIN_TAKE..PEM_MAX_TAKE is not taken from the checkpoint
+                incoming_take = incoming_entity.pem_take
+                if incoming_take is not None and (
+                        not math.isfinite(incoming_take)
+                        or not ValiConfig.PEM_MIN_TAKE <= incoming_take <= ValiConfig.PEM_MAX_TAKE):
+                    logger.warning(f"[ENTITY_MANAGER] Ignored pem_take {incoming_take!r} of {entity_hotkey} from sync")
+                    incoming_entity.pem_take = None
+                    incoming_entity.pem_registered_at_ms = None
+
                 # Check if entity exists locally
                 local_entity = self.entities.get(entity_hotkey)
 
@@ -3343,6 +3353,15 @@ class EntityManager(ValidatorBroadcastBase):
             if any(value is not None and (not isinstance(value, int) or isinstance(value, bool))
                    for value in status.values()):
                 logger.warning(f"[ENTITY_MANAGER] Invalid permissionless entity miner status in broadcast: {entity_data}")
+                return False
+            if pem_take is not None and (
+                    isinstance(pem_take, bool) or not isinstance(pem_take, (int, float)) or not math.isfinite(pem_take)
+                    or not ValiConfig.PEM_MIN_TAKE <= pem_take <= ValiConfig.PEM_MAX_TAKE):
+                logger.warning(f"[ENTITY_MANAGER] Invalid pem_take in entity registration broadcast: {entity_data}")
+                return False
+            if pem_registered_at_ms is not None and (isinstance(pem_registered_at_ms, bool)
+                                                     or not isinstance(pem_registered_at_ms, int)):
+                logger.warning(f"[ENTITY_MANAGER] Invalid pem_registered_at_ms in broadcast: {entity_data}")
                 return False
 
             with self._entities_lock:

@@ -1,9 +1,10 @@
 """
-The split of a standard account's weekly payout G with the permissionless entity miners it owes: its referral, named at
-opening, is paid (pem_take - PEM_TERMINAL_SHARE) x G whoever relays; PEM_TERMINAL_SHARE x G goes to the relays of the
-week's orders by the profit each one's orders realized, the part of direct orders staying with the trader; the trader
-keeps the rest. Only active PEMs are paid. In the weights each PEM's shares are owed emission, capped as a standard
-miner's, and a hotkey with payouts of its own as well counts what it received against both pro rata.
+The split of a standard account's gross weekly payout F with the permissionless entity miners it owes: its referral,
+named at opening, is paid (pem_take - PEM_TERMINAL_SHARE) x F whoever relays; PEM_TERMINAL_SHARE x F goes to the relays
+of the week's orders by the profit each one's orders realized, a part no relay earns being paid to no one; the trader
+keeps at most its miner_share of F and, with a referral, at most (1 - pem_take) x F. Only active PEMs are paid. In the
+weights each PEM's shares are owed emission, capped as a standard miner's, and a hotkey with payouts of its own as well
+counts what it received against both pro rata.
 """
 import threading
 from types import SimpleNamespace
@@ -30,69 +31,79 @@ def order(realized_pnl, relay=None):
     return SimpleNamespace(realized_pnl=realized_pnl, relay_hotkey=relay)
 
 
-def week(gross, orders=(), start_ms=WEEK):
+def week(gross, orders=(), start_ms=WEEK, share=1.0):
+    """A settlement of gross payout `gross`, the trader's share of it as its payout_penalized."""
     return PayoutSettlement(start_ms=start_ms, end_ms=start_ms + MS_IN_WEEK, balance=gross, unrealized_pnl=0.0,
-                            payout_raw=gross, payout_penalized=gross, orders=list(orders))
+                            payout_raw=gross, payout_penalized=gross * share, orders=list(orders))
 
 
-def split(weeks, referral=None, takes=None):
+def split(gross, orders=(), referral=None, takes=None, share=0.8):
+    """One week of gross payout `gross` for TRADER at miner_share `share`: the trader's part and the PEMs' shares."""
     takes = {REFERRAL: 0.2, TERMINAL: 0.3, OTHER_TERMINAL: 0.25} if takes is None else takes
-    settlements, shares = DebtBasedScoring.split_pem_shares({TRADER: weeks}, {TRADER: referral} if referral else {},
-                                                            takes)
-    return [w.payout_penalized for w in settlements[TRADER]], {
+    settlements, shares = DebtBasedScoring.split_pem_shares(
+        {TRADER: [week(gross, orders, share=share)]}, {TRADER: referral} if referral else {}, takes,
+        miner_shares={TRADER: share})
+    return round(settlements[TRADER][0].payout_penalized, 9), {
         pem: {start_ms: round(usd, 9) for start_ms, usd in by_week.items()} for pem, by_week in shares.items()}
 
 
 class TestTheSplit(TestBase):
 
-    def test_a_referral_is_paid_its_take_less_the_terminal_share_whoever_relays(self):
-        for orders in ((), [order(100.0)], [order(100.0, TERMINAL)]):
+    def test_at_a_take_of_20_percent_the_trader_keeps_80_the_pem_19_and_the_relay_1(self):
+        trader, shares = split(1000.0, [order(100.0, TERMINAL)], referral=REFERRAL)
+        self.assertEqual((trader, shares), (800.0, {REFERRAL: {WEEK: 190.0}, TERMINAL: {WEEK: 10.0}}))
+        # The referral relaying too is paid both
+        trader, shares = split(1000.0, [order(100.0, REFERRAL)], referral=REFERRAL)
+        self.assertEqual((trader, shares), (800.0, {REFERRAL: {WEEK: 200.0}}))
+
+    def test_the_relay_share_no_relay_earns_is_paid_to_no_one(self):
+        for orders in ((), [order(100.0)]):
             with self.subTest(orders=orders):
-                trader, shares = split([week(1000.0, orders)], referral=REFERRAL)
-                self.assertAlmostEqual(shares[REFERRAL][WEEK], (0.2 - TERMINAL_SHARE) * 1000.0)
-        # No relay at all: the trader keeps the terminal share, so the referral's cut is what it was
-        trader, shares = split([week(1000.0, [order(100.0)])], referral=REFERRAL)
-        self.assertAlmostEqual(trader[0], 1000.0 - 190.0)
-        self.assertEqual(set(shares), {REFERRAL})
+                trader, shares = split(1000.0, orders, referral=REFERRAL)
+                self.assertEqual((trader, shares), (800.0, {REFERRAL: {WEEK: 190.0}}))
 
-    def test_a_terminal_is_paid_on_a_trader_with_no_referral_out_of_the_traders_part(self):
-        trader, shares = split([week(1000.0, [order(50.0, TERMINAL), order(30.0, TERMINAL)])])
-        self.assertEqual(shares, {TERMINAL: {WEEK: 10.0}})
-        self.assertAlmostEqual(trader[0], 990.0)
+    def test_a_higher_take_comes_out_of_the_traders_part(self):
+        trader, shares = split(1000.0, [order(100.0, OTHER_TERMINAL)], referral=TERMINAL)  # TERMINAL's take is 0.3
+        self.assertEqual((trader, shares), (700.0, {TERMINAL: {WEEK: 290.0}, OTHER_TERMINAL: {WEEK: 10.0}}))
+        trader, shares = split(1000.0, [order(100.0, TERMINAL)], referral=REFERRAL, takes={REFERRAL: 1.0, TERMINAL: 0.2})
+        self.assertEqual((trader, shares), (0.0, {REFERRAL: {WEEK: 990.0}, TERMINAL: {WEEK: 10.0}}))
 
-    def test_the_referral_relaying_too_is_paid_both(self):
-        trader, shares = split([week(1000.0, [order(100.0, REFERRAL)])], referral=REFERRAL)
-        self.assertEqual(shares, {REFERRAL: {WEEK: 200.0}})
-        self.assertAlmostEqual(trader[0], 800.0)
+    def test_with_no_referral_the_trader_keeps_its_miner_share_and_a_relay_is_paid_from_the_rest(self):
+        trader, shares = split(1000.0, [order(50.0, TERMINAL), order(30.0, TERMINAL)])
+        self.assertEqual((trader, shares), (800.0, {TERMINAL: {WEEK: 10.0}}))
+        trader, shares = split(1000.0, [order(50.0)])
+        self.assertEqual((trader, shares), (800.0, {}))
 
-    def test_the_terminal_share_follows_the_profit_each_relay_realized_direct_orders_kept_by_the_trader(self):
+    def test_an_account_paid_its_whole_payout_pays_its_pems_out_of_it(self):
+        # Opened before the miner share: the referral still caps the trader at 1 - pem_take
+        trader, shares = split(1000.0, [order(100.0, TERMINAL)], referral=REFERRAL, share=1.0)
+        self.assertEqual((trader, shares), (800.0, {REFERRAL: {WEEK: 190.0}, TERMINAL: {WEEK: 10.0}}))
+        trader, shares = split(1000.0, referral=REFERRAL, share=1.0)
+        self.assertEqual((trader, shares), (800.0, {REFERRAL: {WEEK: 190.0}}))
+        trader, shares = split(1000.0, [order(100.0, TERMINAL)], share=1.0)
+        self.assertEqual((trader, shares), (990.0, {TERMINAL: {WEEK: 10.0}}))
+
+    def test_the_relay_share_follows_the_profit_each_relay_realized(self):
         orders = [order(300.0, TERMINAL), order(-100.0, TERMINAL), order(100.0, OTHER_TERMINAL), order(200.0)]
-        trader, shares = split([week(1000.0, orders)], referral=REFERRAL)
-        # Profits 200 / 100 / 200 (direct): the terminals take 2/5 and 1/5 of the 1%, the trader the other 2/5
+        trader, shares = split(1000.0, orders, referral=REFERRAL)
+        # Profits 200 / 100 / 200 (direct): the relays take 2/5 and 1/5 of the 1%, the other 2/5 is paid to no one
         self.assertEqual(shares, {REFERRAL: {WEEK: 190.0}, TERMINAL: {WEEK: 4.0}, OTHER_TERMINAL: {WEEK: 2.0}})
-        self.assertAlmostEqual(trader[0], 1000.0 - 196.0)
+        self.assertEqual(trader, 800.0)
 
     def test_a_relay_whose_orders_lost_on_balance_gets_nothing(self):
-        trader, shares = split([week(1000.0, [order(-50.0, TERMINAL), order(10.0, TERMINAL), order(100.0, OTHER_TERMINAL)])])
-        self.assertEqual(shares, {OTHER_TERMINAL: {WEEK: 10.0}})
-        # No group in profit (the week paid on earlier gains): the trader keeps the whole terminal share
-        trader, shares = split([week(1000.0, [order(-50.0, TERMINAL), order(-10.0)])])
-        self.assertEqual((trader, shares), ([1000.0], {}))
+        trader, shares = split(1000.0, [order(-50.0, TERMINAL), order(10.0, TERMINAL), order(100.0, OTHER_TERMINAL)])
+        self.assertEqual((trader, shares), (800.0, {OTHER_TERMINAL: {WEEK: 10.0}}))
+        # No group in profit (the week paid on earlier gains): no relay is paid
+        trader, shares = split(1000.0, [order(-50.0, TERMINAL), order(-10.0)])
+        self.assertEqual((trader, shares), (800.0, {}))
 
-    def test_an_inactive_pem_is_paid_nothing_and_its_share_stays_with_the_trader(self):
-        orders = [order(100.0, CLOSED), order(100.0, TERMINAL)]
-        trader, shares = split([week(1000.0, orders)], referral=CLOSED)
-        self.assertEqual(shares, {TERMINAL: {WEEK: 5.0}})
-        self.assertAlmostEqual(trader[0], 995.0)
-
-    def test_a_week_of_settled_segments_pays_the_referral_only(self):
-        trader, shares = split([week(500.0)], referral=REFERRAL)
-        self.assertEqual(shares, {REFERRAL: {WEEK: 95.0}})
-        self.assertAlmostEqual(trader[0], 405.0)
+    def test_an_inactive_pem_is_paid_nothing_and_the_trader_keeps_its_miner_share(self):
+        trader, shares = split(1000.0, [order(100.0, CLOSED), order(100.0, TERMINAL)], referral=CLOSED)
+        self.assertEqual((trader, shares), (800.0, {TERMINAL: {WEEK: 5.0}}))
 
     def test_a_week_with_no_payout_is_left_alone(self):
-        trader, shares = split([week(0.0, [order(-100.0, TERMINAL)])], referral=REFERRAL)
-        self.assertEqual((trader, shares), ([0.0], {}))
+        trader, shares = split(0.0, [order(-100.0, TERMINAL)], referral=REFERRAL)
+        self.assertEqual((trader, shares), (0.0, {}))
 
     def test_a_trader_relaying_for_itself_is_a_direct_order(self):
         settlements, shares = DebtBasedScoring.split_pem_shares(
@@ -101,37 +112,42 @@ class TestTheSplit(TestBase):
         self.assertAlmostEqual(shares[TERMINAL][WEEK], 5.0)
 
     def test_the_settlements_given_are_not_changed_and_weeks_add_up_per_pem(self):
-        first, second = week(1000.0, [order(10.0, TERMINAL)]), week(2000.0, start_ms=WEEK + MS_IN_WEEK)
+        first = week(1000.0, [order(10.0, TERMINAL)], share=0.8)
+        second = week(2000.0, start_ms=WEEK + MS_IN_WEEK, share=0.8)
         settlements, shares = DebtBasedScoring.split_pem_shares(
-            {TRADER: [first, second], OTHER_TRADER: [week(100.0, [order(5.0, TERMINAL)])]},
-            {TRADER: REFERRAL}, {REFERRAL: 0.2, TERMINAL: 0.3})
-        self.assertEqual((first.payout_penalized, second.payout_penalized), (1000.0, 2000.0))
-        self.assertAlmostEqual(shares[TERMINAL][WEEK], 10.0 + 1.0)
-        self.assertAlmostEqual(shares[REFERRAL][WEEK + MS_IN_WEEK], 380.0)
-        self.assertAlmostEqual(settlements[OTHER_TRADER][0].payout_penalized, 99.0)
+            {TRADER: [first, second], OTHER_TRADER: [week(100.0, [order(5.0, TERMINAL)], share=0.8)]},
+            {TRADER: TERMINAL}, {TERMINAL: 0.3}, miner_shares={TRADER: 0.8, OTHER_TRADER: 0.8})
+        self.assertEqual((first.payout_penalized, second.payout_penalized), (800.0, 1600.0))
+        self.assertAlmostEqual(shares[TERMINAL][WEEK], 290.0 + 10.0 + 1.0)
+        self.assertAlmostEqual(shares[TERMINAL][WEEK + MS_IN_WEEK], 580.0)
+        self.assertAlmostEqual(settlements[TRADER][1].payout_penalized, 1400.0)
+        self.assertAlmostEqual(settlements[OTHER_TRADER][0].payout_penalized, 80.0)
 
     def test_the_breakdown_names_each_shares_trader_and_source(self):
         breakdown = {}
         DebtBasedScoring.split_pem_shares(
-            {TRADER: [week(1000.0, [order(100.0, REFERRAL), order(100.0, TERMINAL)])],
-             OTHER_TRADER: [week(100.0, [order(5.0, REFERRAL)])]},
-            {TRADER: REFERRAL}, {REFERRAL: 0.2, TERMINAL: 0.3}, breakdown=breakdown)
+            {TRADER: [week(1000.0, [order(100.0, REFERRAL), order(100.0, TERMINAL)], share=0.8)],
+             OTHER_TRADER: [week(100.0, [order(5.0, REFERRAL)], share=0.8)]},
+            {TRADER: REFERRAL}, {REFERRAL: 0.2, TERMINAL: 0.3}, miner_shares={TRADER: 0.8, OTHER_TRADER: 0.8},
+            breakdown=breakdown)
         self.assertEqual(set(breakdown), {REFERRAL, TERMINAL})
         self.assertEqual(set(breakdown[REFERRAL][WEEK]), {TRADER, OTHER_TRADER})
         trader = breakdown[REFERRAL][WEEK][TRADER]
-        self.assertEqual((trader["gross_usd"], round(trader["referral_usd"], 9), round(trader["terminal_usd"], 9)),
-                         (1000.0, 190.0, 5.0))
+        self.assertEqual({key: round(value, 9) for key, value in trader.items()},
+                         {"gross_usd": 1000.0, "trader_usd": 800.0, "referral_usd": 190.0, "terminal_usd": 5.0})
         other = breakdown[REFERRAL][WEEK][OTHER_TRADER]
-        self.assertEqual((other["referral_usd"], round(other["terminal_usd"], 9)), (0.0, 1.0))
+        self.assertEqual({key: round(value, 9) for key, value in other.items()},
+                         {"gross_usd": 100.0, "trader_usd": 80.0, "referral_usd": 0.0, "terminal_usd": 1.0})
         self.assertAlmostEqual(breakdown[TERMINAL][WEEK][TRADER]["terminal_usd"], 5.0)
 
 
 class TestPemSharesInTheWeights(TestBase):
-    """_compute_miner_weights with a trader owed 700 for the week that closed: its referral (also the relay of half its
-    profit) is owed 0.19 x 700 + 0.005 x 700 = 136.5 and the trader the 563.5 left."""
+    """_compute_miner_weights with a trader whose gross payout for the week that closed is 875: it keeps its 80%, 700;
+    its referral (also the relay of half its profit) is owed 0.19 x 875 + 0.005 x 875 = 170.625."""
 
     E_DAILY = 10_000.0
-    PEM_OWED = (0.2 - TERMINAL_SHARE) * 700.0 + TERMINAL_SHARE * 700.0 / 2
+    PEM_OWED = (0.2 - TERMINAL_SHARE) * 875.0 + TERMINAL_SHARE * 875.0 / 2
+    TRADER_OWED = 700.0
 
     def setUp(self):
         super().setUp()
@@ -151,7 +167,7 @@ class TestPemSharesInTheWeights(TestBase):
         c._debt_ledger_client.get_all_settled_segments.return_value = {}
         c._miner_account_client.get_standard_accounts.return_value = {TRADER: StandardMinerAccount(
             opened_at_ms=WEEK, opening_leverage_tier=2, asset_class="crypto", account_size=50_000.0,
-            locked_theta=70.0, opening_price_usd=7.857, referral_hotkey=REFERRAL)}
+            locked_theta=70.0, opening_price_usd=7.857, referral_hotkey=REFERRAL, miner_share=0.8)}
         c._entity_client.get_active_pem_takes.side_effect = lambda: self.active_takes
         self.active_takes = {REFERRAL: 0.2}
         buckets = {TRADER: MinerBucket.SUBACCOUNT_FUNDED, LEGACY: MinerBucket.MAINCOMP, REFERRAL: MinerBucket.ENTITY}
@@ -164,7 +180,7 @@ class TestPemSharesInTheWeights(TestBase):
                                                  for start, usd in chunks]) for hotkey, chunks in self.received.items()}
         self.calculator = c
         self.settlements = {
-            TRADER: [week(700.0, [order(200.0, REFERRAL), order(200.0)], start_ms=WEEK - MS_IN_WEEK)],
+            TRADER: [week(875.0, [order(200.0, REFERRAL), order(200.0)], start_ms=WEEK - MS_IN_WEEK, share=0.8)],
             LEGACY: [week(300.0, start_ms=WEEK - MS_IN_WEEK)]}
         self.hotkey_to_idx = {TRADER: 0, LEGACY: 1, REFERRAL: 2, "burn": 3}
 
@@ -196,8 +212,9 @@ class TestPemSharesInTheWeights(TestBase):
     def test_the_pem_is_paid_its_shares_over_the_week_and_the_trader_the_rest(self):
         paid = self._paid_over_the_week()
         self.assertAlmostEqual(paid[REFERRAL], self.PEM_OWED, places=6)
-        self.assertAlmostEqual(paid[TRADER], 700.0 - self.PEM_OWED, places=6)
-        self.assertAlmostEqual(paid[LEGACY], 7 * self.E_DAILY - 700.0, places=6)
+        self.assertAlmostEqual(paid[TRADER], self.TRADER_OWED, places=6)
+        # The trader's 20% the PEM is not paid (the unused half of the relay share) goes to the other miners
+        self.assertAlmostEqual(paid[LEGACY], 7 * self.E_DAILY - self.TRADER_OWED - self.PEM_OWED, places=6)
         # The settlements read are left as they were, and nothing is paid twice
         self.assertEqual(self.settlements[TRADER][0].payout_penalized, 700.0)
         paid = self._paid_over_the_week()
@@ -211,8 +228,8 @@ class TestPemSharesInTheWeights(TestBase):
         self.assertIsNotNone(splits["computed_ms"])
         [only_week] = splits["weeks"]
         self.assertEqual(only_week["week_start_ms"], WEEK - MS_IN_WEEK)
-        self.assertAlmostEqual(only_week["referral_usd"], (0.2 - TERMINAL_SHARE) * 700.0)
-        self.assertAlmostEqual(only_week["terminal_usd"], TERMINAL_SHARE * 700.0 / 2)
+        self.assertAlmostEqual(only_week["referral_usd"], (0.2 - TERMINAL_SHARE) * 875.0)
+        self.assertAlmostEqual(only_week["terminal_usd"], TERMINAL_SHARE * 875.0 / 2)
         self.assertAlmostEqual(only_week["total_usd"], self.PEM_OWED)
         self.assertEqual([trader["hotkey"] for trader in only_week["traders"]], [TRADER])
         self.assertEqual(self.calculator.get_pem_splits(REFERRAL, from_week_ms=WEEK)["weeks"], [])
@@ -237,11 +254,11 @@ class TestPemSharesInTheWeights(TestBase):
         del self.hotkey_to_idx[REFERRAL]
         weights, _ = self._weights_on(0)
         self.assertNotIn(REFERRAL, weights)
-        self.assertAlmostEqual(weights[TRADER] * self.E_DAILY, (700.0 - self.PEM_OWED) / 7, places=6)
+        self.assertAlmostEqual(weights[TRADER] * self.E_DAILY, (self.TRADER_OWED) / 7, places=6)
 
     def test_an_entity_miner_that_is_also_the_pem_counts_what_it_received_against_both_pro_rata(self):
         # Its subaccounts earned 300 in each of the two weeks before (cumulative 300 per checkpoint); the week before
-        # last is still unpaid, so the entity is owed 300 + 300 alongside the 136.5 of shares
+        # last is still unpaid, so the entity is owed 300 + 300 alongside the 170.625 of shares
         self.debt_ledgers[REFERRAL] = DebtLedger(REFERRAL, [
             DebtCheckpoint(timestamp_ms=WEEK - 2 * MS_IN_WEEK, challenge_period_status=MinerBucket.ENTITY.value),
             DebtCheckpoint(timestamp_ms=WEEK, challenge_period_status=MinerBucket.ENTITY.value)])
@@ -254,11 +271,11 @@ class TestPemSharesInTheWeights(TestBase):
             return shares_target / self.E_DAILY + (1.0 - capped) * entity_daily / (entity_daily + 300.0 / days_left)
 
         weights, _ = self._weights_on(0, entity_payout)
-        self.assertAlmostEqual(weights[REFERRAL], expected(7, 0.0, 0.0, (700.0 - self.PEM_OWED) / 7), places=9)
-        # 200 received: 600 of its own owed against 136.5 of shares, so 600/736.5 of it pays the entity's overflow
+        self.assertAlmostEqual(weights[REFERRAL], expected(7, 0.0, 0.0, (self.TRADER_OWED) / 7), places=9)
+        # 200 received: 600 of its own owed against 170.625 of shares, so 600/736.5 of it pays the entity's overflow
         # and the rest the shares, where counting all of it twice would have left the entity owed only 100
         self.received[REFERRAL].append((WEEK + 60 * 60 * 1000, 200.0))
         own = 600.0 / (600.0 + self.PEM_OWED)
         weights, _ = self._weights_on(1, entity_payout)
         self.assertAlmostEqual(weights[REFERRAL],
-                               expected(6, 200.0 * own, 200.0 * (1 - own), (700.0 - self.PEM_OWED) / 6), places=9)
+                               expected(6, 200.0 * own, 200.0 * (1 - own), (self.TRADER_OWED) / 6), places=9)

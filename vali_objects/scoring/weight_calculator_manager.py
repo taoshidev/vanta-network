@@ -478,7 +478,8 @@ class WeightCalculatorManager(CacheController):
         if referrals or any(order.relay_hotkey for payouts in standard_settlements.values()
                             for payout in payouts for order in payout.orders):
             split_settlements, pem_shares = DebtBasedScoring.split_pem_shares(
-                standard_settlements, referrals, self._entity_client.get_active_pem_takes(), breakdown=pem_splits)
+                standard_settlements, referrals, self._entity_client.get_active_pem_takes(), miner_shares=miner_shares,
+                breakdown=pem_splits)
             miner_required_payout_settlements = {**miner_required_payout_settlements, **split_settlements}
         with self._results_lock:
             self.pem_splits, self.pem_splits_computed_ms = pem_splits, current_time_ms
