@@ -329,7 +329,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         # Health check
         self.app.route("/api/health", methods=["GET"])(self.health_endpoint)
-        self.app.route("/api/health/servers", methods=["GET"])(self.rpc_health_endpoint)
+        self.app.route("/api/health/rpc", methods=["GET"])(self.rpc_health_endpoint)
 
         # Miner position endpoints
         self.app.route("/miner-positions", methods=["GET"])(self.get_miner_positions)
@@ -548,7 +548,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def rpc_health_endpoint(self):
         """
-        GET /api/health/servers - Fan-out liveness + daemon-staleness check across every RPC service.
+        GET /api/health/rpc - Fan-out liveness + daemon-staleness check across every RPC service.
 
         Many entries in self._rpc_health_clients are shared with the server's own business
         logic, so a failed check never calls client.disconnect() - that would tear down a

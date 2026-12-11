@@ -187,9 +187,9 @@ Basic liveness check for the REST server process itself. Does not check any down
 }
 ```
 
-### Server Health Check
+### RPC Health Check
 
-`GET /api/health/servers`
+`GET /api/health/rpc`
 
 Fan-out liveness + daemon-staleness check across every RPC service the validator depends on (position manager, debt ledger, perf ledger, challenge period, elimination, entity, metagraph, weight calculator, etc.). Each service is checked concurrently with a single short-retry connect attempt, so one down or wedged service can't stall the rest of the check.
 
