@@ -303,7 +303,7 @@ class RPCServerBase(ABC):
         slack_notifier=None,
         start_server: bool = True,
         start_daemon: bool = True,
-        daemon_interval_s: float = 1.0,
+        daemon_interval_s: float = 0,
         hang_timeout_s: float = 60.0,
         process_health_check_interval_s: float = 30.0,
         enable_process_auto_restart: bool = True,
@@ -322,7 +322,9 @@ class RPCServerBase(ABC):
             slack_notifier: Optional SlackNotifier for alerts
             start_server: Whether to start RPC server immediately
             start_daemon: Whether to start daemon immediately
-            daemon_interval_s: Seconds between daemon iterations (default: 1.0)
+            daemon_interval_s: Seconds between daemon iterations (default: 0, meaning this
+                server has no real daemon loop - health_check_rpc() uses this to skip the
+                daemon-staleness check for it rather than reporting a meaningless heartbeat age)
             hang_timeout_s: Seconds before watchdog alerts on hang (default: 60.0)
             process_health_check_interval_s: Seconds between process health checks (default: 30.0)
             enable_process_auto_restart: Whether to auto-restart dead processes (default: True)
@@ -927,7 +929,10 @@ class RPCServerBase(ABC):
             "timestamp_ms": TimeUtil.now_in_millis(),
             "daemon_running": self._daemon_started,
             "last_heartbeat_ms": watchdog_status["last_heartbeat_ms"],
-            "current_operation": watchdog_status["operation"]
+            "current_operation": watchdog_status["operation"],
+            "elapsed_since_heartbeat_ms": watchdog_status["elapsed_since_heartbeat_ms"],
+            "hang_timeout_s": watchdog_status["hang_timeout_s"],
+            "daemon_interval_s": self.daemon_interval_s,
         }
 
         # Merge with service-specific details (subclass hook)

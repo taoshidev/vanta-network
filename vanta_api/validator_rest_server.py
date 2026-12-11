@@ -329,7 +329,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         # Health check
         self.app.route("/api/health", methods=["GET"])(self.health_endpoint)
-        self.app.route("/api/health/rpc", methods=["GET"])(self.rpc_health_endpoint)
+        self.app.route("/api/health/servers", methods=["GET"])(self.rpc_health_endpoint)
 
         # Miner position endpoints
         self.app.route("/miner-positions", methods=["GET"])(self.get_miner_positions)
@@ -548,21 +548,29 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def rpc_health_endpoint(self):
         """
-        GET /api/health/rpc - Fan-out liveness check across every RPC service.
+        GET /api/health/servers - Fan-out liveness + daemon-staleness check across every RPC service.
 
-        Checks all services concurrently so one down/wedged service can't stall
-        the rest. Each check uses a single short-retry connect attempt (not the
-        default 5x/1s retry) to keep the endpoint responsive when a service is
-        down, and disconnects on failure so a dead client reconnects cleanly
-        once that service comes back.
+        Many entries in self._rpc_health_clients are shared with the server's own business
+        logic, so a failed check never calls client.disconnect() - that would tear down a
+        client still in use elsewhere. _invoke_rpc already self-heals a dead connection on
+        the next real call.
+
+        rpc_health and daemon_health are reported separately: daemon_health is only meaningful
+        when rpc_health is "ok". A service with daemon_interval_s == 0 has no real daemon loop
+        by design (RPCServerBase's own default), so daemon_health is reported None for it. Any
+        other service that isn't daemon_running is reported "not_started" rather than skipped:
+        daemon_running=False there means the daemon failed to start (e.g. the orchestrator's
+        start_server_daemons() never reached it), which also means its watchdog never started,
+        so a hang there produces no Slack alert on its own - this must not be silently invisible.
 
         Response:
         {
             "status": "healthy" | "degraded",
             "timestamp_ms": 1234567890123,
             "services": {
-                "position_manager": {"status": "ok", "detail": {...}},
-                "metagraph": {"status": "unreachable", "error": "..."},
+                "position_manager": {"rpc_health": "ok", "daemon_health": "ok", "detail": {...}},
+                "miner_account": {"rpc_health": "ok", "daemon_health": "stale", "detail": {...}},
+                "metagraph": {"rpc_health": "unreachable", "daemon_health": None, "error": "..."},
                 ...
             }
         }
@@ -572,13 +580,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             try:
                 client.connect(max_retries=1, retry_delay=0.2)
                 detail = client.health_check()
-                return name, {"status": "ok", "detail": detail}
+
+                if detail.get("daemon_interval_s", 0) == 0:
+                    daemon_health = None
+                elif detail.get("daemon_running"):
+                    hang_timeout_ms = detail.get("hang_timeout_s", 0) * 1000
+                    is_stale = hang_timeout_ms > 0 and detail.get("elapsed_since_heartbeat_ms", 0) > hang_timeout_ms
+                    daemon_health = "stale" if is_stale else "ok"
+                else:
+                    daemon_health = "not_started"
+
+                return name, {"rpc_health": "ok", "daemon_health": daemon_health, "detail": detail}
             except Exception as e:
-                try:
-                    client.disconnect()
-                except Exception:
-                    pass
-                return name, {"status": "unreachable", "error": str(e)}
+                return name, {"rpc_health": "unreachable", "daemon_health": None, "error": str(e)}
 
         services = {}
         with ThreadPoolExecutor(max_workers=len(self._rpc_health_clients)) as executor:
@@ -590,7 +604,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 name, result = future.result()
                 services[name] = result
 
-        overall_status = "healthy" if all(r["status"] == "ok" for r in services.values()) else "degraded"
+        all_healthy = all(
+            r["rpc_health"] == "ok" and r["daemon_health"] in ("ok", None)
+            for r in services.values()
+        )
+        overall_status = "healthy" if all_healthy else "degraded"
         status_code = 200 if overall_status == "healthy" else 503
 
         return jsonify({
