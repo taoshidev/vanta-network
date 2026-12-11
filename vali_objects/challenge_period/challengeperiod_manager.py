@@ -194,13 +194,17 @@ class MinerBucketState:
     entries: list[BucketEntry]
     drawdown: DrawdownStats = field(default_factory=DrawdownStats)
     drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING
-    # Subaccount's chosen intraday drawdown threshold (fraction). Set once at creation; overrides the
-    # bucket's intraday threshold in every bucket (read through the intraday_drawdown_threshold
-    # property). None keeps the bucket default.
+    # The account's own drawdown limits (fractions), set once at creation and used instead of the bucket's defaults.
+    # PRO_FUNDED ignores all four and runs its own.
+    # Daily loss limit. None = the default (see _intraday_threshold_for).
     intraday_drawdown_threshold_override: float | None = None
-    # EOD high-water-mark drawdown threshold chosen at creation (PRO_CHALLENGE_FROM_STANDARD only). Like the
-    # intraday override it is ignored in PRO_FUNDED, which always runs the pro defaults.
+    # Drawdown limit from the EOD high-water mark. None = the bucket's default.
     eod_hwm_threshold_override: float | None = None
+    # Drawdown limit from the starting balance, checked only while the static rules apply (before the pro buckets).
+    # None = SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD.
+    static_drawdown_threshold_override: float | None = None
+    # Daily loss limit in Grow (PRO_CHALLENGE_FROM_STANDARD) only. None = Grow uses the daily loss limit above.
+    grow_intraday_drawdown_threshold_override: float | None = None
     rank: int | None = None
     pro_stats: ProStats = field(default_factory=ProStats)
     auto_promotion: AutoPromotion | None = None
@@ -246,6 +250,8 @@ class MinerBucketState:
             "drawdown_criteria": self.drawdown_criteria.value,
             "intraday_drawdown_threshold_override": self.intraday_drawdown_threshold_override,
             "eod_hwm_threshold_override": self.eod_hwm_threshold_override,
+            "static_drawdown_threshold_override": self.static_drawdown_threshold_override,
+            "grow_intraday_drawdown_threshold_override": self.grow_intraday_drawdown_threshold_override,
             "rank": self.rank,
             "pro_stats": self.pro_stats.to_dict(),
             "auto_promotion": self.auto_promotion.to_dict() if self.auto_promotion else None,
@@ -263,6 +269,8 @@ class MinerBucketState:
             drawdown_criteria=criteria,
             intraday_drawdown_threshold_override=data.get("intraday_drawdown_threshold_override"),
             eod_hwm_threshold_override=data.get("eod_hwm_threshold_override"),
+            static_drawdown_threshold_override=data.get("static_drawdown_threshold_override"),
+            grow_intraday_drawdown_threshold_override=data.get("grow_intraday_drawdown_threshold_override"),
             rank=data.get("rank"),
             pro_stats=ProStats.from_dict(data.get("pro_stats")),
             auto_promotion=AutoPromotion.from_dict(data.get("auto_promotion")),
@@ -275,7 +283,8 @@ class MinerBucketState:
         criteria_str = self.drawdown_criteria.value
         return (
             f"{self.hotkey} {self.current_bucket.value} {start} rank={self.rank} criteria={criteria_str} idt_override={self.intraday_drawdown_threshold_override} "
-            f"eod_override={self.eod_hwm_threshold_override} "
+            f"eod_override={self.eod_hwm_threshold_override} static_override={self.static_drawdown_threshold_override} "
+            f"grow_idt_override={self.grow_intraday_drawdown_threshold_override} "
             f"equity={dd.current_equity:.4f} balance={dd.current_balance:.4f} daily_open={f'{dd.daily_open_equity:.4f}' if dd.daily_open_equity is not None else 'None'} "
             f"daily_open_balance={f'{dd.daily_open_balance:.4f}' if dd.daily_open_balance is not None else 'None'} | "
             f"intraday_dd={dd.intraday_drawdown_pct:.2f}% eod_dd={dd.eod_drawdown_pct:.2f}% "
@@ -312,9 +321,14 @@ class MinerBucketState:
         return self.current_bucket_start_ms
 
     def _intraday_threshold_for(self, bucket: MinerBucket, threshold_time_ms: int | None) -> float:
-        """An intraday drawdown threshold chosen at creation applies in every bucket but PRO_FUNDED. Otherwise
-        static accounts use a flat intraday threshold regardless of bucket or registration time, and pro buckets
-        keep their own threshold even when the subaccount was created static."""
+        """The daily loss limit in a bucket, the first that applies:
+        1. the account's Grow limit, in Grow
+        2. the account's own limit, in every bucket but PRO_FUNDED
+        3. a flat SUBACCOUNT_STATIC_INTRADAY_DRAWDOWN_THRESHOLD, for a static account outside the pro buckets
+        4. the bucket's default"""
+        grow_threshold = self.grow_intraday_drawdown_threshold_override
+        if grow_threshold is not None and bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
+            return grow_threshold
         if self.intraday_drawdown_threshold_override is not None and bucket != MinerBucket.PRO_FUNDED:
             return self.intraday_drawdown_threshold_override
         if self.drawdown_criteria == DrawdownCriteria.STATIC and not bucket.is_pro:
@@ -377,6 +391,13 @@ class MinerBucketState:
         if bucket == MinerBucket.ELIMINATED and len(self.entries) >= 2:
             bucket = self.entries[-2].bucket
         return not bucket.is_pro
+
+    @property
+    def static_drawdown_threshold(self) -> float:
+        """The drawdown limit from the starting balance under the static rules."""
+        if self.static_drawdown_threshold_override is not None:
+            return self.static_drawdown_threshold_override
+        return ValiConfig.SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD
 
     @property
     def soft_breach(self) -> bool:
@@ -477,6 +498,9 @@ class ChallengePeriodManager(CacheController):
 
         self._buckets_lock = threading.Lock()
         self.miner_states: dict[str, MinerBucketState] = self._read_states_from_disk()
+        # hotkey -> how many times reset_drawdown has cleared its drawdown. A refresh notes it before reading its
+        # inputs and leaves alone a hotkey reset since: what it read is from before the reset
+        self._drawdown_resets: dict[str, int] = {}
 
         # Cached scores for MinerStatisticsManager
         self._cached_asset_softmaxed_scores: dict[MinerAssetClass, dict[str, float]] = {}
@@ -519,6 +543,8 @@ class ChallengePeriodManager(CacheController):
         logger.info(f"[CHALLENGE] Starting challenge period loop {current_time_ms} iteration_epoch={iteration_epoch}")
 
         timer = StageTimer()
+        # Before any input is read: a hotkey reset after this point is left to the next refresh
+        resets_at_start = dict(self._drawdown_resets)
 
         asset_selections = self._asset_selection_client.get_asset_selections()
         # Only first order times here; full positions are fetched below for rank-based miners only
@@ -550,9 +576,10 @@ class ChallengePeriodManager(CacheController):
         ledgers = self._perf_ledger_client.filtered_ledger_for_scoring(evaluation_hotkeys)
         rank_positions, _ = self._position_client.filtered_positions_for_scoring(hotkeys=rank_hotkeys)
         timer.lap("fetch_eval_data")
-        self._refresh_drawdown_cache(evaluation_hotkeys, accounts, ledgers, set(hk_to_first_order_time), current_time_ms)
+        self._refresh_drawdown_cache(evaluation_hotkeys, accounts, ledgers, set(hk_to_first_order_time), current_time_ms,
+                                     resets_at_start)
         timer.lap("drawdown_cache")
-        self._refresh_pro_stats(evaluation_hotkeys, ledgers, accounts)
+        self._refresh_pro_stats(evaluation_hotkeys, ledgers, accounts, resets_at_start)
         timer.lap("pro_stats")
         # Before the eliminations, so a failure here must not stop them: nothing is evaluated this refresh
         try:
@@ -582,6 +609,9 @@ class ChallengePeriodManager(CacheController):
                 if state.current_bucket == MinerBucket.UNKNOWN:
                     logger.warning(f"[CHALLENGE] {hotkey} bucket unknown")
                 continue
+            if self._drawdown_resets.get(hotkey, 0) != resets_at_start.get(hotkey, 0):
+                # Reset by an admin after this refresh read its inputs: the next refresh evaluates it
+                continue
 
             if reason := self._check_time(state, current_time_ms):
                 eliminations[hotkey] = reason
@@ -600,13 +630,14 @@ class ChallengePeriodManager(CacheController):
                     continue
             elif state.drawdown_criteria == DrawdownCriteria.STATIC:
                 # Static rules: standard miners, and subaccounts created static (never HL-linked)
-                # Rule 1: Static drawdown — equity (including unrealized PnL) cannot drop more than 5% below starting balance
+                # Rule 1: Static drawdown — equity (including unrealized PnL) cannot drop more than the account's static
+                # limit (state.static_drawdown_threshold) below the starting balance
                 if reason := self._check_static_drawdown(state):
                     eliminations[hotkey] = reason
                     continue
 
-                # Rule 2: Daily loss limit — equity cannot drop more than the flat static threshold
-                # below today's opening equity
+                # Rule 2: Daily loss limit — equity cannot drop more than the account's daily loss limit
+                # (state.intraday_drawdown_threshold) below today's open
                 if reason := self._check_intraday_drawdown(state):
                     if state.current_bucket.is_subaccount or current_time_ms > self.DRAWDOWN_ACTIVATION_MS:
                         eliminations[hotkey] = reason
@@ -668,7 +699,10 @@ class ChallengePeriodManager(CacheController):
 
         # Last, so a failure here cannot hold up the moves above; each move syncs and saves itself
         try:
-            auto_promotions = self._auto_promote(accounts, set(eliminations), current_time_ms)
+            # A hotkey reset after this refresh read its inputs is not promoted on what it read
+            reset_since_start = {hotkey for hotkey, resets in self._drawdown_resets.items()
+                                 if resets != resets_at_start.get(hotkey, 0)}
+            auto_promotions = self._auto_promote(accounts, set(eliminations) | reset_since_start, current_time_ms)
         except Exception as e:
             logger.error(f"[CHALLENGE] auto-promotion pass failed, retrying next refresh: {e}", exc_info=True)
             auto_promotions = []
@@ -743,7 +777,7 @@ class ChallengePeriodManager(CacheController):
         bucket = state.current_bucket
         if bucket.is_pro:
             return None
-        threshold_pct = ValiConfig.SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD * 100
+        threshold_pct = state.static_drawdown_threshold * 100
         if state.drawdown.static_drawdown_pct > threshold_pct:
             logger.warning(f"[CHALLENGE] BREACH static drawdown {threshold_pct}%: {state}")
             return cls._drawdown_reason(bucket, "STATIC")
@@ -1185,7 +1219,7 @@ class ChallengePeriodManager(CacheController):
                 weeks = ledger.weekly_payout_context(scale, sealed=sealed)
                 settlements = DebtBasedScoring.payout_settlements_for_hotkey(
                     positions, perf_ledgers.get(hotkey), ledger, settled_through_ms, None, scale,
-                    first_window_payable=True, sealed_weeks=sealed, standard_miner=True)
+                    first_window_payable=True, sealed_weeks=sealed, standard_miner=True, miner_share=record.miner_share)
             elif self._traded_for_more_than_a_day(positions, switch_ms):
                 logger.error(f"[CHALLENGE] No debt ledger for {hotkey}, which has traded for over a day; not settling "
                              f"on a ledger that could not be read")
@@ -1193,7 +1227,8 @@ class ChallengePeriodManager(CacheController):
             else:
                 # Too young for a checkpoint: everything on it was traded in the bucket being left
                 settlements = DebtBasedScoring.generate_weekly_settlements(
-                    positions, perf_ledgers.get(hotkey), None, settled_through_ms, None, applied_scale) if positions else []
+                    positions, perf_ledgers.get(hotkey), None, settled_through_ms, None, applied_scale,
+                    miner_share=record.miner_share) if positions else []
             pinned_weeks = {segment.week_start_ms for segment in pinned if segment.bucket == from_bucket.value}
             for settlement in settlements:
                 if settlement.payout_penalized <= 0 or settlement.start_ms in pinned_weeks:
@@ -1383,8 +1418,11 @@ class ChallengePeriodManager(CacheController):
         accounts: dict[str, MinerAccount],
         ledgers: dict[str, PerfLedger],
         hotkeys_with_positions: set[str],
-        current_time_ms: int
+        current_time_ms: int,
+        resets_at_start: dict[str, int] | None = None,
     ) -> None:
+        """resets_at_start (the refresh's copy of _drawdown_resets from before it read accounts and ledgers): a hotkey
+        reset since is left as the reset left it, since its account and ledger here are from before the reset."""
         for hotkey in hotkeys:
             # Compute portfolio return: (balance + unrealized_pnl) / account_size
             account = accounts.get(hotkey)
@@ -1412,6 +1450,9 @@ class ChallengePeriodManager(CacheController):
                 logger.warning(f"[CHALLENGE] {hotkey} entity lookup failed, keeping its daily loss reference: {e}")
             # Held so a manual set_miner_drawdown_stats cannot land between reading and writing eod_hwm
             with self._buckets_lock:
+                if (resets_at_start is not None
+                        and self._drawdown_resets.get(hotkey, 0) != resets_at_start.get(hotkey, 0)):
+                    continue
                 existing = self.miner_states[hotkey].drawdown
                 existing.current_equity = current_equity
                 existing.current_balance = current_balance
@@ -1451,8 +1492,10 @@ class ChallengePeriodManager(CacheController):
                     existing.last_eod_checked_ms = last_eod_checked_ms
 
     def _refresh_pro_stats(self, hotkeys: list[str], ledgers: dict[str, PerfLedger],
-                           accounts: dict[str, MinerAccount]) -> None:
+                           accounts: dict[str, MinerAccount], resets_at_start: dict[str, int] | None = None) -> None:
         for hotkey in hotkeys:
+            if resets_at_start is not None and self._drawdown_resets.get(hotkey, 0) != resets_at_start.get(hotkey, 0):
+                continue  # reset after its ledger was read: left as the reset left it
             state = self.miner_states[hotkey]
             if not state.current_bucket.is_pro_track:
                 continue
@@ -1820,6 +1863,25 @@ class ChallengePeriodManager(CacheController):
             for i, (hotkey, _) in enumerate(sorted_scores):
                 self.miner_states[hotkey].rank = i + 1
 
+    def reset_drawdown(self, hotkey: str) -> bool:
+        """Clear a miner's drawdown stats, the end-of-day high-water mark included, and its pro stats, as an admin
+        reset of its account does: the account starts again from its size, so no drawdown it had before is kept (a
+        plain revert of an elimination keeps a pro account's, see revert_elimination). Returns whether the miner is
+        known."""
+        with self._buckets_lock:
+            if hotkey not in self.miner_states:
+                return False
+            self._reset_drawdown_stats_cache(hotkey)
+            self.miner_states[hotkey].pro_stats = ProStats()
+            # A refresh already running read the account from before the reset: it leaves this hotkey alone
+            self._drawdown_resets[hotkey] = self._drawdown_resets.get(hotkey, 0) + 1
+            # Nor does a fast-track hold or auto-promotion stats from before the reset carry over
+            self._fast_track_since_ms.pop(hotkey, None)
+            self._auto_promotion_stats.pop(hotkey, None)
+        self._save_to_disk()
+        logger.info(f"[CHALLENGE] drawdown and pro stats of {hotkey} reset")
+        return True
+
     def _reset_drawdown_stats_cache(self, hotkey: str, preserve_eod: bool = False) -> None:
         """Reset a hotkey's drawdown stats cache to neutral default values.
 
@@ -1966,13 +2028,13 @@ class ChallengePeriodManager(CacheController):
 
     def _add_regular_hotkey(self, hotkey: str, first_order_time_ms: int) -> bool:
         """A real hotkey seen with positions but no state: an opened standard account enters SUBACCOUNT_CHALLENGE with
-        the standard miner limits, a legacy hotkey enters CHALLENGE, an unopened or unknown post-cutoff hotkey nothing."""
+        its drawdown tier's limits, a legacy hotkey enters CHALLENGE, an unopened or unknown post-cutoff hotkey nothing."""
         record = self._miner_account_client.get_standard_account(hotkey)
         if isinstance(record, StandardMinerAccount):
             if record.is_closed:
                 return False
             self.set_miner_bucket(hotkey, MinerBucket.SUBACCOUNT_CHALLENGE, record.opened_at_ms,
-                                  **opening_drawdown_rules())
+                                  **opening_drawdown_rules(record.drawdown_tier))
             account = self._miner_account_client.get_account(hotkey)
             if account is None or account.leverage_tier is None:
                 self._miner_account_client.set_leverage_tier(hotkey, record.opening_leverage_tier)
@@ -2011,10 +2073,12 @@ class ChallengePeriodManager(CacheController):
         drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING,
         intraday_drawdown_threshold: float | None = None,
         eod_hwm_threshold: float | None = None,
+        static_drawdown_threshold: float | None = None,
+        grow_intraday_drawdown_threshold: float | None = None,
     ) -> bool:
         """
         Set or update a miner's bucket information, replace_top to override most recent entry.
-        drawdown_criteria, intraday_drawdown_threshold and eod_hwm_threshold are set only on first creation
+        drawdown_criteria and the four drawdown limits (see MinerBucketState) are set only on first creation
         and ignored for existing states.
 
         Only persists to disk on first creation - both are write-once, and updates to
@@ -2027,7 +2091,9 @@ class ChallengePeriodManager(CacheController):
             if hotkey not in self.miner_states:
                 self.miner_states[hotkey] = MinerBucketState(hotkey, [BucketEntry(bucket, start_time_ms)], drawdown_criteria=drawdown_criteria,
                                                           intraday_drawdown_threshold_override=intraday_drawdown_threshold,
-                                                          eod_hwm_threshold_override=eod_hwm_threshold)
+                                                          eod_hwm_threshold_override=eod_hwm_threshold,
+                                                          static_drawdown_threshold_override=static_drawdown_threshold,
+                                                          grow_intraday_drawdown_threshold_override=grow_intraday_drawdown_threshold)
                 is_new = True
                 self._save_to_disk()
             else:
@@ -2077,11 +2143,16 @@ class ChallengePeriodManager(CacheController):
                 return False, f"eod_hwm {new.eod_hwm} is below its floor {eod_hwm_floor} (1.0, last_eod_equity, daily_open_equity)", None
 
             if not force:
-                rules = (
-                    ('intraday', old.intraday_drawdown_pct, new.intraday_drawdown_pct, state.intraday_drawdown_threshold_pct),
-                    ('eod', old.eod_drawdown_pct, new.eod_drawdown_pct, state.eod_drawdown_threshold_pct),
-                    ('trailing', old.trailing_drawdown_pct, new.trailing_drawdown_pct, state.eod_drawdown_threshold_pct),
-                )
+                # The rules the refresh enforces now: the daily loss limit, with the static rule while the static rules
+                # apply, else with the EOD high-water mark rules
+                rules = [('intraday', old.intraday_drawdown_pct, new.intraday_drawdown_pct, state.intraday_drawdown_threshold_pct)]
+                if state.static_rules_apply:
+                    rules.append(('static', old.static_drawdown_pct, new.static_drawdown_pct,
+                                  state.static_drawdown_threshold * 100))
+                else:
+                    rules += [('eod', old.eod_drawdown_pct, new.eod_drawdown_pct, state.eod_drawdown_threshold_pct),
+                              ('trailing', old.trailing_drawdown_pct, new.trailing_drawdown_pct,
+                               state.eod_drawdown_threshold_pct)]
                 for rule, before, after, threshold in rules:
                     if after > threshold and after > before:
                         return False, (f"{rule} drawdown would go from {before:.2f}% to {after:.2f}%, past the "
@@ -2211,7 +2282,7 @@ class ChallengePeriodManager(CacheController):
             **state.drawdown.to_dict(),
             "intraday_drawdown_threshold": intraday_threshold,
             "eod_drawdown_threshold": eod_threshold,
-            "static_drawdown_threshold": ValiConfig.SUBACCOUNT_STATIC_DRAWDOWN_THRESHOLD,
+            "static_drawdown_threshold": state.static_drawdown_threshold,
             "static_eod_drawdown_threshold": ValiConfig.SUBACCOUNT_STATIC_EOD_DRAWDOWN_THRESHOLD,
             "drawdown_criteria": criteria.value,
             "static_rules_apply": state.static_rules_apply,

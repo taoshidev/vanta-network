@@ -169,8 +169,8 @@ class OrderProcessor:
             if not miner_account.asset_class:
                 msg = (
                     f"No asset class selected for hotkey [{hotkey}]. "
-                    f"Select an asset class using the Vanta CLI before placing orders: "
-                    f"https://github.com/taoshidev/vanta-cli"
+                    f"Select an asset class with `vanta asset select` before placing orders "
+                    f"(docs/miner.md, Selecting an asset class with the Vanta CLI)"
                 )
                 return False, msg, trade_pair
             is_pro = bool(miner_account.miner_bucket and miner_account.miner_bucket.is_pro)

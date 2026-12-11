@@ -6,28 +6,33 @@ opening, a rejection and a validator service that did not answer are reported.
 import json
 import unittest
 import uuid
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, create_autospec
 
 from bittensor_wallet import Keypair
 from flask import Flask
 
 from time_util.time_util import TimeUtil
+from vali_objects.contract.contract_client import ContractClient
 from vali_objects.vali_config import ValiConfig
 from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 from vanta_cli.src.commands.account import opening_request
 
-SIGNED_FIELDS = ("leverage_tier", "miner_coldkey", "miner_hotkey", "nonce", "timestamp")
+# What the server requires, and what vanta-cli 3.4.0 signs on top of it (plus account_size once the drawdown tiers
+# start)
+REQUIRED_FIELDS = ("leverage_tier", "miner_coldkey", "miner_hotkey", "nonce", "timestamp")
+SIGNED_FIELDS = REQUIRED_FIELDS + ("drawdown_tier", "confirmed_collateral_pct")
 RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_class": "crypto",
           "account_size": 50_000.0, "locked_theta": 5.5, "opening_price_usd": 100.0, "trading_account_size": None,
           "pro_account_size": None, "payout_scale": None, "closed_at_ms": None}
 OPENED = (True, "Opened a $50,000.00 account at tier 2, locking 5.5000 theta at $100.0000 per theta", RECORD)
+CHOSEN_TERMS = {"drawdown_tier": "medium", "account_size": 50_000, "confirmed_collateral_pct": 0.014}
 
 
 def _client():
     """Flask test client for the endpoint, with the contract client and the ownership check mocked."""
     server = object.__new__(ValidatorRestServer)
-    server._contract_client = MagicMock()
+    server._contract_client = create_autospec(ContractClient, instance=True)  # calls must match the real signatures
     server._contract_client.open_standard_miner_account.return_value = OPENED
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
     server.nonce_manager = NonceManager()
@@ -45,9 +50,10 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.server, self.client = _client()
         self.opening = self.server._contract_client.open_standard_miner_account
 
-    def _body(self, signed=None, drop=(), **after_signing):
+    def _body(self, signed=None, drop=(), action="account_open", **after_signing):
         """A correctly signed request. `signed` overrides fields before signing, `drop` removes them before
-        signing, `after_signing` overrides fields after signing."""
+        signing, `action` is signed but not sent (None signs without one, as vanta-cli before 3.4.0), `after_signing`
+        overrides fields after signing."""
         fields = {
             "leverage_tier": 2,
             "miner_coldkey": self.coldkey.ss58_address,
@@ -58,7 +64,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         fields.update(signed or {})
         for field in drop:
             fields.pop(field, None)
-        message = json.dumps(fields, sort_keys=True).encode("utf-8")
+        message = json.dumps({**fields, "action": action} if action else fields, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         body.update(after_signing)
         return body
@@ -73,14 +79,43 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertTrue(reply["successfully_processed"])
         self.assertEqual(reply["success_message"], OPENED[1])
         self.assertEqual(reply["account"], RECORD)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="medium", account_size=50_000,
+                                             confirmed_collateral_pct=0.014)
+        # Before the drawdown tiers start the CLI sends no size
+        self.opening.reset_mock()
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 2, "standard", 0.011),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        self.assertEqual(self._post(payload)[0], 200)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="standard", confirmed_collateral_pct=0.011)
+
+    def test_the_request_the_cli_sends_to_finish_an_opening_is_accepted(self):
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(REQUIRED_FIELDS) | {"signature", "version"})
+        status, reply = self._post(payload)
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address)
+
+    def test_the_signature_covers_the_action(self):
+        # A request with the chosen terms is signed with the action
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action=None))[0], 401)
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action="asset_selection"))[0], 401)
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS))[0], 200)
+        # One without them (vanta-cli before 3.4.0) may be signed without it, but not with another action
+        self.assertEqual(self._post(self._body(action=None))[0], 200)
+        self.assertEqual(self._post(self._body(action="asset_selection"))[0], 401)
+        self.assertEqual(self.opening.call_count, 2)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):
@@ -100,7 +135,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_not_called()
 
     def test_missing_fields_are_400(self):
-        for field in SIGNED_FIELDS + ("signature",):
+        for field in REQUIRED_FIELDS + ("signature",):
             with self.subTest(field=field):
                 body = self._body()
                 del body[field]
@@ -177,6 +212,100 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("outdated", reply["error"])
         self.opening.assert_not_called()
+
+    # ── The terms the miner chose: drawdown_tier, account_size and confirmed_collateral_pct ──
+
+    def test_the_chosen_terms_are_passed_on_as_sent(self):
+        status, reply = self._post(self._body(signed=CHOSEN_TERMS))
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="medium", account_size=50_000,
+                                             confirmed_collateral_pct=0.014)
+        # One field alone goes on too; the mothership decides whether that is enough
+        self.opening.reset_mock()
+        self.assertEqual(self._post(self._body(signed={"drawdown_tier": "high"}))[0], 200)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="high")
+        # Every percentage the quote can serve goes through the signature as it is
+        for pct in (*ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER.values(),
+                    *ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER.values(),
+                    *(pct * (1 - ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
+                      for pct in ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER.values())):
+            with self.subTest(pct=pct):
+                self.opening.reset_mock()
+                fields = {"drawdown_tier": "medium", "confirmed_collateral_pct": pct}
+                self.assertEqual(self._post(self._body(signed=fields))[0], 200)
+                self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                                     **fields)
+
+    def test_the_chosen_terms_are_bound_by_the_signature(self):
+        for tampered in ({"drawdown_tier": "high"}, {"account_size": 100_000}, {"confirmed_collateral_pct": 0.019}):
+            with self.subTest(tampered=tampered):
+                self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, **tampered))[0], 401)
+        # Added after signing a request without them
+        self.assertEqual(self._post(self._body(**CHOSEN_TERMS))[0], 401)
+        # Dropped after signing, which would skip the price check or the size
+        for field in CHOSEN_TERMS:
+            with self.subTest(dropped=field):
+                body = self._body(signed=CHOSEN_TERMS)
+                del body[field]
+                self.assertEqual(self._post(body)[0], 401)
+        self.opening.assert_not_called()
+
+    def test_invalid_chosen_terms_are_400_before_the_signature_and_ownership(self):
+        for invalid in ({"drawdown_tier": "extreme"}, {"drawdown_tier": 2}, {"drawdown_tier": None},
+                        {"drawdown_tier": ["medium"]}, {"account_size": 30_000}, {"account_size": -25_000},
+                        {"account_size": "50000"}, {"account_size": 50_000.0}, {"account_size": True},
+                        {"account_size": None}, {"confirmed_collateral_pct": 0},
+                        {"confirmed_collateral_pct": 1.5}, {"confirmed_collateral_pct": 1.0},
+                        {"confirmed_collateral_pct": 0.5}, {"confirmed_collateral_pct": 10 ** 400},
+                        {"confirmed_collateral_pct": "0.014"}, {"confirmed_collateral_pct": True},
+                        {"confirmed_collateral_pct": None}):
+            for signed in (True, False):
+                with self.subTest(invalid=invalid, signed=signed):
+                    status, reply = self._post(self._body(signed=invalid) if signed else self._body(**invalid))
+                    self.assertEqual(status, 400, reply)
+        self.server._verify_coldkey_owns_hotkey.assert_not_called()
+        self.opening.assert_not_called()
+
+
+QUOTE = {"can_open": True, "rules_active": True, "theta_price_usd": 5.0, "collateral_theta": 300.0, "open_accounts": 1840,
+         "slot_cap": 2300, "over_cap": False, "tiers": {"standard": {"collateral_pct": 0.014, "can_open": True}}}
+
+
+def _quote_client(quote=QUOTE):
+    """Flask test client for GET /account/quote/<hotkey>, with the contract client mocked."""
+    server = object.__new__(ValidatorRestServer)
+    server._contract_client = create_autospec(ContractClient, instance=True)
+    server._contract_client.quote_standard_miner_opening.return_value = quote
+    app = Flask(__name__)
+    app.config['TESTING'] = True
+    app.route("/account/quote/<hotkey>", methods=["GET"])(server.quote_account_opening)
+    return server, app.test_client()
+
+
+class TestQuoteEndpoint(unittest.TestCase):
+
+    def test_the_mothership_quote_is_returned_as_given(self):
+        server, client = _quote_client()
+        response = client.get("/account/quote/5Hotkey?leverage_tier=2")
+        self.assertEqual((response.status_code, response.get_json()), (200, QUOTE))
+        server._contract_client.quote_standard_miner_opening.assert_called_once_with("5Hotkey", 2)
+
+    def test_a_missing_or_invalid_leverage_tier_is_a_400(self):
+        server, client = _quote_client()
+        for query in ("", "?leverage_tier=4", "?leverage_tier=abc", "?leverage_tier=2.0", "?leverage_tier=0"):
+            with self.subTest(query=query):
+                self.assertEqual(client.get(f"/account/quote/5Hotkey{query}").status_code, 400)
+        server._contract_client.quote_standard_miner_opening.assert_not_called()
+
+    def test_off_the_mothership_or_without_an_answer_is_a_503(self):
+        server, client = _quote_client({"error": "Opening quotes are only given by the mothership validator"})
+        self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
+        server._contract_client.quote_standard_miner_opening.side_effect = RuntimeError("timed out")
+        self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
+        server._contract_client = None
+        self.assertEqual(client.get("/account/quote/5Hotkey?leverage_tier=2").status_code, 503)
 
 
 if __name__ == '__main__':

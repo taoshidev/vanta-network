@@ -106,10 +106,19 @@ class ContractClient(RPCClientBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._server.refresh_miner_account_size_rpc(hotkey)
 
-    def open_standard_miner_account(self, hotkey: str, leverage_tier: int) -> tuple:
+    def open_standard_miner_account(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+                                    confirmed_collateral_pct: Optional[float] = None,
+                                    account_size: Optional[int] = None, coldkey: Optional[str] = None) -> tuple:
         """Open a standard miner's account: (opened, message for the miner, record dict). Not retried: a transport
         error goes back to the miner, who sends a fresh request."""
-        return self._invoke_rpc("open_standard_miner_account_rpc", args=(hotkey, leverage_tier), retry=False)
+        return self._invoke_rpc("open_standard_miner_account_rpc",
+                                args=(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct, account_size,
+                                      coldkey),
+                                retry=False)
+
+    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
+        """What opening a standard miner's account would give now, by drawdown tier. Read only."""
+        return self._server.quote_standard_miner_opening_rpc(hotkey, leverage_tier)
 
     def receive_standard_miner_opening(
         self, synapse: template.protocol.StandardMinerOpening
@@ -126,6 +135,10 @@ class ContractClient(RPCClientBase):
         return self._server.verify_coldkey_owns_hotkey_rpc(coldkey_ss58, hotkey_ss58)
 
     # ==================== Test Data Injection Methods ====================
+
+    def set_test_tiers_start_ms(self, start_ms: Optional[int], use_config: bool = False) -> None:
+        """Override the drawdown tiers' start: None = never, use_config = the configured one again (TEST ONLY)."""
+        return self._server.set_test_tiers_start_ms_rpc(start_ms, use_config)
 
     def set_test_collateral_balance(self, miner_hotkey: str, balance_rao: int) -> None:
         """Inject test collateral balance (TEST ONLY - requires running_unit_tests=True)."""

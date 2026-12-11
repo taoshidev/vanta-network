@@ -144,10 +144,14 @@ class ChallengePeriodServer(RPCServerBase):
         drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING,
         intraday_drawdown_threshold: float | None = None,
         eod_hwm_threshold: float | None = None,
+        static_drawdown_threshold: float | None = None,
+        grow_intraday_drawdown_threshold: float | None = None,
     ) -> bool:
         return self._manager.set_miner_bucket(hotkey, bucket, start_time_ms, drawdown_criteria=drawdown_criteria,
                                               intraday_drawdown_threshold=intraday_drawdown_threshold,
-                                              eod_hwm_threshold=eod_hwm_threshold)
+                                              eod_hwm_threshold=eod_hwm_threshold,
+                                              static_drawdown_threshold=static_drawdown_threshold,
+                                              grow_intraday_drawdown_threshold=grow_intraday_drawdown_threshold)
 
     def can_admin_set_bucket_rpc(self, hotkey: str, bucket: MinerBucket) -> Tuple[bool, str]:
         return self._manager.can_admin_set_bucket(hotkey, bucket)
@@ -214,6 +218,9 @@ class ChallengePeriodServer(RPCServerBase):
 
     def revert_elimination_rpc(self, hotkey: str) -> bool:
         return self._manager.revert_elimination(hotkey)
+
+    def reset_drawdown_rpc(self, hotkey: str) -> bool:
+        return self._manager.reset_drawdown(hotkey)
 
     def set_miner_drawdown_stats_rpc(self, hotkey: str, updates: dict, force: bool = False) -> Tuple[bool, str, dict | None]:
         return self._manager.set_miner_drawdown_stats(hotkey, updates, force)

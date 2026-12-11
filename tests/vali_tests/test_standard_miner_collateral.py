@@ -863,6 +863,28 @@ class TestAdminEndpoints(TestBase):
                         self.server._miner_account_client.reopen_standard_account.assert_not_called()
                         self.server._entity_client.restore_subaccount.assert_called_once_with(hotkey)
 
+    def test_a_reset_clears_the_drawdown_last_for_every_miner(self):
+        # After the revert and after the account's reset, which takes the fresh day-open snapshot a refresh measures
+        # the drawdown from
+        order = MagicMock()
+        for name in ("_challenge_period_client", "_miner_account_client", "_entity_client"):
+            order.attach_mock(getattr(self.server, name), name)
+        for hotkey in (HOTKEY, LEGACY, SUBACCOUNT):
+            with self.subTest(hotkey=hotkey):
+                order.reset_mock()
+                self.assertEqual(self.client.post("/admin/reset/" + hotkey, json={}).status_code, 200)
+                calls = [call[0].split(".", 1)[1] for call in order.mock_calls
+                         if call[0].split(".", 1)[1] in ("revert_elimination", "reset_account", "restore_subaccount",
+                                                         "reset_drawdown")]
+                expected = ["revert_elimination", "reset_account"]
+                expected += ["restore_subaccount"] if hotkey == SUBACCOUNT else []
+                self.assertEqual(calls, expected + ["reset_drawdown"])
+                self.server._challenge_period_client.reset_drawdown.assert_called_once_with(hotkey)
+        # Reverting an elimination alone keeps what the revert decides, a pro account's EOD high-water mark included
+        self.server._challenge_period_client.reset_mock()
+        self.assertEqual(self.client.post("/admin/revert-elimination/" + HOTKEY, json={}).status_code, 200)
+        self.server._challenge_period_client.reset_drawdown.assert_not_called()
+
     def test_an_account_its_miner_closed_is_not_reopened(self):
         self.server._elimination_client.get_elimination.return_value = elimination_row()
         for path in ("/admin/revert-elimination/", "/admin/reset/"):
@@ -962,6 +984,8 @@ class TestThroughTheServers(TestBase):
         super().setUp()
         self.orchestrator.clear_all_test_data()
         self.contract_client.clear_test_collateral_balances()
+        # This opening carries no drawdown tier terms, which only the rules before the start take
+        self.contract_client.set_test_tiers_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
@@ -971,6 +995,7 @@ class TestThroughTheServers(TestBase):
         self.locked = self.account_client.get_standard_account(NEW).locked_theta
 
     def tearDown(self):
+        self.contract_client.set_test_tiers_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()

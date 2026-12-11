@@ -278,10 +278,10 @@ class WeightCalculatorManager(CacheController):
                     if not is_synthetic_hotkey(hotkey)]
         return legacy + standard, set(standard)
 
-    def _standard_miner_payout_inputs(self, hotkeys: List[str]) -> Tuple[dict, dict, dict]:
+    def _standard_miner_payout_inputs(self, hotkeys: List[str]) -> Tuple[dict, dict, dict, dict]:
         """For the standard miners among hotkeys: the Grow multiplier each is paid at, what its earlier accounts
-        settled at a switch, and its sealed weeks."""
-        payout_scales, settled_segments, sealed_weeks = {}, {}, {}
+        settled at a switch, its sealed weeks, and the share of every payout it is paid."""
+        payout_scales, settled_segments, sealed_weeks, miner_shares = {}, {}, {}, {}
         paid = set(hotkeys)
         records = {hotkey: record for hotkey, record in self._miner_account_client.get_standard_accounts().items()
                    if hotkey in paid}
@@ -292,7 +292,8 @@ class WeightCalculatorManager(CacheController):
             payout_scales[hotkey] = pro_payout_scale(info.standard_account_size, info.pro_account_size, info.payout_scale)
             settled_segments[hotkey] = all_settled.get(hotkey, [])
             sealed_weeks[hotkey] = all_sealed.get(hotkey, {})
-        return payout_scales, settled_segments, sealed_weeks
+            miner_shares[hotkey] = record.miner_share
+        return payout_scales, settled_segments, sealed_weeks, miner_shares
 
     @staticmethod
     def _first_full_week_start_ms(first_timestamp_ms: int) -> int:
@@ -382,7 +383,7 @@ class WeightCalculatorManager(CacheController):
 
         # Calculate regular hotkey payouts
         funded_hotkeys, on_pipeline = self._paid_hotkeys()
-        payout_scales, settled_segments, sealed_weeks = self._standard_miner_payout_inputs(funded_hotkeys)
+        payout_scales, settled_segments, sealed_weeks, miner_shares = self._standard_miner_payout_inputs(funded_hotkeys)
         standard_miners = set(payout_scales) | on_pipeline
 
         # Payout settlements are generated starting the first full week of each miner's debt ledger
@@ -396,6 +397,7 @@ class WeightCalculatorManager(CacheController):
             payout_scales=payout_scales,
             settled_segments=settled_segments,
             sealed_weeks=sealed_weeks,
+            miner_shares=miner_shares,
         )
         # Lifetime emissions, kept for logging below.
         all_time_emissions = {

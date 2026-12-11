@@ -1106,6 +1106,22 @@ def test_a_pro_revert_keeps_the_stats_the_latch_and_the_trailing_loss_limit(mana
     assert state.drawdown.last_eod_checked_ms == MIDNIGHT_MS
 
 
+def test_an_admin_reset_clears_the_drawdown_the_trailing_loss_limit_and_the_pro_stats(manager):
+    """An admin reset starts the account again from its size, so unlike a plain revert it keeps neither the EOD
+    high-water mark nor the pro stats, whether the miner was eliminated or not."""
+    state = _eliminated_state(manager, HOTKEY)
+    with _quiet(manager):
+        assert manager.revert_elimination(HOTKEY)
+        assert manager.reset_drawdown(HOTKEY)
+    assert (state.drawdown, state.pro_stats) == (DrawdownStats(), ProStats())
+
+    state.drawdown, state.pro_stats = _healthy_drawdown(1.07), _passing_pro_stats()
+    with _quiet(manager):
+        assert manager.reset_drawdown(HOTKEY)
+        assert not manager.reset_drawdown("unknown_hotkey")
+    assert (state.drawdown, state.pro_stats) == (DrawdownStats(), ProStats())
+
+
 def test_only_pro_funded_gets_both_restorations(manager):
     """PRO_FUNDED has finished the pro challenge, so a reverted elimination leaves it as though
     the elimination never happened - the span earns again and the trailing loss limit is kept."""

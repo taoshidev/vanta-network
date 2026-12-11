@@ -86,6 +86,8 @@ class SettledSegment:
     segment_start_ms: int
     segment_end_ms: int
     bucket: str                 # the bucket wound down, e.g. PRO_CHALLENGE_TRANSITION
+    # Both amounts are what the miner is paid: a standard miner's already carry its miner share, so a correction
+    # enters the figure after the share
     payout_usd: float           # settled - what both payout paths add
     gross_payout_usd: float     # pre-penalty, for audit
     weekly_penalty: float

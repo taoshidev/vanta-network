@@ -104,10 +104,13 @@ class ChallengePeriodClient(RPCClientBase):
         drawdown_criteria: DrawdownCriteria = DrawdownCriteria.TRAILING,
         intraday_drawdown_threshold: float | None = None,
         eod_hwm_threshold: float | None = None,
+        static_drawdown_threshold: float | None = None,
+        grow_intraday_drawdown_threshold: float | None = None,
     ) -> bool:
         """Set or update a miner's bucket information."""
         return self._server.set_miner_bucket_rpc(hotkey, bucket, start_time_ms, drawdown_criteria, intraday_drawdown_threshold,
-                                                 eod_hwm_threshold)
+                                                 eod_hwm_threshold, static_drawdown_threshold,
+                                                 grow_intraday_drawdown_threshold)
 
     def can_admin_set_bucket(self, hotkey: str, bucket: MinerBucket) -> Tuple[bool, str]:
         """Report whether admin_set_bucket would reject this move, without changing anything."""
@@ -139,6 +142,11 @@ class ChallengePeriodClient(RPCClientBase):
     def revert_elimination(self, hotkey: str) -> bool:
         """Remove the ELIMINATED bucket entry, clear the elimination record, and persist to disk."""
         return self._server.revert_elimination_rpc(hotkey)
+
+    def reset_drawdown(self, hotkey: str) -> bool:
+        """Clear a miner's drawdown stats (the EOD high-water mark included) and pro stats, as an admin reset
+        does. Returns whether the miner is known."""
+        return self._server.reset_drawdown_rpc(hotkey)
 
     def set_miner_drawdown_stats(self, hotkey: str, updates: dict, force: bool = False) -> Tuple[bool, str, dict | None]:
         """Overwrite fields on a miner's drawdown stats. Returns (success, message, resulting stats)."""
