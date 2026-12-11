@@ -254,6 +254,9 @@ class Order(Signal):
         if self.slippage:
             results["s"] = self.slippage
 
+        if self.realized_pnl:
+            results["rp"] = self.realized_pnl
+
         if include_trade_pair and self.trade_pair is not None:
             results["tp"] = self.trade_pair.trade_pair
 
