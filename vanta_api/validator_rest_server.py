@@ -377,6 +377,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/asset-selection", methods=["POST"])(self.asset_selection)
         self.app.route("/asset-selection/update/", methods=["POST"])(self.update_asset_selection)
         self.app.route("/account/open", methods=["POST"])(self.open_account)
+        self.app.route("/account/quote/<hotkey>", methods=["GET"])(self.quote_account_opening)
         self.app.route("/account/close", methods=["POST"])(self.close_account)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
         self.app.route("/development/order", methods=["POST"])(self.process_development_order)
@@ -1786,13 +1787,24 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "version": "3.4.0"
           }'
 
-        leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. The signature
-        is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce and timestamp, plus
-        burn_collateral and netuid when sent (an opening under the burn rules needs both: burn_collateral true and the
-        validator's netuid), and referral_hotkey when sent (the permissionless entity miner that referred the miner,
-        recorded on the account for good); nonce and timestamp are single use within the NonceManager window, so every request is
-        freshly signed. A
-        rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
+        leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. drawdown_tier
+        (one of ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS), account_size (one of
+        ValiConfig.STANDARD_MINER_ACCOUNT_SIZES) and confirmed_collateral_pct (the collateral percentage the
+        miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.4.0 on. Before the
+        drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
+        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and the
+        first account of miner_coldkey takes the launch discount while discounted openings are left;
+        whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher.
+        burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its collateral and the
+        subnet the request is for (an opening under the burn rules needs both: burn_collateral true and the
+        validator's netuid); referral_hotkey, when sent, is the permissionless entity miner that referred the miner,
+        recorded on the account for good. The signature is the coldkey's over the sorted JSON of an action,
+        "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
+        whichever of the optional fields the request carries; a request carrying none of them may be signed without
+        the action (vanta-cli before 3.4.0). nonce and timestamp are single use within the NonceManager window, so
+        every request is freshly signed. Sending the request again for an opened account finishes an opening that did
+        not finish and returns the account, whatever terms it carries.
+        A rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
         """
         if not self.contract_manager:
             return jsonify({'error': 'Collateral operations not available'}), 503
@@ -1854,7 +1866,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "miner_coldkey": data['miner_coldkey'],
                 "miner_hotkey": data['miner_hotkey'],
                 "nonce": data['nonce'],
-                "timestamp": data['timestamp']
+                "timestamp": data['timestamp'],
+                **chosen_terms,
             }
             if 'burn_collateral' in data:
                 # The miner's consent to an opening that burns its collateral, signed with the rest
@@ -1874,11 +1887,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 except Exception:
                     return jsonify({'error': 'referral_hotkey must be an SS58 address'}), 400
                 signed_fields["referral_hotkey"] = data['referral_hotkey']
-            signed = json.dumps(signed_fields, sort_keys=True).encode('utf-8')
-            try:
-                is_valid = keypair.verify(signed, signature)
-            except ValueError:  # a signature of the wrong length
-                is_valid = False
+            # The signature covers the action, account_open, too; a request with none of the optional fields (vanta-cli
+            # before 3.4.0) may be signed without it
+            optional_sent = bool(chosen_terms) or any(
+                field in data for field in ("burn_collateral", "netuid", "referral_hotkey"))
+            messages = [{**signed_fields, "action": "account_open"}] + ([] if optional_sent else [signed_fields])
+            is_valid = False
+            for message in messages:
+                try:
+                    if keypair.verify(json.dumps(message, sort_keys=True).encode('utf-8'), signature):
+                        is_valid = True
+                        break
+                except ValueError:  # a signature of the wrong length
+                    break
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Account opening request unauthorized'}), 401
 
@@ -1900,8 +1921,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         try:
             opened, message, account = self.contract_manager.open_standard_miner_account(
-                data['miner_hotkey'], leverage_tier, data.get('burn_collateral') is True, data.get('netuid'),
-                data.get('referral_hotkey'))
+                data['miner_hotkey'], leverage_tier, coldkey=data['miner_coldkey'],
+                burn_consent=data.get('burn_collateral') is True, netuid=data.get('netuid'),
+                referral_hotkey=data.get('referral_hotkey'), **chosen_terms)
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,
@@ -4126,17 +4148,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not isinstance(reason, str) or len(reason) > 256:
                 return jsonify({'error': 'reason must be a string of at most 256 characters'}), 400
 
-            # Only the entity's own key (issued under its hotkey by /request-api-key) or an admin key: any tier-200
-            # key would otherwise eliminate any entity's subaccounts
+            # Only an admin key or the owning entity's key eliminates a subaccount
             if (not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER)
                     and self.api_key_to_alias.get(api_key) != entity_hotkey):
-                return jsonify({'error': "This API key can only eliminate its own entity's subaccounts"}), 403
+                return jsonify({'error': 'This API key may only eliminate its own entity\'s subaccounts'}), 403
 
-            # Validate subaccount_id is an integer
-            try:
-                subaccount_id = int(subaccount_id)
-            except (ValueError, TypeError):
-                return jsonify({'error': 'subaccount_id must be an integer'}), 400
+            # Validate subaccount_id is a non-negative integer
+            if isinstance(subaccount_id, bool) or not isinstance(subaccount_id, int) or subaccount_id < 0:
+                return jsonify({'error': 'subaccount_id must be a non-negative integer'}), 400
 
             # Eliminate subaccount via RPC
             success, message = self._entity_client.eliminate_subaccount(

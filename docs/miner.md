@@ -73,17 +73,19 @@ A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standar
 
 The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages).
 
-**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
+**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated. Openings are counted and priced one at a time; a request that cannot get its turn within 15 seconds is refused with nothing taken, and can be sent again.
 
 **Launch promotion.** From 2026-12-12 00:00 UTC, the first 200 discounted openings lock 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once, on the first account it opens from 2026-12-12 00:00 UTC; its later accounts lock the full percentage and do not use up one of the 200. A refused opening uses up nothing, and an account opened at the discount keeps its place even if it is later closed or eliminated. The quote shows whether your opening gets the discount and how many discounted openings are left.
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
+An account opened before 2026-12-12 00:00 UTC keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.
+
 #### Accounts opened under the burn rules
 
-From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`, not set yet; a separate date on the testnet), an account that opens burns its collateral instead of locking it. Accounts opened before that date keep the locked theta rules above, and entity subaccounts are unchanged.
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`: not set yet on mainnet, 2026-12-05 17:00 UTC on the testnet; the quote's `burns_collateral` says whether an opening now burns), an account that opens burns its collateral instead of locking it. Accounts opened before that date keep the locked theta rules above, and entity subaccounts are unchanged.
 
-1. **At opening** the collateral the account is sized on (the same amount that would have been locked) is burned from the collateral contract before the account exists. The opening request signs your consent to the burn and the subnet it is for (`vanta account open` does this when you confirm). Its value at the opening price is the account's **cost**: account size × collateral percentage, for example $1,500 for a $100,000 account at tier 3. One burn takes at most 1,000 theta, so an account that would need more is refused. The burn is a single transaction, and the account opens only once it is confirmed on chain. If it is not confirmed within about a minute and a half, the opening is refused for now, and the account opens on its own as soon as the burn is confirmed (sending the request again is harmless: it sends the same transaction, so nothing more is taken). A burn that did not go through (for example because the collateral was withdrawn meanwhile) takes nothing, and the next request starts afresh.
+1. **At opening** the collateral the account is sized on (the same amount that would have been locked) is burned from the collateral contract before the account exists. The opening request signs your consent to the burn and the subnet it is for (`vanta account open` does this when you confirm). Its value at the opening price is the account's **cost**: account size × the collateral percentage the opening is priced at (the drawdown tier's, less the launch discount when it applies), for example $1,000 for a $100,000 account at the Standard drawdown tier without the discount. One burn takes at most 1,000 theta, so an account that would need more is refused. The burn is a single transaction, and the account opens only once it is confirmed on chain. If it is not confirmed within about a minute and a half, the opening is refused for now, and the account opens on its own as soon as the burn is confirmed (sending the request again is harmless: it sends the same transaction, so nothing more is taken). While its burn is pending the opening holds its account slot and, if discounted, its place among the 200 discounted openings, until the account is written. A burn that did not go through (for example because the collateral was withdrawn meanwhile) takes nothing, and the next request starts afresh.
 2. **The rest of your deposit** stays in the contract and can be withdrawn at any time, open or closed, without a slash. A withdrawal never closes the account.
 3. **Trading and payouts** are the same as for any standard account.
 4. **The account ends** when you close it with `vanta account close` (signed by your coldkey), when it goes 60 days without an order (inactivity counts as closing it), or when it is eliminated. Close every position first: the close itself trades nothing. An account at or past a loss limit, or under plagiarism review, cannot be closed. After closing, the hotkey cannot open another account, and payouts not yet received are forfeited.
@@ -109,7 +111,7 @@ The tier's limits are a 3% daily loss limit and a 5% drawdown limit for Standard
 
 ### Payouts
 
-A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL. An account opened through a permissionless entity miner shares its weekly payout with it: the referral named at opening is paid its take less 1%, and 1% goes to the PEMs that relayed the week's profitable orders (the part of orders sent directly is kept); see [Profit share](entity_miner.md#profit-share). That PEM, and any PEM that relayed one of your orders, can read your account's data on the validators' one-hotkey endpoints, as you can.
+A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from 2026-12-12 00:00 UTC on is paid 80% of that amount, and the other 20% goes to the other miners. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL. An account opened through a permissionless entity miner shares its weekly payout with it: the referral named at opening is paid its take less 1%, and 1% goes to the PEMs that relayed the week's profitable orders (the part of orders sent directly is kept); see [Profit share](entity_miner.md#profit-share). That PEM, and any PEM that relayed one of your orders, can read your account's data on the validators' one-hotkey endpoints, as you can.
 
 ### Withdrawals, closing and elimination
 
@@ -182,6 +184,7 @@ Validators' prices reach them a moment after the market moves. Trading on that l
 - An order that fills then uses no real-time price more than 3 seconds old, fetching one from the data provider instead. A market order is rejected if it gets none, or if its stop loss or take profit no longer fits the fill price.
 - Fills the market triggers (stop losses, take profits, trailing stops, resting limit orders) are not delayed.
 - Each order records when it was processed (`processed_ms`) and when its request arrived (`received_ms`).
+- An order a permissionless entity miner relays for you is held by your speed bump, not the PEM's.
 
 It stays on until the Taoshi team turns it off, and the score then starts again. The dashboard and `/statistics` show only whether it is on (`speed_bump`).
 
@@ -870,11 +873,22 @@ To manage collateral on the testnet add the `--subtensor.network test` flag
 
 ### Opening the trading account
 
-A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets. Omit `--tier` to pick the tier from a prompt; the command prints the account size, the locked theta (or, under the burn rules, the collateral burned and its dollar cost) and the theta price at opening.
+A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets, on leverage tier 3 (Boost II). Omit `--drawdown-tier` or `--account-size` to pick from a prompt. `--referral <pem_hotkey>` names the permissionless entity miner that referred you.
+
+Before asking for confirmation the command shows the quote:
+- each drawdown tier's limits and collateral percentage
+- the deposit for each account size, and which sizes your collateral covers
+- the share of every payout you are paid
+- whether all 2,300 account slots are taken, in which case nothing can open
+- whether an opening now burns its collateral ([burn rules](#accounts-opened-under-the-burn-rules))
+
+The request carries the percentage you confirmed, so a price that rose in between is refused rather than charged. Once the account is open, the command prints its size, its drawdown tier, the locked theta (or, under the burn rules, the collateral burned, its dollar cost and when it is refunded) and the theta price at opening.
 
 ```bash
 vanta account open --drawdown-tier medium --account-size 50000
 ```
+
+Before 2026-12-12 00:00 UTC the command asks for the leverage tier instead (`--tier`), and the account size follows your collateral.
 
 An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) is closed for good with the command below, once every position is closed; it says whether the cost is refunded. An account that locks its collateral closes by withdrawing into the locked theta instead.
 

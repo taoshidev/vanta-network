@@ -4,6 +4,7 @@ owed when emissions cover everyone (paid out over the week, whatever the project
 pro rata cut as everyone when they do not, no dust anywhere, and a miner share weighting the miner on the share it is
 paid, so the rest goes to the other miners as any weight it is not owed does.
 """
+import dataclasses
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch

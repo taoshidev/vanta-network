@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from neurons.validator_base import ValidatorBase
+from bittensor_wallet import Keypair
+from shared_objects.pem_envelope import build_payload
 from time_util.time_util import TimeUtil
 from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.enums.miner_bucket_enum import MinerBucket
@@ -86,6 +88,21 @@ class TestTheHold(unittest.TestCase):
                   self.request(ENTITY, None, "entity"))
         self.assertEqual({done.name: done.speed_bumped for done in self.processed},
                          {"subaccount 3": True, "subaccount 4": False, "entity": False})
+
+    def test_a_relayed_order_is_held_on_its_traders_speed_bump(self):
+        trader, relay = Keypair.create_from_uri("//Alice").ss58_address, Keypair.create_from_uri("//Bob").ss58_address
+        payload = build_payload(trader, relay, {"execution_type": "MARKET"}, 116)
+        relayed = SimpleNamespace(dendrite=SimpleNamespace(hotkey=relay), subaccount_id=None, origin_payload=payload,
+                                  name="relayed")
+        self.send(relayed)
+        self.assertFalse(self.processed[-1].speed_bumped)
+        self.speed_bumped.add(trader)
+        self.send(relayed)
+        self.assertTrue(self.processed[-1].speed_bumped)
+        # The relay's own speed bump does not hold its traders' orders
+        self.speed_bumped = {relay}
+        self.send(relayed)
+        self.assertFalse(self.processed[-1].speed_bumped)
 
     def test_a_held_request_takes_no_worker_while_it_waits(self):
         self.send(self.request(HELD), self.request("miner"))
@@ -197,7 +214,7 @@ class TestTheHandler(unittest.TestCase):
 
     def test_the_arrival_and_the_hold_reach_the_order_processor(self):
         for speed_bumped in (True, False):
-            synapse = SimpleNamespace(dendrite=SimpleNamespace(hotkey=HELD), subaccount_id=None, repo_version="test",
+            synapse = SimpleNamespace(dendrite=SimpleNamespace(hotkey=HELD), subaccount_id=None, origin_payload=None, origin_signature=None, repo_version="test",
                                       miner_order_uuid=f"order_{speed_bumped}",
                                       signal={"trade_pair": "BTCUSDC", "order_type": "LONG", "leverage": 0.1,
                                               "execution_type": "MARKET"})
@@ -212,7 +229,7 @@ class TestTheHandler(unittest.TestCase):
             for rejected in (True, False):
                 note.reset_mock()
                 self.validator.should_reject_synapse.return_value = rejected
-                synapse = SimpleNamespace(dendrite=SimpleNamespace(hotkey=HELD), subaccount_id=None,
+                synapse = SimpleNamespace(dendrite=SimpleNamespace(hotkey=HELD), subaccount_id=None, origin_payload=None, origin_signature=None,
                                           repo_version="test", miner_order_uuid=f"order_ip_{rejected}",
                                           error_message="",
                                           signal={"trade_pair": "BTCUSDC", "order_type": "LONG", "leverage": 0.1,

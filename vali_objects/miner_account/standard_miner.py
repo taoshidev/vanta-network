@@ -35,6 +35,18 @@ class StandardMinerAccount:
     payout_scale: Optional[float] = None  # the Grow payout multiplier, fixed with the pro size
     closed_at_ms: Optional[int] = None
     reopened_at_ms: Optional[int] = None  # when an admin last undid a close; a later reopening outranks a close
+    # Chosen at opening and fixed: its limits until the pro buckets (ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS). A record
+    # from before the tiers has none and is standard, whatever tier new openings default to.
+    drawdown_tier: str = "standard"
+    # The share of every payout the miner is paid, fixed at opening (ValiConfig.STANDARD_MINER_MINER_SHARE from
+    # the tiers' start). A record from before the tiers has none and is paid in full.
+    miner_share: float = 1.0
+    # The coldkey that signed the opening, which owned the hotkey then. A record from before it was kept has none.
+    opening_coldkey: Optional[str] = None
+    # The share the launch promotion took off the collateral percentage at opening
+    # (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT), 0 for none. A discounted record holds one of the promotion's openings
+    # and uses up its coldkey's discount for good, whatever happens to the account.
+    promo_discount: float = 0.0
     # The collateral burned at opening (accounts opened from STANDARD_MINER_BURN_START_MS on); None = it stays in the
     # contract as the locked theta
     burned_theta: Optional[float] = None

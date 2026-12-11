@@ -88,7 +88,7 @@ A **permissionless entity miner**, by its key or its hotkey's signature, also re
 | `Vanta-Signature` | hex (optionally `0x`-prefixed) sr25519 signature by that hotkey over `{METHOD}\|{path}\|{timestamp}` |
 
 - `path` is the request path without the query string, e.g. `GET|/miner/5GhDr3xy...abc|1733300000000`. Query parameters are not signed.
-- The timestamp must be within 60 seconds of the validator's clock (`ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS`), so a captured request can't be replayed later.
+- The timestamp must be within 60 seconds of the validator's clock (`ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS`); a signature with a timestamp outside that window is refused.
 - The signer must be the hotkey being read, the entity hotkey that owns the subaccount being read, or a permissionless entity miner the hotkey is a trader of (above). A signed read always gets live data.
 - Only the hotkey signs; the coldkey is not needed.
 
@@ -119,12 +119,12 @@ print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=h
 
 | Endpoint | `action` | Signed fields besides `action` |
 |---|---|---|
-| `POST /entity/register` | `entity_register` | `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
-| `POST /request-api-key` | `request_api_key` | `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
+| `POST /entity/register` | `entity_register` | `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, plus `pem_take` when sent |
+| `POST /request-api-key` | `request_api_key` | `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `timestamp` |
 | `POST /entity/create-subaccount` | `create_subaccount` | `account_size`, `asset_class`, `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp`, plus the optional fields listed under [Create Subaccount](#create-subaccount) that are sent |
 | `POST /entity/set-endpoint` | `set_endpoint` | `endpoint_url`, `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
 | `POST /asset-selection` | `asset_selection` | `asset_selection`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` |
-| `POST /account/open` | `account_open` | `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp`, plus `drawdown_tier`, `account_size` and `confirmed_collateral_pct` when sent (see [Open Account](#open-account); a request without them may still be signed without the `action`, as vanta-cli before 3.4.0 signs it) |
+| `POST /account/open` | `account_open` | `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp`, plus `drawdown_tier`, `account_size`, `confirmed_collateral_pct`, `burn_collateral`, `netuid` and `referral_hotkey` when sent (see [Open Account](#open-account); a request without them may still be signed without the `action`, as vanta-cli before 3.4.0 signs it) |
 
 ```python
 import json, secrets, time
@@ -134,6 +134,8 @@ coldkey = bt.wallet(name="my_wallet").coldkey
 body = {
     "entity_coldkey": coldkey.ss58_address,
     "entity_hotkey": "5GhDr3xy...abc",
+    "role": "entity_miner",
+    "network": "finney",
     "nonce": secrets.token_urlsafe(),
     "timestamp": int(time.time() * 1000),
 }
@@ -142,9 +144,10 @@ body["signature"] = coldkey.sign(message).hex()
 ```
 
 - Each nonce is accepted once per coldkey, hotkey and action within the 5-minute window of the validator's `NonceManager`; the timestamp must fall inside that window.
-- `401`: a bad signature, a reused nonce or a timestamp outside the window.
-- `400`: a missing field (the error names vanta-cli >= 3.3.0, `ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION`), a malformed SS58 key, a signature that is not hex, or a timestamp that is not an integer.
-- vanta-cli 3.3.0 and the entity miner gateway sign requests this way.
+- `401`: a bad signature, a reused nonce, a timestamp outside the window, or a request signed before the validator's REST server last started (sign it again).
+- `400`: a missing field (the error names vanta-cli >= 3.3.0, `ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION`, or for `/entity/register` and `/request-api-key` 3.5.0, `ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION`), a malformed SS58 key, a signature that is not hex, or a timestamp that is not an integer.
+- vanta-cli 3.3.0 and the entity miner gateway sign requests this way; registration and API key requests need vanta-cli 3.5.0.
+- `POST /entity/close` and `POST /account/close` sign `close_pem` / `close_account` (`true`) in place of an `action`, with `network` / `netuid` (see [Close Permissionless Entity Miner](#close-permissionless-entity-miner) and [Close Account](#close-account)).
 
 ### Command Line Options
 
@@ -337,7 +340,7 @@ Comprehensive dashboard for a regular (non-entity) miner hotkey. Aggregates the 
 
 A miner on the [standard account track](miner.md#standard-account-track) that is an auto-promotion candidate also gets the `auto_promotion` section: see [Auto-promotion Progress](#auto-promotion-progress).
 
-For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms`, `reopened_at_ms`, `burned_theta` (the theta burned at opening for an account under the [burn rules](miner.md#accounts-opened-under-the-burn-rules); `null` for an account that locks its collateral), `closed_reason` (the elimination reason the account ended with), `refund_usd` (once such an account has ended: the dollars it is refunded, 0 for none; `null` until then), `refund_from_ms` (the emission paid from then on counts toward the refund) and `refund_done_ms` (when the refund was fully paid). It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
+For a miner on the [standard account track](miner.md#standard-account-track), `account_size_data.standard_account` is the account record: `opened_at_ms`, `opening_leverage_tier`, `drawdown_tier` (`"standard"`, `"medium"` or `"high"`, chosen at opening; `"standard"` for an account opened before 2026-12-12 00:00 UTC), `asset_class`, `account_size` (fixed at opening, the size the pro challenge is paid on), `locked_theta`, `opening_price_usd`, `trading_account_size` (the size traded when it differs: the pro size on the pro track, else `null`), `pro_account_size`, `payout_scale` (the pro challenge multiplier, fixed with the pro size by the auto-promotion's multiple: 1.3 at 3x, 1.5 at 5x, 2.0 at 10x; `null` before one is granted), `closed_at_ms`, `reopened_at_ms`, `miner_share` (the share of every payout the miner is paid, fixed at opening: 0.8 from 2026-12-12 00:00 UTC, 1 before), `opening_coldkey` (the coldkey that signed the opening; `null` for an account opened before it was recorded), `promo_discount` (the share the launch promotion took off the collateral percentage: 0.2 for a discounted opening, else 0), `burned_theta` (the theta burned at opening for an account under the [burn rules](miner.md#accounts-opened-under-the-burn-rules); `null` for an account that locks its collateral), `closed_reason` (the elimination reason the account ended with), `refund_usd` (once such an account has ended: the dollars it is refunded, 0 for none; `null` until then), `refund_from_ms` (the emission paid from then on counts toward the refund), `refund_done_ms` (when the refund was fully paid) and `referral_hotkey` (the permissionless entity miner named as the referral at opening, fixed for good; `null` for none). It is `null` for every other miner. For a miner on the existing rules whose size is fixed (see [miner rule 3](miner.md#basic-rules)), `account_size_data.size_lock` is `{locked_ms, account_size, locked_theta, closed_at_ms}`: when the size was fixed, the size, the theta behind it and, once a withdrawal closed the account, when; `null` otherwise. Every validator fixes the size at its first pass after the lock start; the mothership broadcasts its locks and closes, which the other validators adopt. `account_size_data.peak_leverage_use` is the highest leverage use after any fill or fee since the account was last reset (on every move to a new account): the larger of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each on the balance. From 0.5 on, a funded standard account's fast track asks only 3% (see [miner.md](miner.md#standard-account-track)).
 
 **Authentication:** A tier 100 API key, an entity's key for its own hotkey and subaccounts, or a hotkey signature (see [Reading One Hotkey's Data](#reading-one-hotkeys-data)).
 
@@ -869,7 +872,7 @@ What a withdrawal would do, without doing it: the slash, the net amount and, for
 }
 ```
 
-`version` is the vanta-cli version; an outdated one is rejected with a 400.
+`version` is the vanta-cli version; an outdated one is rejected with a 400. `amount` must be a finite positive number and `miner_hotkey` an SS58 address (400 otherwise).
 
 **Response (existing rules):**
 ```json
@@ -1047,6 +1050,10 @@ A miner whose hotkey registered after the standard account cutoff block opens it
     "payout_scale": null,
     "closed_at_ms": null,
     "reopened_at_ms": null,
+    "drawdown_tier": "medium",
+    "miner_share": 0.8,
+    "opening_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
+    "promo_discount": 0.0,
     "referral_hotkey": null
   }
 }
@@ -1060,15 +1067,65 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `account_size` (int): `25000`, `50000` or `100000` (`ValiConfig.STANDARD_MINER_ACCOUNT_SIZES`). Required from 2026-12-12 00:00 UTC; refused before then, when the size follows the collateral.
 - `confirmed_collateral_pct` (number): the collateral percentage the miner confirmed from the [quote](#quote-account-opening), as a fraction (`0.014` = 1.4%), above 0 and at most the highest percentage an opening can be quoted (`0.019`). Whenever it is sent, the opening is refused if the percentage is higher when the mothership processes it. Required from 2026-12-12 00:00 UTC.
 - `nonce` (string) and `timestamp` (int, ms): single use, so every request is freshly signed
-- `referral_hotkey` (string, optional): The SS58 hotkey of the permissionless entity miner that referred the miner. Signed with the other fields when sent. It must hold the `permissionless_entity_miner` role, not be eliminated, and not be `miner_hotkey`; otherwise the opening is refused before anything is burned or locked. It is recorded on the account (`referral_hotkey`) and never changes; a repeated request for an account already open keeps the referral it opened with
-- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce` and `timestamp`, plus `burn_collateral`, `netuid` and `referral_hotkey` when sent
+- `burn_collateral` (bool, optional): consent to the opening burn. An opening under the burn rules (below) needs it `true`; vanta-cli sends it only when the [quote](#quote-account-opening)'s `burns_collateral` is true
+- `netuid` (int, optional): the subnet the request is signed for (8 on mainnet, 116 on testnet). An opening under the burn rules needs this validator's; vanta-cli always sends it
+- `referral_hotkey` (string, optional): The SS58 hotkey of the permissionless entity miner that referred the miner. Signed with the other fields when sent. It must hold the `permissionless_entity_miner` role, be active (not closed or blacklisted), not be eliminated, and not be `miner_hotkey`; otherwise the opening is refused before anything is burned or locked. It is recorded on the account (`referral_hotkey`) and never changes; a repeated request for an account already open keeps the referral it opened with
+- `signature` (string): The coldkey's signature, hex, over the sorted JSON of `action` (`"account_open"`, signed but not sent), `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` and, when sent, `drawdown_tier`, `account_size`, `confirmed_collateral_pct`, `burn_collateral`, `netuid` and `referral_hotkey`. A request carrying none of those six may be signed without the `action` (vanta-cli before 3.4.0); one carrying any of them must include it
 - `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by the coldkey signature, whoever posts it
 
 From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
-From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`), the opening burns that theta from the collateral contract instead (`burned_theta` in the account) and the rest of the deposit withdraws freely. Such an opening needs `burn_collateral: true` and `netuid` (8 on mainnet, 116 on testnet) in the request, signed with the other fields (the signature is then over the sorted JSON of `burn_collateral`, `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `netuid`, `nonce` and `timestamp`); without them, or with another subnet's `netuid`, it is rejected. An opening that needs more than 1,000 theta burned is rejected. The burn is one signed transaction, written to the mothership's disk before it is sent; the account opens only once its receipt is in a finalized block. One not confirmed within about 90 seconds is rejected for now: the mothership keeps checking it every 30 seconds and opens the account as soon as it is confirmed, with no further request (sending the request again sends the same transaction again, which can be mined only once). Only a transaction proven never to be mined (reverted, or another transaction found holding its nonce) lets a new opening sign a new burn; it is never given up on a timer. A hotkey with an opening burn pending cannot register as an entity. See [the burn rules](miner.md#accounts-opened-under-the-burn-rules).
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`: 2026-12-05 17:00 UTC on testnet, not set on mainnet), the opening burns the theta it would lock (the drawdown tier's percentage of the account size, launch discount applied) from the collateral contract instead (`burned_theta` in the account) and the rest of the deposit withdraws freely. Such an opening needs `burn_collateral: true` and `netuid` (8 on mainnet, 116 on testnet) in the request, signed with the other fields (see `signature` above); without them, or with another subnet's `netuid`, it is rejected. An opening that needs more than 1,000 theta burned is rejected. The burn is one signed transaction, written to the mothership's disk before it is sent; the account opens only once its receipt is in a finalized block. One not confirmed within about 90 seconds is rejected for now: the mothership keeps checking it every 30 seconds and opens the account as soon as it is confirmed, with no further request (sending the request again sends the same transaction again, which can be mined only once). Only a transaction proven never to be mined (reverted, or another transaction found holding its nonce) lets a new opening sign a new burn; it is never given up on a timer. While its burn is pending, the opening holds its account slot and, if discounted, its place among the 200 discounted openings, until the account is written. The success message gives the size, the leverage tier, the drawdown tier, the theta burned, its cost and the condition for its refund. A hotkey with an opening burn pending cannot register as an entity. See [the burn rules](miner.md#accounts-opened-under-the-burn-rules).
 
-A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid tier, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the account would open below $5,000; there is no theta price; or its miner has closed the account. Sending the request again for an open account returns that account. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid `leverage_tier`, `drawdown_tier`, `account_size` or `confirmed_collateral_pct`, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the collateral does not cover the chosen size (before 2026-12-12 00:00 UTC, an account of $5,000); there is no theta price; its miner has closed the account; from 2026-12-12 00:00 UTC, `drawdown_tier`, `account_size` or `confirmed_collateral_pct` is missing (an older vanta-cli), the leverage tier is not 3, the size is not one of the three, or all 2,300 standard account slots are taken; before it, a drawdown tier other than standard or an account size was requested; the collateral percentage is above `confirmed_collateral_pct` (the price rose since the quote: request a new one); `referral_hotkey` is not an active, non-eliminated permissionless entity miner, or is `miner_hotkey`; or, under the burn rules, `burn_collateral` is not true, `netuid` is not this subnet's, or more than 1,000 theta would be burned. Openings are counted and priced one at a time; a request that cannot get its turn within 15 seconds is told to send it again, and nothing is taken. Sending the request again for an open account returns that account, whatever terms it carries; if the opening did not finish (the quote's `needs_completion`), it also finishes it. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+
+### Quote Account Opening
+
+`GET /account/quote/<hotkey>?leverage_tier=3`
+
+This shows what opening the hotkey's account would give now, for each drawdown tier that is open, from its current collateral. Nothing is written. Only the mothership answers (503 elsewhere), and no authentication is required. The locked theta follows the theta price until the opening is processed; `collateral_pct` is what the miner confirms as `confirmed_collateral_pct`.
+
+**Response:**
+```json
+{
+  "can_open": true,
+  "rules_active": true,
+  "burns_collateral": false,
+  "theta_price_usd": 5.0,
+  "collateral_theta": 300.0,
+  "open_accounts": 1840,
+  "slot_cap": 2300,
+  "over_cap": false,
+  "miner_share": 0.8,
+  "promo_discount": 0.0,
+  "promo_openings_left": 0,
+  "promo_coldkey_used": false,
+  "tiers": {
+    "standard": {"daily_loss_limit": 0.03, "drawdown_limit": 0.05, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.01, "account_size": null, "locked_theta": null, "can_open": true, "reason": null,
+                 "sizes": [{"account_size": 25000, "deposit_usd": 250.0, "locked_theta": 50.0, "can_open": true, "reason": null},
+                           {"account_size": 50000, "deposit_usd": 500.0, "locked_theta": 100.0, "can_open": true, "reason": null},
+                           {"account_size": 100000, "deposit_usd": 1000.0, "locked_theta": 200.0, "can_open": true, "reason": null}]},
+    "medium": {"...": "the same fields, at 0.014"},
+    "high": {"daily_loss_limit": 0.05, "drawdown_limit": 0.08, "grow_daily_loss_limit": 0.03, "grow_eod_drawdown_limit": 0.05, "collateral_pct": 0.019, "account_size": null, "locked_theta": null, "can_open": true, "reason": null,
+             "sizes": [{"account_size": 25000, "deposit_usd": 475.0, "locked_theta": 95.0, "can_open": true, "reason": null},
+                       {"account_size": 50000, "deposit_usd": 950.0, "locked_theta": 190.0, "can_open": true, "reason": null},
+                       {"account_size": 100000, "deposit_usd": 1900.0, "locked_theta": null, "can_open": false, "reason": "The collateral is worth $1,500.00; a $100,000 account needs $1,900.00 at 1.90% collateral"}]}
+  }
+}
+```
+
+`daily_loss_limit` and `drawdown_limit` (from the starting balance) hold until the pro challenge; `grow_daily_loss_limit` and `grow_eod_drawdown_limit` (from the EOD high-water mark) are the pro challenge's, the same for every tier. Each entry of `sizes` is an account size the miner can choose, its deposit in dollars, the theta it locks now, and whether the collateral covers it (else its `reason`). A tier opens if any size does; one that cannot has `can_open: false` and the smallest size's `reason`. The top-level `can_open` is whether any tier can open, and `miner_share` is the share of every payout the account's miner would be paid.
+
+`promo_discount` is the share the launch promotion takes off this opening's collateral percentage: 0.2 while any of the 200 discounted openings are left and the coldkey that owns the hotkey (in the last metagraph sync) has not had its discount, else 0. Every `collateral_pct` and `deposit_usd` already has it taken off. `promo_openings_left` is how many discounted openings are left, and `promo_coldkey_used` whether that coldkey has had its discount. The opening counts again when it is processed: a discount used up in between makes the quoted percentage too low, and the opening is refused until the miner confirms the new one.
+
+The other answers:
+- Before 2026-12-12 00:00 UTC, `rules_active` is false, `miner_share` is 1, `promo_discount` is 0, `promo_openings_left` is `null`, and only `standard` is quoted, at the leverage tier's percentage, with the `account_size` the collateral covers and its `locked_theta` in place of `sizes`.
+- While 2,300 standard accounts are open, `over_cap` is true and every tier has `can_open: false` and that reason.
+- From 2026-12-12 00:00 UTC, a `leverage_tier` other than 3 gets every tier refused with that reason.
+- A hotkey that cannot open at all gets `{"can_open": false, "reason": "..."}`.
+- A hotkey with an account gets `{"already_opened": true, "drawdown_tier": "...", "needs_completion": false}`. `needs_completion` is true when the opening did not finish (the account has no stage yet); sending `POST /account/open` again, with or without terms, finishes it.
+- An invalid `leverage_tier` gets a 400.
+- `burns_collateral` is whether an opening now burns the collateral it locks (from `ValiConfig.STANDARD_MINER_BURN_START_MS`; see [Open Account](#open-account)).
 
 ### Close Account
 
@@ -1085,7 +1142,7 @@ Closes for good an account opened under the [burn rules](miner.md#accounts-opene
   "nonce": "a-single-use-string",
   "timestamp": 1751409821967,
   "signature": "1234567890abcdef...",
-  "version": "3.2.0"
+  "version": "3.5.0"
 }
 ```
 
@@ -1351,6 +1408,7 @@ The entity management endpoints enable entity miners to register, create subacco
 **Access Requirements:**
 - All entity management endpoints require **tier 200 API access**
 - Standard API keys (tier 0-100) will receive a 403 Forbidden response
+- `POST /entity/register`, `POST /request-api-key`, `POST /entity/create-subaccount` and `POST /entity/set-endpoint` take a coldkey signature instead of an API key (see [Signed Coldkey Requests](#signed-coldkey-requests))
 - An entity's own key reads only its entity and subaccounts on the read endpoints (`GET /entity/<entity_hotkey>`, the subaccount dashboards and `/subaccounts/<synthetic_hotkey>/limits`, as on every [one-hotkey endpoint](#reading-one-hotkeys-data)), and a permissionless entity miner's its traders too; the entity hotkey's signature is accepted there too
 
 ### Key Concepts
@@ -1367,8 +1425,6 @@ The entity management endpoints enable entity miners to register, create subacco
 
 Register a new entity, or add a role to a registered entity. An entity registers as an entity miner (`entity_miner`: creates and manages subaccounts), as a permissionless entity miner (`permissionless_entity_miner`: relays orders its traders sign with their own hotkeys, see [entity_miner.md](entity_miner.md#permissionless-entity-miners)), or both. Each role costs a 1,000 Theta registration fee, slashed from the entity's collateral. Processed by the mothership only.
 
-**Authentication:** Coldkey signature (no API key required).
-
 **Authentication:** Coldkey signature (no API key required), see [Signed Coldkey Requests](#signed-coldkey-requests).
 
 **Request Body:**
@@ -1382,7 +1438,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
-  "version": "3.3.0"
+  "version": "3.5.0"
 }
 ```
 
@@ -1393,10 +1449,11 @@ Register a new entity, or add a role to a registered entity. An entity registers
 - `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.2) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
 - `network` (string, required): the network the request is for, `finney` (mainnet) or `test` (testnet). It must be the validator's own, so a body signed for one network can't be used on the other (400 otherwise). vanta-cli signs its `--network`
 - `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed. A request signed before the server last started is refused (401), since the nonces used before a restart are not kept
-- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
+- `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `action` (`"entity_register"`, signed but not sent), `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
 
-`role` is always signed. That keeps this message apart from [Request Entity API Key](#request-entity-api-key)'s, which signs `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp` only, so neither request verifies on the other endpoint. Every coldkey-signed endpoint signs a field set no other endpoint signs. Clients from before nonces were required get `Missing required field: nonce` (400); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
+
+Each coldkey-signed endpoint signs its own `action` (or, for the closes, its own consent field), so no request verifies on another endpoint. A missing field is a 400 naming vanta-cli >= `ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION` (3.5.0); `VANTA_CLI_MINIMUM_VERSION` is unchanged.
 
 **Response:**
 ```json
@@ -1409,9 +1466,27 @@ Register a new entity, or add a role to a registered entity. An entity registers
 }
 ```
 
+**Example:**
+```bash
+curl -X POST http://localhost:48888/entity/register \
+  -H "Content-Type: application/json" \
+  -d '{
+    "entity_coldkey": "5FxY...",
+    "entity_hotkey": "5GhDr3xy...abc",
+    "role": "entity_miner",
+    "network": "finney",
+    "nonce": "a-single-use-string",
+    "timestamp": 1733300000000,
+    "signature": "1234567890abcdef...",
+    "version": "3.5.0"
+  }'
+```
+
+`vanta entity register` builds and signs this request.
+
 `api_key` is the entity's tier 200 validator API key, the same one [Request Entity API Key](#request-entity-api-key) returns: issued on the first registration and returned again by every later one. If it could not be issued, `api_key` is `null` and `api_key_error` says to request it; the registration stands either way. If the response is lost, do not resend the same request: its nonce is spent, so it is refused with 401 "Nonce already used" whether or not the registration went through. Read the entity with `GET /entity/<entity_hotkey>` to see whether the role was recorded, and get the key with `POST /request-api-key`. A freshly signed retry of a registration that went through answers "already registered as <role>".
 
-A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (100) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, the `permissionless_entity_miner` role for a hotkey that has been eliminated (validators refuse the orders it relays) or when the eliminations could not be read, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature; 403 when the coldkey does not own the hotkey.
+A new entity counts toward `ValiConfig.MAX_REGISTERED_ENTITIES` (100) and must not already be a miner. A registered entity adding the other role does not count again. Errors: 400 for a missing field, another network, an invalid `role` or `pem_take`, a role the entity already holds, the entity cap, a hotkey already used as a miner, the `permissionless_entity_miner` role for a hotkey that has been eliminated (validators refuse the orders it relays) or when the eliminations could not be read, insufficient collateral, or a request that reached a validator other than the mothership; 401 for a bad signature, a reused nonce, a timestamp outside the window or a request signed before the server last started; 403 when the coldkey does not own the hotkey.
 
 The registration's roles appear in `GET /entity/<entity_hotkey>` as `roles`, with `pem_take` and `pem_registered_at_ms` for a permissionless entity miner, and `fee_waived_roles` for the roles registered without the fee.
 
@@ -1510,7 +1585,7 @@ Returns (or creates) the validator API key for a registered entity. This key gra
 }
 ```
 
-The signature is the coldkey's, hex without `0x`, over the sorted JSON of `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp`. `network` (`finney` or `test`) must be the validator's own (400 otherwise). `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce, a timestamp outside the window, or a request signed before the server last started is a 401.
+The signature is the coldkey's, hex without `0x`, over the sorted JSON of `action` (`"request_api_key"`, signed but not sent), `entity_coldkey`, `entity_hotkey`, `network`, `nonce` and `timestamp` (see [Signed Coldkey Requests](#signed-coldkey-requests)). `network` (`finney` or `test`) must be the validator's own (400 otherwise). `nonce` and `timestamp` are single use within a 5-minute window. A reused nonce, a timestamp outside the window, or a request signed before the server last started is a 401. A missing field is a 400 naming vanta-cli >= `ValiConfig.VANTA_CLI_ENTITY_NETWORK_VERSION` (3.5.0).
 
 **Response (200):**
 ```json
@@ -2881,7 +2956,7 @@ This section is only included if the subaccount is eliminated.
 
 Manually eliminate a subaccount. This permanently disables trading for the subaccount.
 
-Requires the entity's own API key (the one `/request-api-key` or `/entity/register` returns, stored under the entity hotkey) or an admin key (tier 500); any other key, including another entity's, gets 403.
+**Authentication:** An admin API key (tier 500, `ValiConfig.ADMIN_API_TIER`) or the API key of the entity that owns the subaccount (tier 200, its alias the entity hotkey, as issued by [`POST /request-api-key`](#request-entity-api-key)). Any other tier 200 key gets `403`.
 
 **Request Body:**
 ```json
@@ -2929,7 +3004,7 @@ curl -X POST http://localhost:48888/entity/subaccount/eliminate \
 
 Calculate payout for a subaccount based on debt ledger checkpoints within a specified time range. This endpoint aggregates performance data from the debt ledger to determine earnings over a period.
 
-Requires the API key of the entity that owns the subaccount, or an admin key (tier 500); any other key gets 403.
+**Authentication:** Tier 200 API key. An entity's key gets a result only for its own subaccounts and `403` for any other, checked as a [one-hotkey read](#reading-one-hotkeys-data) of the subaccount's synthetic hotkey; admin and other tier 200 keys read any subaccount.
 
 **Request Body:**
 ```json
@@ -3008,7 +3083,7 @@ curl -X POST http://localhost:48888/entity/subaccount/payout \
 ```bash
 curl -X POST http://localhost:48888/entity/register \
   -H "Content-Type: application/json" \
-  -d '{"entity_coldkey": "5FxY...", "entity_hotkey": "5GhDr...", "nonce": "a-single-use-string", "timestamp": 1733300000000, "signature": "1234567890abcdef..."}'
+  -d '{"entity_coldkey": "5FxY...", "entity_hotkey": "5GhDr...", "role": "entity_miner", "network": "finney", "nonce": "a-single-use-string", "timestamp": 1733300000000, "signature": "1234567890abcdef..."}'
 ```
 
 **2. Create subaccounts** (coldkey-signed):

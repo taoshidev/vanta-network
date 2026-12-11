@@ -38,7 +38,6 @@ AccountSize = Annotated[Optional[int], typer.Option(
     "--account-size",
     help="Account size in dollars once the drawdown tiers start: 25000, 50000 or 100000",
 )]
-
 Referral = Annotated[Optional[str], typer.Option(
     "--referral",
     help="Hotkey of the permissionless entity miner that referred you; it earns its referral share of your account's "
@@ -51,23 +50,31 @@ def network_netuid(network: str) -> int:
     return 116 if network == "test" else 8
 
 
-def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, netuid: int, referral_hotkey: Optional[str] = None) -> dict:
-    """The signed request the validator verifies; its nonce and timestamp make it single use. burn_collateral is the
-    miner's consent to an opening that burns its collateral, and netuid the subnet it is given for, both of which an
-    opening under the burn rules requires. referral_hotkey, when given, is signed too: the permissionless entity miner
-    recorded on the account as its referral."""
+def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+                    confirmed_collateral_pct: Optional[float] = None, account_size: Optional[int] = None,
+                    netuid: Optional[int] = None, burn_collateral: bool = False,
+                    referral_hotkey: Optional[str] = None) -> dict:
+    """The signed request the validator verifies; its nonce and timestamp make it single use, and the signature also
+    covers the action (account_open), which is not sent. The collateral percentage is the one the miner confirmed from
+    the quote, and the opening is refused if it has risen since. The account size is sent once the drawdown tiers
+    start; before then the size follows the collateral. Finishing an opening sends none of the three: the account
+    keeps the terms it opened with. netuid is the subnet the request is for; burn_collateral is the miner's consent to
+    an opening that burns its collateral, which an opening under the burn rules requires with netuid. referral_hotkey,
+    when given, is signed too: the permissionless entity miner recorded on the account as its referral."""
     opening_data = {
-        "burn_collateral": True,
         "leverage_tier": leverage_tier,
         "miner_coldkey": coldkey.ss58_address,
         "miner_hotkey": hotkey_ss58,
-        "netuid": netuid,
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
-    if referral_hotkey:
-        opening_data["referral_hotkey"] = referral_hotkey
-    message = json.dumps(opening_data, sort_keys=True)
+    for field, value in (("drawdown_tier", drawdown_tier), ("confirmed_collateral_pct", confirmed_collateral_pct),
+                         ("account_size", account_size), ("netuid", netuid), ("referral_hotkey", referral_hotkey)):
+        if value is not None:
+            opening_data[field] = value
+    if burn_collateral:
+        opening_data["burn_collateral"] = True
+    message = json.dumps({**opening_data, "action": "account_open"}, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
     return {**opening_data, "signature": signature}
 
@@ -89,6 +96,67 @@ def close_request(coldkey, hotkey_ss58: str, netuid: int) -> dict:
     return {**payload, "signature": signature}
 
 
+def _pct(value: Optional[float]) -> str:
+    return "-" if value is None else f"{value:.2%}"
+
+
+def _quote_table(quote: dict) -> Table:
+    """One row per drawdown tier: its limits, its collateral percentage and what it would open now: before the drawdown
+    tiers start the account size the collateral covers and the theta it locks, from then on the deposit of each account
+    size, marked ✗ where the collateral does not cover it."""
+    sizes = sorted({size["account_size"] for terms in quote["tiers"].values() for size in terms.get("sizes") or []})
+    table = Table(title="Opening quote", show_header=True, header_style="bold cyan")
+    table.add_column("Drawdown tier", style="cyan")
+    table.add_column("Until the pro challenge\ndaily loss / drawdown", justify="center")
+    table.add_column("Pro challenge (Grow)\ndaily loss / drawdown", justify="center")
+    table.add_column("Collateral", justify="right")
+    for account_size in sizes:
+        table.add_column(f"${account_size:,}\naccount", justify="right")
+    if not sizes:
+        table.add_column("Account size", justify="right")
+        table.add_column("Locked theta", justify="right")
+    for tier, terms in quote["tiers"].items():
+        opens = terms.get("can_open")
+        row = [
+            tier,
+            f"{_pct(terms.get('daily_loss_limit'))} / {_pct(terms.get('drawdown_limit'))}",
+            f"{_pct(terms.get('grow_daily_loss_limit'))} / {_pct(terms.get('grow_eod_drawdown_limit'))}",
+            _pct(terms.get("collateral_pct")),
+        ]
+        if sizes:
+            deposits = {size["account_size"]: size for size in terms.get("sizes") or []}
+            row += [f"${deposits[size]['deposit_usd']:,.0f}{'' if deposits[size].get('can_open') else ' ✗'}"
+                    if size in deposits else "-" for size in sizes]
+        else:
+            row += [f"${terms['account_size']:,.2f}" if opens else "-",
+                    f"{terms['locked_theta']:.4f}" if opens else "-"]
+        table.add_row(*row)
+    return table
+
+
+def _get_quote(hotkey_ss58: str, leverage_tier: int, base_url: str) -> Optional[dict]:
+    """The quote's tiers, or None after saying why there is nothing to open (an exit with 0 when the account is open). An answer without a quote (no JSON, an
+    error, a validator older than this vanta-cli) never falls through to an opening request. An opened account comes
+    back only when its opening did not finish (needs_completion), which sending the opening again finishes."""
+    quote = make_api_request(f"/account/quote/{hotkey_ss58}?leverage_tier={leverage_tier}", method="GET",
+                             base_url=base_url)
+    if not isinstance(quote, dict) or "error" in quote:
+        error = quote.get("error") if isinstance(quote, dict) else None
+        console.print(f"[red]Could not get an opening quote{f': {escape(error)}' if error else ''}. The validator may not "
+                      f"support this vanta-cli version yet; try again later.[/red]")
+        return None
+    if quote.get("already_opened"):
+        if quote.get("needs_completion"):
+            return quote
+        console.print(f"[yellow]This hotkey already opened its account (drawdown tier "
+                      f"{quote.get('drawdown_tier')}).[/yellow]")
+        raise typer.Exit(0)  # the account is open, as the validator answers a repeated opening
+    if not isinstance(quote.get("tiers"), dict):
+        console.print(f"[red]This hotkey cannot open an account: {escape(quote.get('reason') or 'no reason given')}[/red]")
+        return None
+    return quote
+
+
 @app.command("open", rich_help_panel="Trading account")
 def open_account(
     wallet_name: WalletName = None,
@@ -96,6 +164,8 @@ def open_account(
     wallet_hotkey: WalletHotkey = None,
     network: Network = "finney",
     leverage_tier: LeverageTier = None,
+    drawdown_tier: DrawdownTier = None,
+    account_size: AccountSize = None,
     referral: Referral = None,
     prompt: PromptFlag = True,
 ):
@@ -129,6 +199,8 @@ def open_account(
         raise typer.Exit(1)
     # An opened account whose opening did not finish: sending the opening again finishes it
     finishing = bool(quote.get("already_opened"))
+    # Whether the opening burns the collateral it locks (from the burn start on), which the request must consent to
+    burns_collateral = bool(quote.get("burns_collateral"))
     if finishing:
         console.print(f"[yellow]This hotkey's account is open (drawdown tier {quote.get('drawdown_tier')}), but its "
                       f"opening did not finish. Sending it again finishes it; the account keeps the terms it opened "
@@ -234,29 +306,13 @@ def open_account(
         console.print(f"[red]Failed to unlock wallet: {e}[/red]")
         raise typer.Exit(1)
 
-    console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey.ss58_address}")
-    console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
-    if referral:
-        console.print(f"[cyan]Referral:[/cyan] {referral}")
-        console.print("[yellow]The referral earns its share of this account's payouts for as long as the account is "
-                      "open, whichever terminal your orders go through, and cannot be changed or removed later.[/yellow]")
-    console.print("[yellow]The account size is set from your collateral at today's theta price and never changes "
-                  "afterwards, and the tier you choose is fixed until the challenge is passed, which moves the account "
-                  "to tier 3. A higher tier allows more leverage but opens a smaller account from the same "
-                  "collateral.[/yellow]")
-    console.print("[yellow]An account opened under the burn rules (from the burn start date on) burns the collateral "
-                  "it is sized on when it opens, and the rest of your deposit stays withdrawable. The dollar cost is "
-                  "refunded (paid as emission over about 7 days) only if you close the account, or it goes inactive, "
-                  "with net PnL since funded above that cost; any other elimination, deregistration included, "
-                  "forfeits it. Confirming signs your consent to the burn.[/yellow]")
-
-    if prompt:
-        confirm = typer.confirm(f"Open the trading account of miner {hotkey.ss58_address} at tier {leverage_tier}?")
-        if not confirm:
+    console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey_ss58}")
+    if finishing:
+        if prompt and not typer.confirm(f"Finish the opening of the trading account of miner {hotkey_ss58}?"):
             console.print("[yellow]Account opening cancelled[/yellow]")
             return False
         # The account keeps the terms it opened with, so none are sent; any valid leverage tier is taken
-        payload = opening_request(coldkey, hotkey_ss58, BOOST_II)
+        payload = opening_request(coldkey, hotkey_ss58, BOOST_II, netuid=network_netuid(network))
     else:
         console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
         console.print(f"[cyan]Drawdown tier:[/cyan] {drawdown_tier}, {collateral_pct:.2%} collateral")
@@ -269,9 +325,29 @@ def open_account(
             console.print("[yellow]The account size and the drawdown tier never change once the account opens. The "
                           "leverage tier is fixed until the challenge is passed, which moves the account to tier "
                           "3.[/yellow]")
+        if referral:
+            console.print(f"[cyan]Referral:[/cyan] {referral}")
+            console.print("[yellow]The referral earns its share of this account's payouts for as long as the account "
+                          "is open, whichever terminal your orders go through, and cannot be changed or removed "
+                          "later.[/yellow]")
+        if burns_collateral:
+            console.print("[yellow]This opening burns the collateral it locks, and the rest of your deposit stays "
+                          "withdrawable. The dollar cost is refunded (paid as emission over about 7 days) only if you "
+                          "close the account, or it goes inactive, with net PnL since funded above that cost; any other "
+                          "elimination, deregistration included, forfeits it. Confirming signs your consent to the "
+                          "burn.[/yellow]")
 
-    payload = opening_request(coldkey, hotkey.ss58_address, leverage_tier, network_netuid(network), referral)
-    base_url = VANTA_API_BASE_URL_TESTNET if network == "test" else VANTA_API_BASE_URL_MAINNET
+        if prompt:
+            size = f"${account_size:,} " if chosen_size else ""
+            confirm = typer.confirm(f"Open the {size}trading account of miner {hotkey_ss58} at leverage tier "
+                                    f"{leverage_tier}, drawdown tier {drawdown_tier}, {collateral_pct:.2%} collateral?")
+            if not confirm:
+                console.print("[yellow]Account opening cancelled[/yellow]")
+                return False
+
+        payload = opening_request(coldkey, hotkey_ss58, leverage_tier, drawdown_tier, collateral_pct,
+                                  account_size if chosen_size else None, netuid=network_netuid(network),
+                                  burn_collateral=burns_collateral, referral_hotkey=referral)
 
     console.print("\n[cyan]Sending account opening request...[/cyan]")
     console.print(f"[dim]Using network: {network}[/dim]")
@@ -322,7 +398,7 @@ def open_account(
         raise
     except Exception as e:
         console.print(f"[red]❌ Error during account opening: {e}[/red]")
-        return False
+        raise typer.Exit(1)
 
 
 @app.command("close", rich_help_panel="Trading account")

@@ -109,8 +109,9 @@ class ValidatorBase:
             hotkey = synapse.dendrite.hotkey if synapse.dendrite else None
             if not hotkey:
                 return False
-            if synapse.origin_payload is not None:
-                hotkey = parse_payload(synapse.origin_payload).origin_hotkey
+            origin_payload = getattr(synapse, "origin_payload", None)
+            if origin_payload is not None:
+                hotkey = parse_payload(origin_payload).origin_hotkey
             elif synapse.subaccount_id is not None:
                 hotkey = f"{hotkey}_{synapse.subaccount_id}"
             return self._miner_account_client.has_speed_bump_local_cache(hotkey)

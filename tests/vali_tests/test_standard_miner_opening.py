@@ -168,8 +168,9 @@ class TestOpening(TestBase):
         super().setUp()
         self.orchestrator.clear_all_test_data()
         self.contract_client.clear_test_collateral_balances()
-        # These openings carry no drawdown tier terms, which only the rules before the start take
+        # These openings carry no drawdown tier terms, which only the rules before the start take, and burn nothing
         self.contract_client.set_test_tiers_start_ms(None)
+        self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.account_client.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
@@ -177,6 +178,7 @@ class TestOpening(TestBase):
 
     def tearDown(self):
         self.contract_client.set_test_tiers_start_ms(None, use_config=True)
+        self.contract_client.set_test_burn_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()
@@ -198,28 +200,28 @@ class TestOpening(TestBase):
         for bad, refusal in ((NEW, "its own referral"), ("unknown_hotkey", "not a registered permissionless"),
                              (entity_miner, "not a registered permissionless")):
             with self.subTest(referral=bad):
-                opened, message, record_dict = self.contract_client.open_standard_miner_account(NEW, TIER, False, None,
+                opened, message, record_dict = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey=
                                                                                                 bad)
                 self.assertFalse(opened)
                 self.assertIn(refusal, message)
                 self.assertIn("nothing was taken", message)
                 self.assertIsNone(self.account_client.get_standard_account(NEW))
         self.elimination_client.append_elimination_row(referral, EliminationReason.MAX_TOTAL_DRAWDOWN)
-        opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, referral)
+        opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey=referral)
         self.assertFalse(opened)
         self.assertIn("has been eliminated", message)
         self.elimination_client.clear_eliminations()
         self.assertTrue(self.entity_client.set_pem_blacklisted(referral, True)[0])
-        opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, referral)
+        opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey=referral)
         self.assertFalse(opened)
         self.assertIn("closed or been blacklisted", message)
         self.assertTrue(self.entity_client.set_pem_blacklisted(referral, False)[0])
-        opened, message, record_dict = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, referral)
+        opened, message, record_dict = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey=referral)
         self.assertTrue(opened, message)
         self.assertEqual(record_dict["referral_hotkey"], referral)
         self.assertEqual(self.account_client.get_standard_account(NEW).referral_hotkey, referral)
         # An open account keeps the referral it opened with: a repeated request naming another changes nothing
-        opened, message, again = self.contract_client.open_standard_miner_account(NEW, TIER, False, None, "unknown_hotkey")
+        opened, message, again = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey="unknown_hotkey")
         self.assertTrue(opened, message)
         self.assertEqual(again["referral_hotkey"], referral)
 
@@ -608,6 +610,10 @@ class TestOpeningTransport(TestBase):
         tiers_start = patch.object(ValiConfig, "STANDARD_MINER_TIERS_START_MS_TESTNET", None)
         tiers_start.start()
         self.addCleanup(tiers_start.stop)
+        # and burn nothing (test_standard_miner_burned_collateral covers the burn)
+        burn_start = patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS_TESTNET", None)
+        burn_start.start()
+        self.addCleanup(burn_start.stop)
         self.mothership = self._manager(MOTHERSHIP, is_mothership=True)
         self.mothership.set_test_collateral_balance(NEW, int(5.5 * RAO))
         self.mothership._broadcast_to_validators = Mock()
@@ -740,12 +746,13 @@ class TestOpeningTransport(TestBase):
         self.assertGreater(ContractClient.RPC_CALL_TIMEOUT_S, RPCClientBase.RPC_CALL_TIMEOUT_S)
 
     def test_an_opening_request_reaches_the_manager_with_every_field_in_order(self):
-        # hotkey, leverage tier, drawdown tier, confirmed %, account size, signing coldkey
-        fields = (NEW, 3, "medium", 0.014, 50_000, "coldkey")
+        # hotkey, leverage tier, drawdown tier, confirmed %, account size, signing coldkey, burn consent, netuid, referral
+        fields = (NEW, 3, "medium", 0.014, 50_000, "coldkey", True, 116, "referral")
         client = ContractClient(running_unit_tests=True)
         client._invoke_rpc = Mock(return_value=(False, "refused", None))
         client.open_standard_miner_account(*fields)
-        client._invoke_rpc.assert_called_once_with("open_standard_miner_account_rpc", args=fields, retry=False)
+        client._invoke_rpc.assert_called_once_with("open_standard_miner_account_rpc", args=fields, retry=False,
+                                                   timeout_s=ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
         server = object.__new__(ContractServer)
         server._manager = Mock()
         server.open_standard_miner_account_rpc(*fields)
@@ -817,7 +824,9 @@ class TestTieredOpening(TestBase):
         self.metagraph_client.set_hotkeys(HOTKEYS + miners, block_at_registration=BLOCKS + [CUTOFF + 1] * len(miners),
                                           stake_weight=STAKE_WEIGHTS + [0.0] * len(miners),
                                           standard_miner_cutoff_block=CUTOFF)
-        for name, value in (("STANDARD_MINER_TIERS_START_MS_TESTNET", 1), ("MOTHERSHIP_HOTKEY_TESTNET", MOTHERSHIP)):
+        # The tiers' rules, without the opening burn (test_standard_miner_burned_collateral covers it)
+        for name, value in (("STANDARD_MINER_TIERS_START_MS_TESTNET", 1), ("STANDARD_MINER_BURN_START_MS_TESTNET", None),
+                            ("MOTHERSHIP_HOTKEY_TESTNET", MOTHERSHIP)):
             patcher = patch.object(ValiConfig, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -936,6 +945,21 @@ class TestTieredOpening(TestBase):
         self.assertTrue(opened)
         self.assertIn("already opened", message)
         self.assertEqual(record_dict["drawdown_tier"], "high")
+
+    def test_an_opening_whose_burn_is_pending_holds_its_slot_and_its_discount(self):
+        # Its record is written once the burn lands, so the count and the promotion read the burn's intent until then
+        self.account_client.set_standard_account("first_open_miner", record())
+        pending = record(promo_discount=0.2, opening_coldkey="coldkey_pending")
+        self.mothership._burn_intents["pending_burn_miner"] = {"record": pending.to_dict(), "landed": False}
+        self.assertEqual(self.mothership._open_standard_account_count(), 2)
+        self.assertEqual(self.mothership._promo_usage(), (1, frozenset({"coldkey_pending"})))
+        with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 2):
+            self.assertEqual(self._open(NEW),
+                             (False, "All 2 standard account slots are taken; try again once an account closes", None))
+        # Once the record is written the intent no longer counts on its own
+        self.account_client.set_standard_account("pending_burn_miner", pending)
+        self.assertEqual(self.mothership._open_standard_account_count(), 2)
+        self.assertEqual(self.mothership._promo_usage(), (1, frozenset({"coldkey_pending"})))
 
     def test_past_the_slot_cap_an_opening_is_refused_until_one_closes(self):
         for hotkey in ("first_open_miner", "second_open_miner"):
