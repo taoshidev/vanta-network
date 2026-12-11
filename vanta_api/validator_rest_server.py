@@ -388,6 +388,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/admin/account-size/<hotkey>", methods=["POST"])(self.set_account_size)
         self.app.route("/admin/drawdown-criteria", methods=["POST"])(self.update_drawdown_criteria)
         self.app.route("/admin/drawdown-stats/<hotkey>", methods=["POST"])(self.set_miner_drawdown_stats)
+        self.app.route("/admin/speed-bump/<hotkey>", methods=["POST"])(self.set_speed_bump)
 
         # Collateral endpoints
         self.app.route("/collateral/deposit", methods=["POST"])(self.deposit_collateral)
@@ -2646,6 +2647,48 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             }), 200
         except Exception as e:
             logger.error(f"Error setting account size for {hotkey}: {e}")
+            logger.error(traceback.format_exc())
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+
+    def set_speed_bump(self, hotkey: str):
+        """
+        Turn a miner's or entity subaccount's speed bump on or off. While it is on, every request the account sends is
+        held for the speed bump delay before it is processed. Requires tier 500 access, and is taken on the mothership
+        alone, which broadcasts it to the other validators. HL-linked subaccounts are refused.
+
+        Required JSON body:
+          on: bool -- true to turn it on, false to turn it off
+
+        Example:
+        curl -X POST http://localhost:48888/admin/speed-bump/<hotkey> \\
+          -H "Authorization: Bearer YOUR_API_KEY" \\
+          -H "Content-Type: application/json" \\
+          -d '{"on": true}'
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Speed bump endpoint requires tier 500 access'}), 403
+
+        data = request.get_json(silent=True)
+        on = data.get('on') if isinstance(data, dict) else None
+        if not isinstance(on, bool):
+            return jsonify({'error': 'on must be true or false'}), 400
+
+        try:
+            done, message, bump = self._miner_account_client.set_speed_bump(hotkey, on, "admin")
+            if not done:
+                return jsonify({'error': message}), 400
+            logger.info(f"Admin speed bump for {hotkey}: {message}")
+            return jsonify({
+                'status': 'success',
+                'message': message,
+                'hotkey': hotkey,
+                'speed_bump': bump.to_dict() if bump else None,
+            }), 200
+        except Exception as e:
+            logger.error(f"Error setting the speed bump of {hotkey}: {e}")
             logger.error(traceback.format_exc())
             return jsonify({'error': f'Internal server error: {str(e)}'}), 500
 

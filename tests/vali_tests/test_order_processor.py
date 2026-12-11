@@ -21,7 +21,7 @@ from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_config import ValiConfig
 from vali_objects.utils.order_processor import OrderProcessor, OrderProcessingResult
-from vali_objects.vali_config import TradePair
+from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.vali_dataclasses.order_signal import Signal
 
 
@@ -386,14 +386,16 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         result = self.flat_all("ALL", [self.BTC.trade_pair_id, self.ETH.trade_pair_id, self.SOL.trade_pair_id])
         self.assertEqual(result.execution_type, ExecutionType.FLAT_ALL)
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS,
+            received_ms=None, max_price_age_ms=None,
         )
         self.assert_brackets_cancelled_on(self.BTC, self.ETH, self.SOL)
 
     def test_close_specific_positions(self):
         self.flat_all("pos1,pos2", [self.ETH.trade_pair_id, self.SOL.trade_pair_id])
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=["pos1", "pos2"], close_all=False, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=["pos1", "pos2"], close_all=False, now_ms=self.DEFAULT_NOW_MS,
+            received_ms=None, max_price_age_ms=None,
         )
         self.assert_brackets_cancelled_on(self.ETH, self.SOL)
 
@@ -405,7 +407,8 @@ class TestProcessFlatAll(OrderProcessorTestBase):
     def test_empty_uuid_closes_none(self):
         self.flat_all("", [])
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=[], close_all=False, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=[], close_all=False, now_ms=self.DEFAULT_NOW_MS,
+            received_ms=None, max_price_age_ms=None,
         )
         self.limit_order_client.cancel_limit_order.assert_not_called()
 
@@ -423,7 +426,8 @@ class TestProcessFlatAll(OrderProcessorTestBase):
     def test_case_insensitive_all(self):
         self.flat_all("all", [self.BTC.trade_pair_id])
         self.market_order_client.close_positions.assert_called_once_with(
-            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS,
+            received_ms=None, max_price_age_ms=None,
         )
         self.assert_brackets_cancelled_on(self.BTC)
 
@@ -558,7 +562,7 @@ class TestProcessUnfilledOrder(OrderProcessorTestBase):
         self.assertEqual(order.src, OrderSource.LIMIT_UNFILLED)
         self.assertEqual(order.trade_pair, self.DEFAULT_TRADE_PAIR)
         self.limit_order_client.process_limit_order.assert_called_once_with(
-            self.DEFAULT_MINER_HOTKEY, order, is_edit=False
+            self.DEFAULT_MINER_HOTKEY, order, is_edit=False, max_price_age_ms=None
         )
 
     def test_limit_order_short_negates_leverage(self):
@@ -706,7 +710,7 @@ class TestProcessLimitEdit(OrderProcessorTestBase):
         self.assertEqual(order.limit_price, 51000.0)
         self.assertEqual(order.execution_type, ExecutionType.LIMIT)
         self.limit_order_client.process_limit_order.assert_called_once_with(
-            self.DEFAULT_MINER_HOTKEY, order, is_edit=True
+            self.DEFAULT_MINER_HOTKEY, order, is_edit=True, max_price_age_ms=None
         )
 
     def test_edit_rejects_already_filled_order(self):
@@ -854,6 +858,161 @@ class TestOrderProcessingResult(OrderProcessorTestBase):
         result = OrderProcessingResult(execution_type=ExecutionType.LIMIT)
         with self.assertRaises(Exception):
             result.success = False
+
+
+class TestReceivedMs(OrderProcessorTestBase):
+    """Every order a request creates records when the validator received that request, whenever it is processed."""
+    RECEIVED_MS = OrderProcessorTestBase.DEFAULT_NOW_MS - 3000
+
+    def _market_signal(self):
+        self.market_order_client.execute_order.return_value = (Mock(bracket_orders=None), Mock(is_closed_position=False))
+        return Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.MARKET,
+                      order_type=OrderType.LONG, leverage=1.0)
+
+    def test_received_ms_defaults_to_the_processing_time(self):
+        self.processor.process_vanta_signal(self.DEFAULT_MINER_HOTKEY, self._market_signal(), "uuid1", self.DEFAULT_NOW_MS)
+        self.assertEqual(self.market_order_client.execute_order.call_args.kwargs["received_ms"], self.DEFAULT_NOW_MS)
+
+    def test_market_order_passes_received_ms(self):
+        self.processor.process_vanta_signal(
+            self.DEFAULT_MINER_HOTKEY, self._market_signal(), "uuid1", self.DEFAULT_NOW_MS, received_ms=self.RECEIVED_MS
+        )
+        kwargs = self.market_order_client.execute_order.call_args.kwargs
+        self.assertEqual(kwargs["received_ms"], self.RECEIVED_MS)
+        self.assertEqual(kwargs["now_ms"], self.DEFAULT_NOW_MS)
+
+    def test_flat_all_passes_received_ms(self):
+        self.market_order_client.close_positions.return_value = []
+        self.processor.process_vanta_signal(
+            self.DEFAULT_MINER_HOTKEY, Signal(execution_type=ExecutionType.FLAT_ALL), "ALL", self.DEFAULT_NOW_MS,
+            received_ms=self.RECEIVED_MS,
+        )
+        self.market_order_client.close_positions.assert_called_once_with(
+            hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS,
+            received_ms=self.RECEIVED_MS, max_price_age_ms=None,
+        )
+
+    def test_unfilled_orders_record_received_ms(self):
+        signals = [
+            Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.LIMIT,
+                   order_type=OrderType.LONG, leverage=1.0, limit_price=50000.0),
+            Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.BRACKET, stop_loss=49000.0),
+            Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.STOP_LIMIT,
+                   order_type=OrderType.LONG, leverage=1.0, limit_price=50000.0,
+                   stop_price=51000.0, stop_condition=StopCondition.GTE),
+        ]
+        for signal in signals:
+            with self.subTest(execution_type=signal.execution_type):
+                result = self.processor.process_vanta_signal(
+                    self.DEFAULT_MINER_HOTKEY, signal, str(uuid.uuid4()), self.DEFAULT_NOW_MS,
+                    received_ms=self.RECEIVED_MS,
+                )
+                self.assertEqual(result.order.received_ms, self.RECEIVED_MS)
+                self.assertEqual(result.order.processed_ms, self.DEFAULT_NOW_MS)
+                sent = self.limit_order_client.process_limit_order.call_args.args[1]
+                self.assertEqual(sent.received_ms, self.RECEIVED_MS)
+
+    def test_edited_order_records_the_edit_request(self):
+        # The order being edited is from before received_ms existed
+        self.limit_order_client.get_limit_order_by_uuid.return_value = {
+            "order_uuid": "order1", "trade_pair_id": self.DEFAULT_TRADE_PAIR.trade_pair_id,
+            "execution_type": ExecutionType.LIMIT.value, "src": int(OrderSource.LIMIT_UNFILLED),
+            "order_type": "LONG", "leverage": 1.0, "limit_price": 50000.0,
+            "processed_ms": self.DEFAULT_NOW_MS - 60_000, "price": 0.0,
+        }
+        signal = Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.LIMIT_EDIT,
+                        order_type=OrderType.LONG, leverage=2.0, limit_price=51000.0)
+
+        result = self.processor.process_vanta_signal(
+            self.DEFAULT_MINER_HOTKEY, signal, "order1", self.DEFAULT_NOW_MS, received_ms=self.RECEIVED_MS
+        )
+
+        self.assertEqual(result.order.received_ms, self.RECEIVED_MS)
+        self.assertEqual(result.order.processed_ms, self.DEFAULT_NOW_MS)
+
+    def test_bulk_bracket_update_records_received_ms(self):
+        self.limit_order_client.get_limit_order_by_uuid.return_value = None
+        signal = Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.LIMIT_EDIT, leverage=1.0,
+                        bracket_orders=[{"order_uuid": "b1", "stop_loss": 49000.0},
+                                        {"order_uuid": "b2", "take_profit": 52000.0}])
+
+        self.processor.process_vanta_signal(
+            self.DEFAULT_MINER_HOTKEY, signal, "envelope-uuid", self.DEFAULT_NOW_MS, received_ms=self.RECEIVED_MS
+        )
+
+        sent = [c.args[1] for c in self.limit_order_client.process_limit_order.call_args_list]
+        self.assertEqual(len(sent), 2)
+        self.assertTrue(all(order.received_ms == self.RECEIVED_MS for order in sent))
+
+    def test_hyperliquid_order_has_no_received_ms(self):
+        from vali_objects.utils.limit_order.order_utils import OrderSize
+        self.market_order_client.execute_order.return_value = (Mock(), Mock())
+
+        self.processor.process_hyperliquid_order(
+            self.DEFAULT_MINER_HOTKEY, "uuid1", self.DEFAULT_TRADE_PAIR, OrderType.LONG,
+            OrderSize(leverage=1.0), fill_price=50000.0, is_taker=True, now_ms=self.DEFAULT_NOW_MS,
+        )
+
+        self.assertIsNone(self.market_order_client.execute_order.call_args.kwargs.get("received_ms"))
+
+
+class TestSpeedBumped(OrderProcessorTestBase):
+    """A request the account's speed bump held fills on no price older than the hold, and a market order is refused
+    whole when the brackets it attached no longer fit. Without the speed bump nothing changes."""
+    BRACKETS = [{"order_uuid": "b1", "stop_loss": 49000.0}]
+
+    def market(self, speed_bumped):
+        self.market_order_client.execute_order.return_value = (Mock(bracket_orders=None), Mock(is_closed_position=False))
+        signal = Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.MARKET,
+                        order_type=OrderType.LONG, leverage=1.0, bracket_orders=self.BRACKETS)
+        self.processor.process_vanta_signal(self.DEFAULT_MINER_HOTKEY, signal, "uuid1", self.DEFAULT_NOW_MS,
+                                            speed_bumped=speed_bumped)
+        return self.market_order_client.execute_order.call_args.kwargs
+
+    def test_a_held_market_order(self):
+        kwargs = self.market(speed_bumped=True)
+        self.assertEqual(kwargs["max_price_age_ms"], ValiConfig.SPEED_BUMP_MS)
+        self.assertEqual(kwargs["bracket_orders"], self.BRACKETS)
+
+    def test_a_market_order_not_held(self):
+        kwargs = self.market(speed_bumped=False)
+        self.assertIsNone(kwargs["max_price_age_ms"])
+        self.assertIsNone(kwargs["bracket_orders"])
+
+    def test_a_held_flat_all(self):
+        self.market_order_client.close_positions.return_value = []
+        self.processor.process_vanta_signal(self.DEFAULT_MINER_HOTKEY, Signal(execution_type=ExecutionType.FLAT_ALL),
+                                            "ALL", self.DEFAULT_NOW_MS, speed_bumped=True)
+        self.assertEqual(self.market_order_client.close_positions.call_args.kwargs["max_price_age_ms"],
+                         ValiConfig.SPEED_BUMP_MS)
+
+    def test_held_unfilled_orders_and_edits(self):
+        existing = {
+            "order_uuid": "order1", "trade_pair_id": self.DEFAULT_TRADE_PAIR.trade_pair_id,
+            "execution_type": ExecutionType.LIMIT.value, "src": int(OrderSource.LIMIT_UNFILLED),
+            "order_type": "LONG", "leverage": 1.0, "limit_price": 50000.0,
+            "processed_ms": self.DEFAULT_NOW_MS - 60_000, "price": 0.0,
+        }
+        requests = [
+            (Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.LIMIT,
+                    order_type=OrderType.LONG, leverage=1.0, limit_price=50000.0), None),
+            (Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.BRACKET, stop_loss=49000.0), None),
+            (Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.STOP_LIMIT,
+                    order_type=OrderType.LONG, leverage=1.0, limit_price=50000.0,
+                    stop_price=51000.0, stop_condition=StopCondition.GTE), None),
+            (Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.LIMIT_EDIT,
+                    order_type=OrderType.LONG, leverage=2.0, limit_price=51000.0), existing),
+            (Signal(trade_pair=self.DEFAULT_TRADE_PAIR, execution_type=ExecutionType.LIMIT_EDIT, leverage=1.0,
+                    bracket_orders=[{"order_uuid": "b1", "stop_loss": 49000.0}]), None),
+        ]
+        for signal, existing_order in requests:
+            with self.subTest(execution_type=signal.execution_type, editing=existing_order is not None):
+                self.limit_order_client.reset_mock()
+                self.limit_order_client.get_limit_order_by_uuid.return_value = existing_order
+                self.processor.process_vanta_signal(self.DEFAULT_MINER_HOTKEY, signal, "order1",
+                                                    self.DEFAULT_NOW_MS, speed_bumped=True)
+                self.assertEqual(self.limit_order_client.process_limit_order.call_args.kwargs["max_price_age_ms"],
+                                 ValiConfig.SPEED_BUMP_MS)
 
 
 if __name__ == '__main__':

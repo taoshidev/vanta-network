@@ -11,8 +11,9 @@ from shared_objects.log import logger
 logger.setLevel(logging.INFO)
 
 import template
-from time_util.time_util import timeme
+from time_util.time_util import TimeUtil, timeme
 from shared_objects.locks.subtensor_lock import get_subtensor_lock
+from vali_objects.vali_config import ValiConfig
 
 
 class HotkeyBoundAxon(bt.Axon):
@@ -41,9 +42,18 @@ class ValidatorBase:
         from entity_management.entity_client import EntityClient
         self._entity_client = EntityClient(running_unit_tests=False)
 
-        # Create own MinerAccountClient for receiving collateral updates
+        # Create own MinerAccountClient for receiving collateral updates. Where the axon is served (as below) it also
+        # keeps the accounts whose speed bump is on, refreshed every 5s and loaded before the axon starts, for
+        # receive_signal.
+        serves_axon = getattr(self.config, 'serve_axon', True) or getattr(self.config, 'orders_app', False)
         from vali_objects.miner_account.miner_account_client import MinerAccountClient
-        self._miner_account_client = MinerAccountClient(running_unit_tests=False)
+        self._miner_account_client = MinerAccountClient(
+            running_unit_tests=False, local_cache_refresh_period_ms=5000 if serves_axon else None)
+        if serves_axon:
+            try:
+                self._miner_account_client.refresh_local_cache()
+            except Exception as e:
+                logger.warning(f"[INIT] Could not load the speed bumps before serving the axon: {e}")
 
         # Create own ContractClient for receiving account openings
         from vali_objects.contract.contract_client import ContractClient
@@ -67,16 +77,41 @@ class ValidatorBase:
         my_subnet_uid = self.metagraph_client.get_hotkeys().index(self.wallet.hotkey.ss58_address)
         logger.info(f"Running validator on uid: {my_subnet_uid}")
 
-    def _receive_signal_sync(self, synapse: template.protocol.SendSignal) -> template.protocol.SendSignal:
+    def _receive_signal_sync(self, synapse: template.protocol.SendSignal, received_ms: int | None = None,
+                             speed_bumped: bool = False) -> template.protocol.SendSignal:
         """
         Abstract method - must be implemented by child class.
         Handles incoming trading signals from miners.
+        received_ms: when receive_signal took the request. speed_bumped: it held the request for the account's speed
+        bump, so the request is processed as if it arrived at the end of the hold.
         """
         raise NotImplementedError("Child class must implement _receive_signal_sync()")
 
     async def receive_signal(self, synapse: template.protocol.SendSignal) -> template.protocol.SendSignal:
+        # Taken here, before the request waits for a worker, so a busy pool does not make it late
+        received_ms = TimeUtil.now_in_millis()
+        speed_bumped = self._has_speed_bump(synapse)
+        if speed_bumped:
+            # Held on the event loop, not in the pool, so a held request takes no worker while it waits. Each is held
+            # until SPEED_BUMP_MS after it arrived, so the account's requests leave the hold in the order they came.
+            await asyncio.sleep(max(0, received_ms + ValiConfig.SPEED_BUMP_MS - TimeUtil.now_in_millis()) / 1000)
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._thread_pool, self._receive_signal_sync, synapse)
+        return await loop.run_in_executor(self._thread_pool, self._receive_signal_sync, synapse, received_ms,
+                                          speed_bumped)
+
+    def _has_speed_bump(self, synapse: template.protocol.SendSignal) -> bool:
+        """Whether the speed bump of the account sending the request is on: the subaccount's, for an entity's request
+        for one. Read from the local cache; if that fails, the request is not held."""
+        try:
+            hotkey = synapse.dendrite.hotkey if synapse.dendrite else None
+            if not hotkey:
+                return False
+            if synapse.subaccount_id is not None:
+                hotkey = f"{hotkey}_{synapse.subaccount_id}"
+            return self._miner_account_client.has_speed_bump_local_cache(hotkey)
+        except Exception as e:
+            logger.warning(f"Could not read the speed bump of a request; not holding it: {e}")
+            return False
 
     def _get_positions(self, synapse: template.protocol.GetPositions) -> template.protocol.GetPositions:
         """
@@ -112,6 +147,10 @@ class ValidatorBase:
     async def receive_size_locks(self, synapse: template.protocol.AccountSizeLocks) -> template.protocol.AccountSizeLocks:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread_pool, self._miner_account_client.receive_size_locks, synapse)
+
+    async def receive_speed_bumps(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._thread_pool, self._miner_account_client.receive_speed_bumps, synapse)
 
     @timeme
     def blacklist_fn(self, synapse, metagraph) -> Tuple[bool, str]:
@@ -306,6 +345,9 @@ class ValidatorBase:
         def asl_blacklist_fn(synapse: template.protocol.AccountSizeLocks) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
+        def sb_blacklist_fn(synapse: template.protocol.SpeedBumps) -> Tuple[bool, str]:
+            return self.broadcast_blacklist_fn(synapse)
+
         # The axon's verify needs a signature-less request refused (see verify_fn); attach checks each one is
         # typed as its synapse and returns None
         async def rs_verify_fn(synapse: template.protocol.SendSignal) -> None:
@@ -333,6 +375,9 @@ class ValidatorBase:
             await self.verify_fn(synapse)
 
         async def asl_verify_fn(synapse: template.protocol.AccountSizeLocks) -> None:
+            await self.verify_fn(synapse)
+
+        async def sb_verify_fn(synapse: template.protocol.SpeedBumps) -> None:
             await self.verify_fn(synapse)
 
         self.axon.attach(
@@ -379,6 +424,11 @@ class ValidatorBase:
             forward_fn=self.receive_size_locks,
             blacklist_fn=asl_blacklist_fn,
             verify_fn=asl_verify_fn
+        )
+        self.axon.attach(
+            forward_fn=self.receive_speed_bumps,
+            blacklist_fn=sb_blacklist_fn,
+            verify_fn=sb_verify_fn
         )
 
         # Serve passes the axon information to the network + netuid we are hosting on.

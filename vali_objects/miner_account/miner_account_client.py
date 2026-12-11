@@ -50,7 +50,8 @@ class MinerAccountClient(RPCClientBase):
         port: Optional[int] = None,
         connect_immediately: bool = False,
         connection_mode: RPCConnectionMode = RPCConnectionMode.RPC,
-        running_unit_tests: bool = False
+        running_unit_tests: bool = False,
+        local_cache_refresh_period_ms: Optional[int] = None,
     ):
         """
         Initialize MinerAccountClient.
@@ -60,6 +61,8 @@ class MinerAccountClient(RPCClientBase):
             connect_immediately: If True, connect in __init__. If False, connect lazily.
             connection_mode: RPC or LOCAL mode
             running_unit_tests: If True, running in test mode
+            local_cache_refresh_period_ms: If not None, keep the accounts whose speed bump is on in a local cache
+                refreshed at this period (has_speed_bump_local_cache)
         """
         self.running_unit_tests = running_unit_tests
 
@@ -69,7 +72,8 @@ class MinerAccountClient(RPCClientBase):
             max_retries=5,
             retry_delay_s=1.0,
             connection_mode=connection_mode,
-            connect_immediately=connect_immediately
+            connect_immediately=connect_immediately,
+            local_cache_refresh_period_ms=local_cache_refresh_period_ms,
         )
 
     # ==================== Account Size Methods ====================
@@ -288,6 +292,43 @@ class MinerAccountClient(RPCClientBase):
     def receive_size_locks(self, synapse: template.protocol.AccountSizeLocks) -> template.protocol.AccountSizeLocks:
         """Receive an AccountSizeLocks synapse (for axon attachment)."""
         return self._server.receive_size_locks_rpc(synapse)
+
+    def set_speed_bump(self, hotkey: str, on: bool, source: str) -> tuple:
+        """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record
+        held), the record a SpeedBump or None."""
+        return self._server.set_speed_bump(hotkey, on, source)
+
+    def receive_speed_bumps(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
+        """Receive a SpeedBumps synapse (for axon attachment)."""
+        return self._server.receive_speed_bumps_rpc(synapse)
+
+    def get_speed_bumped_hotkeys(self) -> List[str]:
+        """The accounts whose speed bump is on."""
+        return self._server.get_speed_bumped_hotkeys()
+
+    def populate_cache(self) -> Dict[str, bool]:
+        """The local cache: True for each account whose speed bump is on."""
+        return {hotkey: True for hotkey in self.get_speed_bumped_hotkeys()}
+
+    def refresh_local_cache(self) -> None:
+        """Refresh the local cache now rather than at the next period."""
+        new_cache = self.populate_cache()
+        with self._local_cache_lock:
+            self._local_cache = new_cache
+
+    def has_speed_bump_local_cache(self, hotkey: str) -> bool:
+        """Whether the account's speed bump is on, from the local cache, without an RPC: False until it is filled."""
+        return bool(self.get_from_local_cache(hotkey, False))
+
+    def record_markout_fill(self, hotkey: str, trade_pair, fill_ms: int, side: int, ref_mid: float,
+                            notional: float) -> None:
+        """Hand a trader's fill to the markout score, which the mothership alone keeps: side 1 bought, -1 sold;
+        ref_mid the mid of the quote it was priced on; notional in USD."""
+        self._server.record_markout_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
+
+    def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
+        """Hand the IP a request of the account came from to the markout alerts, which the mothership alone sends."""
+        self._server.note_request_ip(hotkey, ip, now_ms)
 
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""

@@ -120,17 +120,18 @@ class LimitOrderServer(RPCServerBase):
         """Add service-specific health check details."""
         return self._manager.health_check_rpc()
 
-    def process_limit_order_rpc(self, miner_hotkey, order, is_edit=False):
+    def process_limit_order_rpc(self, miner_hotkey, order, is_edit=False, max_price_age_ms=None):
         """
         RPC method to process a limit order or bracket order.
         Args:
             miner_hotkey: The miner's hotkey
             order: Order object (pickled automatically by RPC)
             is_edit: If True, this is an edit operation (replaces existing order)
+            max_price_age_ms: see LimitOrderManager.process_limit_order
         Returns:
             dict with status and order_uuid
         """
-        return self._manager.process_limit_order(miner_hotkey, order, is_edit)
+        return self._manager.process_limit_order(miner_hotkey, order, is_edit, max_price_age_ms=max_price_age_ms)
 
     def cancel_limit_order_rpc(self, miner_hotkey, trade_pair_id, order_uuid, now_ms, execution_type=None, order_src=None):
         """
@@ -400,9 +401,9 @@ class LimitOrderServer(RPCServerBase):
 # ==================== Forward-Compatible Aliases (without _rpc suffix) ====================
     # These allow direct use of the server in tests without RPC
 
-    def process_limit_order(self, miner_hotkey, order, is_edit=False):
+    def process_limit_order(self, miner_hotkey, order, is_edit=False, max_price_age_ms=None):
         """Process a limit order (direct call for tests)."""
-        return self._manager.process_limit_order(miner_hotkey, order, is_edit)
+        return self._manager.process_limit_order(miner_hotkey, order, is_edit, max_price_age_ms=max_price_age_ms)
 
     def cancel_limit_order(self, miner_hotkey, trade_pair_id, order_uuid, now_ms, execution_type=None, order_src=None):
         """Cancel limit order(s) (direct call for tests)."""

@@ -23,6 +23,9 @@ class Order(Signal):
     quote_usd_rate: float = 0.0 # Conversion rate from quote currency to USD
     usd_base_rate: float = 0.0  # Conversion rate from usd to base currency
     processed_ms: int
+    # When the validator received the request that created this order. processed_ms can move away from it (a limit
+    # order filled on arrival takes its quote's time); None for orders no request created and orders from before.
+    received_ms: OptionalType[int] = None
     order_uuid: str
     price_sources: list = []
     src: int = OrderSource.ORGANIC
@@ -210,6 +213,7 @@ class Order(Signal):
             'quote_usd_rate': self.quote_usd_rate,
             'usd_base_rate': self.usd_base_rate,
             'processed_ms': self.processed_ms,
+            'received_ms': self.received_ms,
             'price_sources': self.price_sources,
             'order_uuid': self.order_uuid,
             'src': self.src,

@@ -12,17 +12,22 @@ This module contains ALL account size functionality, previously split across
 ValidatorContractManager. The contract manager now delegates to this module.
 """
 import threading
+import time
 from dataclasses import dataclass, field, replace
 from datetime import timezone, datetime, timedelta
-from typing import Dict, Optional, List, Any
+from typing import Dict, Optional, List, Any, Tuple
 
 import template.protocol
-from entity_management.entity_utils import is_synthetic_hotkey
+from entity_management.entity_utils import is_synthetic_hotkey, parse_synthetic_hotkey
 from time_util.time_util import TimeUtil
 from vali_objects.vali_config import TradePairCategory, ValiConfig, RPCConnectionMode
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
 from vali_objects.miner_account.account_snapshot import AccountSnapshot
+from vali_objects.miner_account.markout import (MARKOUT_ALERT_NAMES, MARKOUT_ALERT_RETRIES, MARKOUT_ALERT_RETRY_S,
+                                                MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS, MID_LOOKBACKS_MS,
+                                                MarkoutTracker, last_mid)
+from vali_objects.miner_account.speed_bump import SpeedBump
 from vali_objects.miner_account.standard_miner import StandardMinerAccount
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
@@ -96,6 +101,7 @@ class MinerAccount:
     standard_account: Optional[StandardMinerAccount] = None
     size_lock: Optional[AccountSizeLock] = None  # a miner on the existing rules, from the lock start on
     peak_leverage_use: float = 0.0  # the highest leverage_use() after a fill or a fee since the account was last reset
+    speed_bump: Optional[SpeedBump] = None  # while on, every request is held before it is processed; None = never set
 
     def __post_init__(self):
         """Initialize collateral_records to empty list if None."""
@@ -111,6 +117,10 @@ class MinerAccount:
     def equity(self) -> float:
         """Current equity = balance + unrealized_pnl"""
         return self.balance + self.unrealized_pnl
+
+    @property
+    def speed_bump_on(self) -> bool:
+        return self.speed_bump is not None and self.speed_bump.on
 
     @property
     def is_hl_linked(self) -> bool:
@@ -294,6 +304,7 @@ class MinerAccount:
             'daily_open_snapshot': self.daily_open_snapshot.to_dict() if self.daily_open_snapshot else None,
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
+            'speed_bump': self.speed_bump.to_dict() if self.speed_bump else None,
         }
 
         if include_collateral_records:
@@ -319,6 +330,7 @@ class MinerAccount:
             'leverage_tier': self.leverage_tier,
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
+            'speed_bump': self.speed_bump_on,
             **self.leverage_limits(),
         }
 
@@ -411,6 +423,14 @@ class MinerAccountManager(ValidatorBroadcastBase):
         self.REGISTERED_AFTER_CUTOFF_FILE = ValiBkpUtils.get_registered_after_cutoff_file_location(
             running_unit_tests=running_unit_tests
         )
+        self.MARKOUT_SCORES_FILE = ValiBkpUtils.get_markout_scores_file_location(running_unit_tests=running_unit_tests)
+        self.MARKOUT_LOG_DIR = ValiBkpUtils.get_markout_log_dir(running_unit_tests=running_unit_tests)
+
+        # The markout score (latency arbitrage), kept on the mothership alone between start_markouts and stop_markouts
+        self._markouts: Optional[MarkoutTracker] = None
+        self._markouts_stop: Optional[threading.Event] = None  # stops the scoring thread
+        self._markout_slack = None  # where its alerts go
+        self._live_price_client = None  # for the mid at a fill's horizon, made when first needed
 
         # Load from disk
         self._load_accounts_from_disk()
@@ -537,6 +557,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     daily_open_snapshot_raw = last_record.get("daily_open_snapshot")
                     standard_account_raw = last_record.get("standard_account")
                     size_lock_raw = last_record.get("size_lock")
+                    speed_bump_raw = last_record.get("speed_bump")
                 else:
                     total_realized_pnl = None
                     capital_used = None
@@ -554,6 +575,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     daily_open_snapshot_raw = None
                     standard_account_raw = None
                     size_lock_raw = None
+                    speed_bump_raw = None
 
                 # Deserialize capital_used_by_class: string keys → TradePairCategory enum.
                 # Missing field (older checkpoint) → empty dict; will be lazy-backfilled by
@@ -629,6 +651,13 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     except Exception as e:
                         logger.error(f"Unreadable account size lock for {hotkey}, loading the account without it: {e}")
 
+                speed_bump = None
+                if speed_bump_raw:
+                    try:
+                        speed_bump = SpeedBump.from_dict(speed_bump_raw)
+                    except Exception as e:
+                        logger.error(f"Unreadable speed bump for {hotkey}, loading the account without it: {e}")
+
                 parsed_accounts[hotkey] = MinerAccount(
                     miner_hotkey=hotkey,
                     total_realized_pnl=total_realized_pnl if total_realized_pnl is not None else 0.0,
@@ -649,6 +678,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     daily_open_snapshot=daily_open_snapshot,
                     standard_account=standard_account,
                     size_lock=size_lock,
+                    speed_bump=speed_bump,
                 )
 
             except Exception as e:
@@ -674,6 +704,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 parsed_accounts = self._parse_accounts_dict(account_sizes_data, asset_data)
                 self._keep_standard_accounts_ahead_of(parsed_accounts)
                 self._keep_account_size_locks_of(parsed_accounts)
+                self._keep_speed_bumps_of(parsed_accounts)
                 self.accounts.clear()
                 self.accounts.update(parsed_accounts)
 
@@ -708,6 +739,14 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 continue
             if account.size_lock is None or (local.size_lock.is_closed and not account.size_lock.is_closed):
                 account.size_lock = local.size_lock
+
+    def _keep_speed_bumps_of(self, incoming: Dict[str, MinerAccount]) -> None:
+        """A synced snapshot may predate a speed bump change seen here: the later change is kept. Caller holds
+        _accounts_lock."""
+        for hotkey, local in self.accounts.items():
+            account = incoming.get(hotkey)
+            if local.speed_bump is not None and account is not None and local.speed_bump.supersedes(account.speed_bump):
+                account.speed_bump = local.speed_bump
 
     # ==================== Account Size Methods ====================
 
@@ -891,6 +930,290 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
         return self._handle_incoming_broadcast(synapse_data=locks_data, sender_hotkey=sender_hotkey,
                                                broadcast_name="AccountSizeLocks", update_callback=adopt)
+
+    # ==================== Speed Bump ====================
+
+    def set_speed_bump(self, hotkey: str, on: bool, source: str, now_ms: Optional[int] = None,
+                       refuse_if_off_after_ms: Optional[int] = None) -> Tuple[bool, str, Optional[SpeedBump]]:
+        """Turn a miner's or subaccount's speed bump on or off, as the mothership alone does (the others take its
+        broadcast). Returns whether it is now as asked, a message, and the record held. An admin asking for the state
+        held sends the record again, for a validator that missed it, and changes nothing. An HL-linked subaccount is
+        refused: its orders are never held. So is an entity hotkey: each of its requests is held by the speed bump of
+        the subaccount it is for, so its own would hold nothing. refuse_if_off_after_ms is the markout score's: it counts fills from then,
+        so a speed bump turned off after then is one an admin turned off since, which the score must restart for."""
+        now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
+        if not self.is_mothership:
+            return False, "Speed bumps are set on the mothership", None
+        with self._accounts_lock:
+            account = self.accounts.get(hotkey)
+            if account is None:
+                return False, f"No account for {hotkey}", None
+            if account.is_hl_linked:
+                return False, f"{hotkey} is HL-linked and never gets a speed bump", account.speed_bump
+            if account.miner_bucket == MinerBucket.ENTITY:
+                return False, (f"{hotkey} is an entity hotkey: set the speed bump of its subaccounts "
+                               f"({hotkey}_<subaccount_id>) instead"), account.speed_bump
+            held = account.speed_bump
+            state = "on" if on else "off"
+            if account.speed_bump_on == on:
+                if source != "admin" or held is None:
+                    return True, f"The speed bump of {hotkey} is already {state}", held
+                # A validator that was restarting or not yet updated when it changed takes it now
+                bump, message = held, f"The speed bump of {hotkey} is already {state}; sent it to the validators again"
+            elif (on and held is not None and refuse_if_off_after_ms is not None
+                    and held.changed_ms > refuse_if_off_after_ms):
+                return False, f"The speed bump of {hotkey} was turned off after the fills asking to turn it on", held
+            else:
+                # A change always lands after the one held, so every validator takes it
+                bump = SpeedBump(on, max(now_ms, held.changed_ms + 1) if held else now_ms, source)
+                account.speed_bump = bump
+                self._save_accounts_to_disk()
+                message = f"Turned the speed bump of {hotkey} {state}"
+        logger.info(f"{message} ({source})")
+        self._broadcast_speed_bumps({hotkey: bump})
+        return True, message, bump
+
+    def _broadcast_speed_bumps(self, bumps: Dict[str, SpeedBump]) -> None:
+        def create_synapse():
+            return template.protocol.SpeedBumps(speed_bumps={hotkey: bump.to_dict() for hotkey, bump in bumps.items()})
+
+        self._broadcast_to_validators(synapse_factory=create_synapse, broadcast_name="SpeedBumps",
+                                      context={"hotkeys": list(bumps)})
+
+    def receive_speed_bumps_update(self, bumps_data: dict, sender_hotkey: str = None) -> bool:
+        """Take each speed bump the mothership sent unless a later one is held, so every validator holds the same
+        accounts' requests."""
+        def adopt(data: dict):
+            bumps = {hotkey: SpeedBump.from_dict(fields) for hotkey, fields in data.items()}
+            if not bumps:
+                raise ValueError(f"Invalid speed bump data: {data}")
+            with self._accounts_lock:
+                for hotkey, bump in bumps.items():
+                    account = self.get_or_create(hotkey)
+                    if bump.supersedes(account.speed_bump):
+                        account.speed_bump = bump
+                self._save_accounts_to_disk()
+
+        return self._handle_incoming_broadcast(synapse_data=bumps_data, sender_hotkey=sender_hotkey,
+                                               broadcast_name="SpeedBumps", update_callback=adopt)
+
+    def get_speed_bumped_hotkeys(self) -> List[str]:
+        """The accounts whose speed bump is on, whose requests the validator holds (ValiConfig.SPEED_BUMP_MS)."""
+        with self._accounts_lock:
+            return [hotkey for hotkey, account in self.accounts.items() if account.speed_bump_on]
+
+    # ==================== Markout Score ====================
+
+    def start_markouts(self, mid_at=None, slack_notifier=None) -> bool:
+        """On the mothership, start keeping the markout score from the one saved, scoring fills on a thread of its
+        own (none in unit tests, which call process_markouts). The other validators keep none and take the
+        mothership's speed bumps. mid_at(trade pair, ms) gives our mid at a time; by default the live feeds'.
+        slack_notifier takes the alerts. Returns whether it started."""
+        if not self.is_mothership or self._markouts is not None:
+            return False
+        tracker = MarkoutTracker(mid_at or self._live_mid_at, log_dir=self.MARKOUT_LOG_DIR)
+        try:
+            tracker.load(ValiUtils.get_vali_json_file_dict(self.MARKOUT_SCORES_FILE))
+        except Exception as e:
+            logger.error(f"[MARKOUT] Unreadable markout scores, starting from none: {e}")
+        self._markout_slack = slack_notifier
+        self._markouts = tracker
+        if not self.running_unit_tests:
+            self._markouts_stop = threading.Event()
+            threading.Thread(target=self._markout_loop, args=(tracker, self._markouts_stop), daemon=True,
+                             name="MarkoutScore").start()
+        logger.info("[MARKOUT] Keeping the markout score")
+        return True
+
+    def stop_markouts(self, now_ms: Optional[int] = None) -> None:
+        """Stop keeping the markout score, saving it first; start_markouts takes it up again."""
+        tracker, self._markouts = self._markouts, None
+        if tracker is None:
+            return
+        if self._markouts_stop is not None:
+            self._markouts_stop.set()
+        try:
+            self._save_markouts(tracker, TimeUtil.now_in_millis() if now_ms is None else now_ms)
+        except Exception as e:
+            logger.error(f"[MARKOUT] Could not save the markout scores: {e}")
+
+    def record_markout_fill(self, hotkey: str, trade_pair, fill_ms: int, side: int, ref_mid: float,
+                            notional: float) -> None:
+        """Take a trader's fill for the markout score: side 1 bought, -1 sold; ref_mid the mid of the quote it was
+        priced on; notional in USD. Dropped where no score is kept (not the mothership) and for an HL-linked
+        subaccount, which is never scored."""
+        tracker = self._markouts
+        if tracker is None:
+            return
+        account = self.accounts.get(hotkey)
+        if account is not None and account.is_hl_linked:
+            return
+        tracker.record_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
+
+    def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
+        """Note the IP a request of the account came from, for the markout alerts. Kept where the score is (the
+        mothership), and never broadcast or put in the checkpoint. Not for a hotkey with no account (one sent for a
+        subaccount never created, whose order is refused), so requests cannot grow the IPs kept without end."""
+        tracker = self._markouts
+        if tracker is None or not ip or hotkey not in self.accounts:
+            return
+        tracker.note_request_ip(hotkey, ip, TimeUtil.now_in_millis() if now_ms is None else now_ms)
+
+    def process_markouts(self, now_ms: Optional[int] = None,
+                         tracker: Optional[MarkoutTracker] = None) -> List[str]:
+        """Score the fills whose horizon has passed, and turn on the speed bump of every account whose score over
+        either window has reached MARKOUT_SPEED_BUMP_Z, telling Slack; Slack also hears of every account whose score
+        reaches MARKOUT_ALERT_Z. Returns the hotkeys turned on. tracker: the one to score, by default the one kept;
+        the scoring thread passes its own, so that after a stop and a start it never scores the next one."""
+        tracker = self._markouts if tracker is None else tracker
+        if tracker is None:
+            return []
+        now_ms = TimeUtil.now_in_millis() if now_ms is None else now_ms
+        turned_on = []
+        for hotkey in tracker.process_due(now_ms, self._speed_bump_off_ms):
+            account = self.accounts.get(hotkey)
+            if account is None or account.speed_bump_on or account.is_hl_linked:
+                continue
+            score = tracker.highest_score(hotkey, now_ms)
+            reached = tracker.reached_alert(hotkey, score.z)
+            if score.z < ValiConfig.MARKOUT_SPEED_BUMP_Z:
+                if reached:
+                    logger.warning(f"[MARKOUT] {hotkey} scored {score.z:.2f} over {score.clusters} merged fills in "
+                                   f"{score.window_ms // ValiConfig.DAILY_MS} days")
+                    self._alert_markout(tracker, hotkey, account, now_ms, speed_bump_on=False)
+                continue
+            # An admin may have turned it off while this pass fetched its mids: the score restarts first
+            done, message, _ = self.set_speed_bump(hotkey, True, "markout", now_ms=now_ms,
+                                                   refuse_if_off_after_ms=tracker.reset_ms_of(hotkey))
+            logger.warning(f"[MARKOUT] {hotkey} scored {score.z:.2f} over {score.clusters} merged fills in "
+                           f"{score.window_ms // ValiConfig.DAILY_MS} days (markouts ${score.markout_usd:,.0f} on "
+                           f"${score.notional_usd:,.0f}): {message}")
+            if done:
+                turned_on.append(hotkey)
+                self._alert_markout(tracker, hotkey, account, now_ms, speed_bump_on=True)
+        return turned_on
+
+    def _alert_markout(self, tracker: MarkoutTracker, hotkey: str, account: MinerAccount, now_ms: int,
+                       speed_bump_on: bool) -> None:
+        """Tell Slack (the main channel) that the account's markout score reached MARKOUT_ALERT_Z, or turned its
+        speed bump on."""
+        notifier = self._markout_slack
+        if notifier is None or not getattr(notifier, "enabled", True):  # no webhook: nothing would be sent
+            return
+
+        def send():
+            # A send that failed (the webhook timed out or refused it) is tried again, so that the alert is not lost
+            error = None
+            for attempt in range(1 + MARKOUT_ALERT_RETRIES):
+                if attempt:
+                    time.sleep(MARKOUT_ALERT_RETRY_S)
+                try:
+                    text = self._markout_alert_text(tracker, hotkey, account, now_ms, speed_bump_on)
+                    if notifier.send_message(text, level="info", bypass_cooldown=True):
+                        return
+                    error = "Slack did not take it"
+                except Exception as e:
+                    error = e
+            logger.error(f"[MARKOUT] Could not send the Slack alert for {hotkey} in {1 + MARKOUT_ALERT_RETRIES} "
+                         f"tries: {error}")
+
+        if self.running_unit_tests:
+            send()
+        else:
+            # Off the scoring thread, which a stalled metagraph read or webhook must not hold up: past a few minutes
+            # the quotes its fills are marked to are gone
+            threading.Thread(target=send, daemon=True, name="MarkoutAlert").start()
+
+    def _markout_alert_text(self, tracker: MarkoutTracker, hotkey: str, account: MinerAccount, now_ms: int,
+                            speed_bump_on: bool) -> str:
+        """Who the account is, its score over each window, and the other accounts on its IPs and its coldkey."""
+        entity = parse_synthetic_hotkey(hotkey)[0] if is_synthetic_hotkey(hotkey) else None
+        if entity is not None:
+            kind = f"subaccount of entity {entity}"
+        elif account.standard_account is not None:
+            kind = "standard miner"
+        else:
+            kind = "miner"
+        bucket = account.miner_bucket.value if account.miner_bucket else "no bucket"
+        lines = [
+            f"Speed bump turned on: markout score reached {ValiConfig.MARKOUT_SPEED_BUMP_Z:g}" if speed_bump_on
+            else f"Markout score reached {ValiConfig.MARKOUT_ALERT_Z:g}",
+            f"Account: {hotkey} ({kind}, {bucket})",
+        ]
+        lines.append("Score: " + ", ".join(f"{tracker.score(hotkey, now_ms, window_ms).z:.2f} over "
+                                           f"{window_ms // ValiConfig.DAILY_MS} days"
+                                           for window_ms in ValiConfig.MARKOUT_WINDOWS_MS))
+
+        shared = tracker.shared_ips(hotkey, now_ms - max(ValiConfig.MARKOUT_WINDOWS_MS))
+        if not shared:
+            lines.append("No IP noted for this account")
+        for ip, others in sorted(shared.items()):
+            # An entity's subaccounts all send from its own server: counted, not named
+            siblings = [other for other in others
+                        if entity is not None and is_synthetic_hotkey(other)
+                        and parse_synthetic_hotkey(other)[0] == entity]
+            named = [other for other in others if other not in siblings]
+            text = ", ".join(named[:MARKOUT_ALERT_NAMES]) if named else "none"
+            if len(named) > MARKOUT_ALERT_NAMES:
+                text += f" and {len(named) - MARKOUT_ALERT_NAMES} more"
+            if siblings:
+                text += f"; plus {len(siblings)} subaccounts of the same entity"
+            lines.append(f"Other accounts from IP {ip}: {text}")
+
+        owner = entity or hotkey  # a subaccount's coldkey is its entity's
+        whose = "the entity's coldkey" if entity is not None else "the same coldkey"
+        try:
+            neurons = [neuron for neuron in self._metagraph_client.get_neurons() or [] if neuron is not None]
+            coldkey = next((neuron.coldkey for neuron in neurons if neuron.hotkey == owner), None)
+            if coldkey is None:
+                lines.append(f"Coldkey unknown: {owner} is not registered on the subnet")
+            else:
+                same = [neuron.hotkey for neuron in neurons if neuron.coldkey == coldkey and neuron.hotkey != owner]
+                lines.append(f"Other hotkeys under {whose} ({coldkey}): {', '.join(same) if same else 'none'}")
+        except Exception as e:
+            lines.append(f"Could not read the coldkey from the metagraph: {e}")
+        return "\n".join(lines)
+
+    def _speed_bump_off_ms(self, hotkey: str) -> Optional[int]:
+        """When the account's speed bump was turned off, if it is off (only an admin turns one off): its markout
+        score restarts from then."""
+        account = self.accounts.get(hotkey)
+        bump = account.speed_bump if account is not None else None
+        return bump.changed_ms if bump is not None and not bump.on else None
+
+    def _live_mid_at(self, trade_pair, at_ms: int) -> Optional[float]:
+        """Our own mid at at_ms: the last quote at or before it in the live feeds."""
+        if self._live_price_client is None:
+            from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
+            self._live_price_client = LivePriceFetcherClient(connection_mode=self.connection_mode,
+                                                             running_unit_tests=self.running_unit_tests)
+        for lookback_ms in MID_LOOKBACKS_MS:
+            sources = self._live_price_client.get_ws_price_sources_in_window(trade_pair, at_ms - lookback_ms, at_ms)
+            mid = last_mid(sources, at_ms)
+            if mid is not None:
+                return mid
+        return None
+
+    def _markout_loop(self, tracker: MarkoutTracker, stop: threading.Event) -> None:
+        last_save_ms = 0
+        while not stop.wait(MARKOUT_INTERVAL_S):
+            try:
+                self.process_markouts(tracker=tracker)
+                now_ms = TimeUtil.now_in_millis()
+                if now_ms - last_save_ms >= MARKOUT_SAVE_INTERVAL_MS:
+                    last_save_ms = now_ms
+                    self._save_markouts(tracker, now_ms)
+            except Exception as e:
+                logger.error(f"[MARKOUT] Scoring or saving failed: {e}")
+
+    def _save_markouts(self, tracker: MarkoutTracker, now_ms: int) -> None:
+        data = tracker.snapshot_if_changed(now_ms)
+        if data is not None:
+            try:
+                ValiBkpUtils.write_file(self.MARKOUT_SCORES_FILE, data)
+            except Exception:
+                tracker.mark_unsaved()  # so that the next save writes it
+                raise
 
     def _collateral_size(self, account: MinerAccount, timestamp_ms: Optional[int]) -> float:
         # The minimum collateral rule never binds a standard miner, which posts no minimum: it reads as meeting it

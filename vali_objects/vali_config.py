@@ -346,6 +346,23 @@ class ValiConfig:
     MAX_TOTAL_DRAWDOWN_V2 = 0.95
     MAX_ORDERS_PER_POSITION = 1000 # High value that realistically should never be reached
     ORDER_COOLDOWN_MS = 15000  # 15 seconds
+    # Markout score (latency arbitrage): each fill a trader's request makes is marked to our own mid MARKOUT_HORIZON_MS
+    # after it, an account's fills at most MARKOUT_MERGE_MS apart counting as one. Its score is Z = sum / sqrt(sum of
+    # squares) of these markouts over each of MARKOUT_WINDOWS_MS, and when either reaches MARKOUT_SPEED_BUMP_Z the
+    # mothership turns its speed bump on. The longer window catches an account that trades too rarely to reach it in
+    # the shorter. Slack hears of each speed bump it turns on, and of each account whose score reaches
+    # MARKOUT_ALERT_Z, once until it falls back below it.
+    MARKOUT_HORIZON_MS = 3000
+    MARKOUT_MERGE_MS = 3000
+    MARKOUT_WINDOWS_MS = (7 * DAILY_MS, 30 * DAILY_MS)
+    MARKOUT_SPEED_BUMP_Z = 5.0
+    MARKOUT_ALERT_Z = 3.0
+    MARKOUT_MAX_MOVE = 0.02  # a fill whose mid moved more than this over the horizon is left out as bad data
+    # Every request from an account whose speed bump is on is processed SPEED_BUMP_MS after it arrived, as if it
+    # arrived then. A fill at that time takes no websocket price older than SPEED_BUMP_MS: it takes the REST prices
+    # instead (one without a bid and ask with the spread of the newest quote), and a market order is refused if there
+    # are none.
+    SPEED_BUMP_MS = 3000
     # Cross-process order/sync coordination (spec R2.4): an in-flight order registration on
     # CommonDataServer older than this is treated as abandoned (the producer — e.g. vanta-orders —
     # crashed mid-order) and reaped, so it can't block position sync forever. Must comfortably

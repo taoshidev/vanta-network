@@ -40,6 +40,10 @@ class MarketOrderClient(RPCClientBase):
         is_hl_taker: bool | None = None,
         now_ms: int | None = None,
         enforce_cooldown: bool = True,
+        received_ms: int | None = None,
+        max_price_age_ms: int | None = None,
+        bracket_orders: list[dict] | None = None,
+        score_markout: bool = True,
     ):
         return self._server.execute_order_rpc(
             hotkey=hotkey,
@@ -57,10 +61,15 @@ class MarketOrderClient(RPCClientBase):
             is_hl_taker=is_hl_taker,
             now_ms=now_ms,
             enforce_cooldown=enforce_cooldown,
+            received_ms=received_ms,
+            max_price_age_ms=max_price_age_ms,
+            bracket_orders=bracket_orders,
+            score_markout=score_markout,
         )
 
     def close_positions(self, hotkey: str, position_uuids: list[str] | None = None, close_all: bool = False,
-                        now_ms: int | None = None) -> list[str]:
+                        now_ms: int | None = None, received_ms: int | None = None,
+                        max_price_age_ms: int | None = None) -> list[str]:
         """
         Close every open position of the hotkey (close_all) or the ones named in position_uuids.
 
@@ -75,6 +84,8 @@ class MarketOrderClient(RPCClientBase):
             position_uuids=position_uuids,
             close_all=close_all,
             now_ms=now_ms,
+            received_ms=received_ms,
+            max_price_age_ms=max_price_age_ms,
         )
 
     def clear_order_cooldown_cache(self):

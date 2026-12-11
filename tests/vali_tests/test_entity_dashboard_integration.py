@@ -308,6 +308,16 @@ class TestEntityDashboardIntegration(TestBase):
         # Should be None for non-eliminated miner
         self.assertIsNone(dashboard['elimination'])
 
+    def test_dashboard_shows_only_whether_the_speed_bump_is_on(self):
+        self.orchestrator.get_client('miner_account').sync_miner_account_sizes_data({self.synthetic_hotkey: [{
+            'account_size': 200000.0, 'account_size_theta': 200000.0, 'update_time_ms': self.START_TIME,
+            'speed_bump': {'on': True, 'changed_ms': self.START_TIME, 'source': 'markout'},
+        }]})
+
+        dashboard = self.entity_client.get_subaccount_dashboard_data(self.synthetic_hotkey)
+
+        self.assertIs(dashboard['account_size_data']['speed_bump'], True)
+
     def test_dashboard_data_eliminated_subaccount(self):
         """Test dashboard data for an eliminated subaccount."""
         # Setup: Create data then eliminate

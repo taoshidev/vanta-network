@@ -617,11 +617,22 @@ class Validator(ValidatorBase):
         return False, miner_hotkey
 
 
+    def _note_request_ip(self, hotkey: str, synapse) -> None:
+        """Hand the IP an order request came from to the markout alerts, which the mothership alone sends."""
+        ip = getattr(synapse.dendrite, 'ip', None)
+        if not ip:
+            return
+        try:
+            self.miner_account_client.note_request_ip(hotkey, ip)
+        except Exception as e:
+            logger.warning(f"Could not note the request IP of {hotkey}: {e}")
+
     # This is the core validator function to receive a signal
-    def _receive_signal_sync(self, synapse: template.protocol.SendSignal,
-                       ) -> template.protocol.SendSignal:
+    def _receive_signal_sync(self, synapse: template.protocol.SendSignal, received_ms: int | None = None,
+                             speed_bumped: bool = False) -> template.protocol.SendSignal:
         # pull miner hotkey to reference in various activities
         now_ms = TimeUtil.now_in_millis()
+        received_ms = now_ms if received_ms is None else received_ms
         order = None
         miner_hotkey = synapse.dendrite.hotkey
         subaccount_id = synapse.subaccount_id
@@ -654,10 +665,16 @@ class Validator(ValidatorBase):
             miner_hotkey = synthetic_hotkey  # Use synthetic hotkey for all downstream ops
 
         logger.info(f"received signal [{str(order_uuid)[:256]}] [{str(signal_dict)[:2000]}] from miner_hotkey [{miner_hotkey}] using repo version [{str(miner_repo_version)[:64]}].")
+        if speed_bumped:
+            logger.info(f"[SPEED_BUMP] [{str(order_uuid)[:256]}] of {miner_hotkey} processed {now_ms - received_ms}ms after it arrived")
 
         if self.should_reject_synapse(miner_hotkey, synapse, SynapseMethod.SIGNAL):
             logger.info(f"Order rejected for {miner_hotkey}: {synapse.error_message}")
             return synapse
+
+        # After the rate limit, so that the requests it turns away note nothing
+        if self.is_mothership:
+            self._note_request_ip(miner_hotkey, synapse)
 
         # Advisory fast-path reject; the authoritative gate is begin_order() below.
         if self.order_sync.is_sync_waiting():
@@ -741,6 +758,8 @@ class Validator(ValidatorBase):
                     signal=signal,
                     order_uuid=order_uuid,
                     now_ms=now_ms,
+                    received_ms=received_ms,
+                    speed_bumped=speed_bumped,
                 )
 
                 # Set synapse response (centralized - single line instead of 4)

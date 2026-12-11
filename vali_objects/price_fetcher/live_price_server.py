@@ -167,9 +167,10 @@ class LivePriceFetcherServer(RPCServerBase):
         """Delegate to fetcher."""
         return self._fetcher.get_latest_price(trade_pair, time_ms)
 
-    def get_sorted_price_sources_for_trade_pair(self, trade_pair: TradePair, time_ms: int, live=True) -> List[PriceSource] | None:
+    def get_sorted_price_sources_for_trade_pair(self, trade_pair: TradePair, time_ms: int, live=True,
+                                                max_price_age_ms: int | None = None) -> List[PriceSource] | None:
         """Delegate to fetcher."""
-        return self._fetcher.get_sorted_price_sources_for_trade_pair(trade_pair, time_ms, live)
+        return self._fetcher.get_sorted_price_sources_for_trade_pair(trade_pair, time_ms, live, max_price_age_ms=max_price_age_ms)
 
     def get_tp_to_sorted_price_sources(self, trade_pairs: List[TradePair], time_ms: int, live=True,
                                        websocket_only=False) -> Dict[TradePair, List[PriceSource]]:

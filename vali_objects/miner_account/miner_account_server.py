@@ -127,6 +127,15 @@ class MinerAccountServer(RPCServerBase):
         self.daemon_interval_s = MinerAccountServer._seconds_until_next_utc_hour()
         return f"MinerAccount daemon iteration complete. Snapshots taken: {count}."
 
+    def start_daemon(self):
+        super().start_daemon()
+        # The mothership scores fills for latency arbitrage (markouts) from here on
+        self._manager.start_markouts(slack_notifier=self.slack_notifier)
+
+    def stop_daemon(self):
+        self._manager.stop_markouts()
+        super().stop_daemon()
+
     # ==================== Setup Methods ====================
 
     def set_is_mothership(self, is_mothership: bool):
@@ -356,6 +365,37 @@ class MinerAccountServer(RPCServerBase):
             synapse.error_message = f"Error processing the account size locks: {e}"
             logger.error(f"Exception in receive_size_locks: {e}")
         return synapse
+
+    def set_speed_bump(self, hotkey: str, on: bool, source: str) -> tuple:
+        """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record)."""
+        return self._manager.set_speed_bump(hotkey, on, source)
+
+    def get_speed_bumped_hotkeys(self) -> list:
+        """The accounts whose speed bump is on."""
+        return self._manager.get_speed_bumped_hotkeys()
+
+    def receive_speed_bumps_rpc(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
+        """Receive a SpeedBumps synapse (RPC method for the axon handler)."""
+        try:
+            sender_hotkey = synapse.dendrite.hotkey
+            logger.info(f"Received speed bumps from validator hotkey [{sender_hotkey}]")
+            success = self._manager.receive_speed_bumps_update(synapse.speed_bumps, sender_hotkey)
+            synapse.successfully_processed = success
+            synapse.error_message = "" if success else "Failed to process the speed bumps"
+        except Exception as e:
+            synapse.successfully_processed = False
+            synapse.error_message = f"Error processing the speed bumps: {e}"
+            logger.error(f"Exception in receive_speed_bumps: {e}")
+        return synapse
+
+    def record_markout_fill(self, hotkey: str, trade_pair, fill_ms: int, side: int, ref_mid: float,
+                            notional: float) -> None:
+        """Take a trader's fill for the markout score, which the mothership alone keeps."""
+        self._manager.record_markout_fill(hotkey, trade_pair, fill_ms, side, ref_mid, notional)
+
+    def note_request_ip(self, hotkey: str, ip: str, now_ms: Optional[int] = None) -> None:
+        """Note the IP a request of the account came from, for the markout alerts the mothership alone sends."""
+        self._manager.note_request_ip(hotkey, ip, now_ms)
 
     def get_collateral_account_size(self, hotkey: str, timestamp_ms: Optional[int] = None) -> Optional[float]:
         """The size the collateral alone gives, lock or not; None for a hotkey without an account."""

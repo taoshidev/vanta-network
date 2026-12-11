@@ -313,6 +313,16 @@ class ValiBkpUtils:
         return ValiConfig.BASE_DIR + f"{suffix}/validation/miner_account_sizes.json"
 
     @staticmethod
+    def get_markout_scores_file_location(running_unit_tests=False) -> str:
+        suffix = ValiBkpUtils.get_test_dir_suffix(running_unit_tests)
+        return ValiConfig.BASE_DIR + f"{suffix}/validation/markout_scores.json"
+
+    @staticmethod
+    def get_markout_log_dir(running_unit_tests=False) -> str:
+        suffix = ValiBkpUtils.get_test_dir_suffix(running_unit_tests)
+        return ValiConfig.BASE_DIR + f"{suffix}/validation/markouts/"
+
+    @staticmethod
     def get_registered_after_cutoff_file_location(running_unit_tests=False) -> str:
         suffix = ValiBkpUtils.get_test_dir_suffix(running_unit_tests)
         return ValiConfig.BASE_DIR + f"{suffix}/validation/registered_after_cutoff.json"

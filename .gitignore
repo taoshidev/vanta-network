@@ -185,10 +185,12 @@ validation/miners/
 validation/outputs/
 validation/plagiarism/
 validation/tmp/
+validation/markouts/
 validation/collateral_operations.jsonl*
 validation/*.bak*
 tests/validation/miners/
 tests/validation/plagiarism/
+tests/validation/markouts/
 
 # Migration tracking
 runnable/migrations/migrations_completed.txt

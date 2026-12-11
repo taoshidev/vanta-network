@@ -47,7 +47,8 @@ class LimitOrderClient(RPCClientBase):
 
     # ==================== Order Processing Methods ====================
 
-    def process_limit_order(self, miner_hotkey: str, order: Order, is_edit: bool = False) -> dict:
+    def process_limit_order(self, miner_hotkey: str, order: Order, is_edit: bool = False,
+                            max_price_age_ms: int | None = None) -> dict:
         """
         Process a limit order via RPC.
 
@@ -55,6 +56,8 @@ class LimitOrderClient(RPCClientBase):
             miner_hotkey: Miner's hotkey
             order: Order object to save
             is_edit: If True, this is an edit operation (replaces existing order)
+            max_price_age_ms: How old the price that would fill the order on arrival may be (see
+                LimitOrderManager.process_limit_order); None = WEBSOCKET_PRICE_MAX_AGE_MS
 
         Returns:
             dict with status and order_uuid
@@ -63,7 +66,7 @@ class LimitOrderClient(RPCClientBase):
             SignalException: Validation errors (pickled from server)
             Exception: RPC or server errors
         """
-        return self._server.process_limit_order_rpc(miner_hotkey, order, is_edit)
+        return self._server.process_limit_order_rpc(miner_hotkey, order, is_edit, max_price_age_ms=max_price_age_ms)
 
     def cancel_limit_order(self, miner_hotkey: str, trade_pair_id: str | None,
                           order_uuid: str, now_ms: int, execution_type=None, order_src=None) -> dict:

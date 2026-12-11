@@ -21,9 +21,16 @@ from vali_objects.vali_dataclasses.order_signal import Signal
 from vali_objects.vali_dataclasses.position import Position
 from vali_objects.vali_dataclasses.price_source import PriceSource
 from vali_objects.utils.limit_order.order_utils import OrderSize
+from vali_objects.vali_config import ValiConfig
 from entity_management.entity_utils import is_synthetic_hotkey
 from shared_objects.log import logger
 from shared_objects.rpc.rpc_client_base import RPCCallTimeoutError
+
+def _max_price_age_ms(speed_bumped: bool) -> Optional[int]:
+    """A request the account's speed bump held fills on no websocket price more than SPEED_BUMP_MS old, on a REST price
+    instead (see ValiConfig.SPEED_BUMP_MS)."""
+    return ValiConfig.SPEED_BUMP_MS if speed_bumped else None
+
 
 def _validate_required(value, field_type: type):
     if not value:
@@ -186,18 +193,26 @@ class OrderProcessor:
         signal: Signal,
         order_uuid: str,
         now_ms: int,
+        received_ms: Optional[int] = None,
+        speed_bumped: bool = False,
     ) -> OrderProcessingResult:
+        """speed_bumped: the account's speed bump held the request, which is processed at now_ms as if it arrived then."""
         order_uuid = order_uuid or str(uuid.uuid4())
         execution_type = signal.execution_type
+        # The signal is processed as it arrives unless the caller says when it arrived
+        received_ms = now_ms if received_ms is None else received_ms
 
         if execution_type == ExecutionType.MARKET:
-            return self.process_market_order(hotkey, signal, order_uuid, now_ms)
+            return self.process_market_order(hotkey, signal, order_uuid, now_ms, received_ms=received_ms,
+                                             speed_bumped=speed_bumped)
 
         elif execution_type == ExecutionType.FLAT_ALL:
-            return self.process_flat_all(hotkey, order_uuid, now_ms)
+            return self.process_flat_all(hotkey, order_uuid, now_ms, received_ms=received_ms,
+                                         speed_bumped=speed_bumped)
 
         elif execution_type in (ExecutionType.LIMIT, ExecutionType.BRACKET, ExecutionType.STOP_LIMIT):
-            order = self.process_unfilled_order(hotkey, signal, order_uuid, now_ms, execution_type)
+            order = self.process_unfilled_order(hotkey, signal, order_uuid, now_ms, execution_type,
+                                                received_ms=received_ms, speed_bumped=speed_bumped)
             return OrderProcessingResult(execution_type=execution_type, order=order, should_track_uuid=True)
 
         elif execution_type == ExecutionType.LIMIT_CANCEL:
@@ -205,7 +220,8 @@ class OrderProcessor:
             return OrderProcessingResult(execution_type=ExecutionType.LIMIT_CANCEL, result_dict=result, should_track_uuid=False)
 
         elif execution_type == ExecutionType.LIMIT_EDIT:
-            order = self.process_limit_edit(hotkey, signal, order_uuid, now_ms)
+            order = self.process_limit_edit(hotkey, signal, order_uuid, now_ms, received_ms=received_ms,
+                                            speed_bumped=speed_bumped)
             return OrderProcessingResult(execution_type=ExecutionType.LIMIT_EDIT, order=order, should_track_uuid=False)
 
         else:
@@ -217,6 +233,8 @@ class OrderProcessor:
         signal: Signal,
         order_uuid: str,
         now_ms: int,
+        received_ms: Optional[int] = None,
+        speed_bumped: bool = False,
     ) -> OrderProcessingResult:
         order_size = OrderSize(leverage=signal.leverage, value=signal.value, quantity=signal.quantity)
         trade_pair = _validate_required(signal.trade_pair, TradePair)
@@ -238,6 +256,11 @@ class OrderProcessor:
             order_src=OrderSource.ORGANIC,
             now_ms=now_ms,
             enforce_cooldown=True,
+            received_ms=received_ms,
+            max_price_age_ms=_max_price_age_ms(speed_bumped),
+            # Held, the brackets were set against an older price: an order they no longer fit is refused, not
+            # filled without them
+            bracket_orders=signal.bracket_orders if speed_bumped else None,
         )
         if result is None:
             return OrderProcessingResult(ExecutionType.MARKET)
@@ -274,6 +297,8 @@ class OrderProcessor:
         hotkey: str,
         order_uuid: str,
         now_ms: int,
+        received_ms: Optional[int] = None,
+        speed_bumped: bool = False,
     ) -> OrderProcessingResult:
         close_all = bool(order_uuid and order_uuid.strip().upper() == "ALL")
         position_uuids = None if close_all else [u.strip() for u in order_uuid.split(',')] if order_uuid else []
@@ -282,6 +307,8 @@ class OrderProcessor:
             position_uuids=position_uuids,
             close_all=close_all,
             now_ms=now_ms,
+            received_ms=received_ms,
+            max_price_age_ms=_max_price_age_ms(speed_bumped),
         )
         self._cancel_brackets_of_closed_pairs(hotkey, closed_trade_pair_ids, now_ms)
         return OrderProcessingResult(execution_type=ExecutionType.FLAT_ALL, should_track_uuid=True)
@@ -389,6 +416,8 @@ class OrderProcessor:
         now_ms: int,
         execution_type: ExecutionType,
         is_edit: bool = False,
+        received_ms: Optional[int] = None,
+        speed_bumped: bool = False,
     ) -> Order:
         if execution_type == ExecutionType.BRACKET:
             # Default bracket_pct=1.0 when no explicit size is provided.
@@ -406,6 +435,7 @@ class OrderProcessor:
             trade_pair=trade_pair,
             order_uuid=order_uuid,
             processed_ms=now_ms,
+            received_ms=received_ms,
             price=0.0,
             order_type=order_type,
             leverage=signal.leverage,
@@ -426,7 +456,8 @@ class OrderProcessor:
             # BRACKET orders never carry a limit_price.
             order.limit_price = None
 
-        self.limit_order_client.process_limit_order(hotkey, order, is_edit=is_edit)
+        self.limit_order_client.process_limit_order(hotkey, order, is_edit=is_edit,
+                                                    max_price_age_ms=_max_price_age_ms(speed_bumped))
         logger.info(
             f"[ORDER_PROCESSOR] Processed {execution_type.name} order{'(EDIT)' if is_edit else ''}: "
             f"{order.order_uuid} for {hotkey}"
@@ -457,6 +488,8 @@ class OrderProcessor:
         signal: Signal,
         order_uuid: str,
         now_ms: int,
+        received_ms: Optional[int] = None,
+        speed_bumped: bool = False,
     ) -> Optional[Order]:
         existing_order_dict = self.limit_order_client.get_limit_order_by_uuid(hotkey, order_uuid)
 
@@ -480,16 +513,19 @@ class OrderProcessor:
             # Execution type cannot be mutated via edit; preserve the existing one.
             edit_signal = signal.model_copy(update={"execution_type": existing_order.execution_type})
             return self.process_unfilled_order(
-                hotkey, edit_signal, order_uuid, now_ms, existing_order.execution_type, is_edit=True
+                hotkey, edit_signal, order_uuid, now_ms, existing_order.execution_type, is_edit=True,
+                received_ms=received_ms, speed_bumped=speed_bumped,
             )
 
         if signal.bracket_orders:
-            return self._apply_bulk_bracket_update(hotkey, signal, now_ms)
+            return self._apply_bulk_bracket_update(hotkey, signal, now_ms, received_ms=received_ms,
+                                                   speed_bumped=speed_bumped)
 
         raise SignalException(f"Cannot edit order {order_uuid}: order not found")
 
     def _apply_bulk_bracket_update(
-        self, hotkey: str, signal: Signal, now_ms: int
+        self, hotkey: str, signal: Signal, now_ms: int, received_ms: Optional[int] = None,
+        speed_bumped: bool = False,
     ) -> Optional[Order]:
         trade_pair = _validate_required(signal.trade_pair, TradePair)
         processed_orders: list[Order] = []
@@ -514,7 +550,8 @@ class OrderProcessor:
             bracket_signal = self._build_bracket_signal(trade_pair, bracket)
             order = self.process_unfilled_order(
                 hotkey, bracket_signal, bracket_uuid, now_ms,
-                ExecutionType.BRACKET, is_edit=bool(existing_bracket),
+                ExecutionType.BRACKET, is_edit=bool(existing_bracket), received_ms=received_ms,
+                speed_bumped=speed_bumped,
             )
             processed_orders.append(order)
 

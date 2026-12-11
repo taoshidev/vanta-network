@@ -53,6 +53,7 @@ A long position is a bet that the trade pair will increase, while a short positi
 13. A miner's order is ignored while the miner is rate limited
 14. There is a 15-second cooldown period between orders of the same trade pair, during which the miner cannot place another order.
 15. **CRITICAL**: Never reuse hotkeys that have been previously eliminated or deregistered. Once a hotkey is eliminated or deregistered, it is **permanently blacklisted** by the network. Validators internally track all departed hotkeys (both eliminated miners and voluntary deregistrations) and will reject orders from re-registered hotkeys. **Each registration must use a completely new, unused hotkey**. This policy ensures network integrity and prevents circumventing elimination penalties.
+16. Latency arbitrage is not allowed. An account found trading on the lag of the validators' prices gets a permanent [speed bump](#latency-arbitrage-and-the-speed-bump): every request it sends is processed 3 seconds after it arrives.
 
 ## Standard Account Track
 
@@ -155,6 +156,19 @@ For 24/7 asset classes every order type is accepted and can fill at any time. Fo
 - There is no immediate fill on submission. The order waits for a qualifying trade after it was placed.
 - Stop-limit, bracket (stop loss / take profit) and trailing-stop orders do not trigger until the next regular session.
 - Open equity positions are re-valued outside the regular session too, from the latest real-time quote (Nasdaq Basic quotes run through the night session, pre-market and after-hours), so equity and drawdown, the daily loss limit included, move with prices in those sessions. During the 20:00–21:00 pause and on closed days the last quote stands. Since only limit orders fill in these sessions, a position you want out of before the open has to be closed with a limit order. A fill that reduces or closes a position realizes PnL at the limit price immediately.
+
+## Latency Arbitrage and the Speed Bump
+
+Validators' prices reach them a moment after the market moves. Trading on that lag (latency arbitrage) is not allowed.
+
+**How it is detected.** Each fill a request makes is scored by how far the mid price moves in its favor over the next 3 seconds, times its size in USD. An account's score is the sum of these results divided by the square root of the sum of their squares. When the score over the last 7 or 30 days reaches **5**, the account's speed bump turns on.
+
+**What the speed bump does.** Every request the account sends (orders, edits and cancels) is processed 3 seconds after it arrives, as if it arrived then:
+- An order that fills then uses no real-time price more than 3 seconds old, fetching one from the data provider instead. A market order is rejected if it gets none, or if its stop loss or take profit no longer fits the fill price.
+- Fills the market triggers (stop losses, take profits, trailing stops, resting limit orders) are not delayed.
+- Each order records when it was processed (`processed_ms`) and when its request arrived (`received_ms`).
+
+It stays on until the Taoshi team turns it off, and the score then starts again. The dashboard and `/statistics` show only whether it is on (`speed_bump`).
 
 ## Asset Class Selection
 Each miner selects a single asset class to compete in (crypto, forex, equities, or commodities), and competes only against other miners with the same asset class selection. Miners who do not select an asset class are restricted from placing orders. A miner on the [standard account track](#standard-account-track) selects none: its account trades all markets.

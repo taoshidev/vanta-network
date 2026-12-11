@@ -1,11 +1,15 @@
+import contextlib
 import unittest
+from unittest.mock import MagicMock, patch
 
 from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMode
 from tests.vali_tests.base_objects.test_base import TestBase
 from time_util.time_util import TimeUtil
 from vali_objects.enums.order_type_enum import OrderType, StopCondition
 from vali_objects.enums.execution_type_enum import ExecutionType
+from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.exceptions.signal_exception import SignalException
+from vali_objects.utils.limit_order.limit_order_manager import LimitOrderManager
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.vali_dataclasses.order import Order
@@ -554,6 +558,31 @@ class TestStopLimitOrders(TestBase):
         self.assertGreaterEqual(len(filled_position.orders), 1)
         self.assertEqual(filled_position.orders[-1].src, OrderSource.LIMIT_FILLED)
 
+    def test_child_limit_and_its_fill_keep_the_stop_limit_received_ms(self):
+        order = self.create_stop_limit_order(order_type=OrderType.LONG, stop_price=1.0500,
+                                             stop_condition=StopCondition.GTE, limit_price=1.0600, leverage=0.3,
+                                             order_uuid="received_ms_test")
+        order.received_ms = order.processed_ms - 3000
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR, None)
+        self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, order)
+
+        # The stop triggers above the limit, so the child rests
+        self.live_price_fetcher_client.set_test_market_open(True)
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR,
+                                                             self.create_test_price_source(1.0700))
+        self.limit_order_client.check_and_fill_limit_orders()
+        child = next(o for o in self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
+                     if o.src == OrderSource.LIMIT_UNFILLED)
+        self.assertEqual(child.received_ms, order.received_ms)
+
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR,
+                                                             self.create_test_price_source(1.0550))
+        self.limit_order_client.set_last_fill_time(self.DEFAULT_TRADE_PAIR.trade_pair_id, self.DEFAULT_MINER_HOTKEY, 0)
+        self.limit_order_client.check_and_fill_limit_orders()
+        filled = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)[0].orders[-1]
+        self.assertEqual(filled.src, OrderSource.LIMIT_FILLED)
+        self.assertEqual(filled.received_ms, order.received_ms)
+
     # ============================================================================
     # Test: Cancel while unfilled
     # ============================================================================
@@ -755,6 +784,51 @@ class TestStopLimitOrders(TestBase):
         child_brackets = limit_orders[0].bracket_orders
         self.assertEqual([{k: v for k, v in b.items() if k != 'order_uuid'} for b in child_brackets], bracket_orders)
         self.assertTrue(all(b.get('order_uuid') for b in child_brackets))
+
+
+class TestTriggeredStopLimitFillIsNotScored(unittest.TestCase):
+    """A stop-limit's limit order that fills as the stop triggers is a fill the market triggered, which the markout
+    score leaves out. A trader's limit order that fills on arrival is scored."""
+
+    HOTKEY = "test_miner"
+
+    def setUp(self):
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        for path in ("vali_objects.utils.market_order.market_order_client.MarketOrderClient",
+                     "vali_objects.price_fetcher.live_price_client.LivePriceFetcherClient",
+                     "vali_objects.position_management.position_manager_client.PositionManagerClient",
+                     "vali_objects.miner_account.miner_account_client.MinerAccountClient"):
+            stack.enter_context(patch(path))
+        stack.enter_context(patch.object(LimitOrderManager, "_read_limit_orders_from_disk"))
+        stack.enter_context(patch.object(LimitOrderManager, "_write_to_disk"))
+        self.manager = LimitOrderManager(running_unit_tests=True, serve=False)
+        self.manager._miner_account_client.get_account.return_value = MagicMock(miner_bucket=MinerBucket.MAINCOMP)
+        self.manager._position_client.get_open_position_for_trade_pair.return_value = None
+        # The ask is under the limit, so the limit orders below fill on arrival
+        self.manager._live_price_client.get_sorted_price_sources_for_trade_pair.return_value = [
+            PriceSource(source="test", open=1.055, close=1.055, start_ms=TimeUtil.now_in_millis(), websocket=True,
+                        bid=1.054, ask=1.055)]
+        self.execute_order = self.manager._market_order_client.execute_order
+        self.execute_order.return_value = (MagicMock(), MagicMock())
+
+    def order(self, order_uuid, execution_type, src, **kwargs):
+        return Order(trade_pair=TradePair.EURUSD, order_uuid=order_uuid, processed_ms=TimeUtil.now_in_millis(),
+                     price=0.0, order_type=OrderType.LONG, leverage=0.3, execution_type=execution_type,
+                     limit_price=1.0600, src=src, **kwargs)
+
+    def test_a_trader_s_limit_order_filling_on_arrival_is_scored(self):
+        self.manager.process_limit_order(self.HOTKEY, self.order("limit", ExecutionType.LIMIT,
+                                                                 OrderSource.LIMIT_UNFILLED))
+        self.assertEqual(self.execute_order.call_args.args[1], "limit")
+        self.assertTrue(self.execute_order.call_args.kwargs["score_markout"])
+
+    def test_a_triggered_stop_limit_s_limit_order_filling_at_once_is_not(self):
+        stop_limit = self.order("stop_limit", ExecutionType.STOP_LIMIT, OrderSource.STOP_LIMIT_UNFILLED,
+                                stop_price=1.0500, stop_condition=StopCondition.GTE)
+        self.manager._convert_stop_limit_to_limit_order(self.HOTKEY, stop_limit, TimeUtil.now_in_millis())
+        self.assertEqual(self.execute_order.call_args.args[1], "stop_limit-limit")
+        self.assertFalse(self.execute_order.call_args.kwargs["score_markout"])
 
 
 if __name__ == '__main__':

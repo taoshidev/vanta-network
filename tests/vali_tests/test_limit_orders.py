@@ -759,6 +759,60 @@ class TestLimitOrders(TestBase):
         self.assertEqual(len(positions), 0, "No position should be created for already-filled orders")
 
     # ============================================================================
+    # Test: received_ms (when the request that placed the order was received)
+    # ============================================================================
+
+    def test_resting_limit_fill_keeps_the_placement_received_ms(self):
+        self.DEFAULT_TRADE_PAIR = TradePair.NVDA
+        self.position_client.save_miner_position(self.create_test_position())
+        now_ms = TimeUtil.now_in_millis()
+        order = self.create_test_limit_order(order_type=OrderType.LONG, limit_price=30000.0)
+        order.processed_ms = now_ms - 2000
+        order.received_ms = now_ms - 2500
+        self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, order)
+        self.assertEqual(self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)[0].received_ms,
+                         now_ms - 2500)
+
+        trigger = self.create_test_price_source(29000.0, start_ms=now_ms)
+        self.live_price_fetcher_client.set_test_market_open(True)
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR, trigger)
+        self.limit_order_client.check_and_fill_limit_orders()
+
+        filled = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)[0].orders[-1]
+        self.assertEqual(filled.src, OrderSource.LIMIT_FILLED)
+        self.assertEqual(filled.received_ms, now_ms - 2500)
+        self.assertEqual(filled.processed_ms, now_ms)
+
+    def test_limit_filled_on_arrival_keeps_received_ms_and_takes_the_quote_time(self):
+        self.DEFAULT_TRADE_PAIR = TradePair.NVDA
+        self.position_client.save_miner_position(self.create_test_position())
+        now_ms = TimeUtil.now_in_millis()
+        quote = self.create_test_price_source(29000.0, start_ms=now_ms - 1000)
+        self.live_price_fetcher_client.set_test_market_open(True)
+        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR, quote)
+        order = self.create_test_limit_order(order_type=OrderType.LONG, limit_price=30000.0)
+        order.processed_ms = now_ms
+        order.received_ms = now_ms
+
+        self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, order)
+
+        filled = self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY)[0].orders[-1]
+        self.assertEqual(filled.order_uuid, order.order_uuid)
+        self.assertEqual(filled.received_ms, now_ms)
+        self.assertEqual(filled.processed_ms, now_ms - 1000)
+
+    def test_bracket_orders_take_the_parent_received_ms(self):
+        parent_order = self.create_filled_market_order(stop_loss=49000.0, take_profit=51000.0)
+        parent_order.received_ms = parent_order.processed_ms - 3000
+
+        self.limit_order_client.create_sltp_order(self.DEFAULT_MINER_HOTKEY, parent_order)
+
+        brackets = [o for o in self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
+                    if o.execution_type == ExecutionType.BRACKET]
+        self.assertEqual(len(brackets), 1)
+        self.assertEqual(brackets[0].received_ms, parent_order.received_ms)
+
+    # ============================================================================
     # Test Helper Methods
     # ============================================================================
 
