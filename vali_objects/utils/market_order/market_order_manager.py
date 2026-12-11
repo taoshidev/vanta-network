@@ -97,6 +97,7 @@ class MarketOrderManager():
         # Whether the fill counts in the markout score: not for a stop-limit's limit order that fills as the stop
         # triggers, a fill the market triggered
         score_markout: bool = True,
+        relay_hotkey: str | None = None,
     ) -> tuple[Order, Position] | None:
         _start = TimeUtil.now_in_millis()
         now_ms = now_ms or _start
@@ -190,6 +191,7 @@ class MarketOrderManager():
                 order_uuid, now_ms, price_sources, order_src,
                 fill_price, usd_base_rate, quote_usd_rate,
                 slippage, is_hl_taker, trigger_price, received_ms=received_ms, bracket_orders=bracket_orders,
+                relay_hotkey=relay_hotkey,
             )
             logger.info(f"[ORDER_EXECUTION] {hotkey} {order_uuid} completed in {TimeUtil.now_in_millis() - _start}ms")
 
@@ -266,6 +268,7 @@ class MarketOrderManager():
         trigger_price: float | None = None,
         received_ms: int | None = None,
         bracket_orders: list[dict] | None = None,
+        relay_hotkey: str | None = None,
     ) -> Order:
         """Build and execute an order. Caller must hold the position lock."""
         trade_pair = position.trade_pair
@@ -369,6 +372,7 @@ class MarketOrderManager():
             usd_base_rate=usd_base_rate,
             quote_usd_rate=quote_usd_rate,
             is_hl_taker=is_hl_taker,
+            relay_hotkey=relay_hotkey,
         )
 
         if slippage is None:
@@ -421,7 +425,7 @@ class MarketOrderManager():
 
     def close_positions(self, hotkey: str, position_uuids: list[str] | None = None, close_all: bool = False,
                         now_ms: int | None = None, received_ms: int | None = None,
-                        max_price_age_ms: int | None = None) -> list[str]:
+                        max_price_age_ms: int | None = None, relay_hotkey: str | None = None) -> list[str]:
         """Close every open position of the hotkey (close_all) or the ones named in position_uuids, each priced as
         execute_order prices it with max_price_age_ms.
 
@@ -436,6 +440,8 @@ class MarketOrderManager():
 
         A resent close_all names no position, so it reports only what it closes itself; brackets a
         first attempt left behind stay with the limit order daemon.
+
+        relay_hotkey: the permissionless entity miner that relayed the FLAT_ALL, recorded on each close.
         """
         logger.info(f"Processing close_positions for miner [{hotkey}] (close_all={close_all})")
 
@@ -474,6 +480,7 @@ class MarketOrderManager():
                     enforce_cooldown=False,
                     received_ms=received_ms,
                     max_price_age_ms=max_price_age_ms,
+                    relay_hotkey=relay_hotkey,
                 )
                 # None: the position was already gone (a stop or another order closed it since the
                 # listing above), and its brackets belong to whatever closed it. Otherwise the

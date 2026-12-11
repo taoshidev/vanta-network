@@ -34,6 +34,9 @@ class TestNonceManagerValidation(unittest.TestCase):
 
     def setUp(self):
         self.mgr = NonceManager()
+        # The fixed NOW_MS is before the real start time, which the restart guard would refuse; that guard has its
+        # own tests below
+        self.mgr.started_ms = 0
         self.addr = "5FreshAddress"
 
     def test_fresh_request_accepted_and_recorded(self):
@@ -138,6 +141,34 @@ class TestNonceManagerCleanup(unittest.TestCase):
         self.mgr._cleanup_expired_nonces(self.addr, NOW_MS)
         self.assertEqual(len(self.mgr.used_nonces[self.addr]), 0)
         self.assertEqual(len(self.mgr.nonce_timestamps[self.addr]), 0)
+
+
+class TestNonceManagerRestartGuard(unittest.TestCase):
+    """Used nonces are kept in memory, so a request signed before the manager started (before a restart) is
+    refused instead of accepted a second time."""
+
+    def setUp(self):
+        self.mgr = NonceManager()
+        self.mgr.started_ms = NOW_MS
+
+    def test_a_request_signed_before_the_start_is_refused(self):
+        with _patch_now(NOW_MS + 1_000):
+            ok, err = self.mgr.is_valid_request("5Addr", "n1", NOW_MS - 1)
+        self.assertFalse(ok)
+        self.assertIn("before the server restarted", err)
+        self.assertNotIn("n1", self.mgr.used_nonces["5Addr"])
+
+    def test_a_request_signed_at_or_after_the_start_is_accepted(self):
+        with _patch_now(NOW_MS + 1_000):
+            self.assertEqual(self.mgr.is_valid_request("5Addr", "n1", NOW_MS), (True, ""))
+
+    def test_an_expired_request_is_reported_as_expired(self):
+        # Freshness is checked first, so a long-stale request is not blamed on the restart
+        stale_ts = NOW_MS - TTL_MS - 1
+        with _patch_now(NOW_MS):
+            ok, err = self.mgr.is_valid_request("5Addr", "n1", stale_ts)
+        self.assertFalse(ok)
+        self.assertIn("expired", err)
 
 
 class TestNonceManagerConfig(unittest.TestCase):

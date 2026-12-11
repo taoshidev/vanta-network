@@ -2,6 +2,7 @@
 # Copyright (c) 2024 Yuma Rao
 # developer: Taoshidev
 # Copyright (c) 2024 Taoshi Inc
+import hashlib
 import os
 import sys
 import threading
@@ -22,6 +23,9 @@ from typing import Tuple
 from setproctitle import setproctitle
 from neurons.validator_base import ValidatorBase
 from template.protocol import SendSignal
+from vali_objects.vali_config import ValiConfig
+from vali_objects.enums.order_error_code_enum import OrderErrorCode
+from shared_objects.pem_envelope import EnvelopeError, verify_envelope
 from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.vali_config import ValiConfig
 from vali_objects.data_sync.auto_sync import PositionSyncer
@@ -389,6 +393,9 @@ class Validator(ValidatorBase):
             max_requests_per_window=ValiConfig.ORDER_SENDER_RATE_LIMIT_PER_MINUTE, rate_limit_window_duration_seconds=60
         )
         self.position_inspector_rate_limiter = RateLimiter(max_requests_per_window=1, rate_limit_window_duration_seconds=60 * 4)
+        # Relayed orders, per sending permissionless entity miner (see _receive_signal_sync)
+        self.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
+                                              rate_limit_window_duration_seconds=60)
 
         # spawn_api gates only in-core spawning; config.serve stays on because it also gates the
         # position-update broadcasts (market_order_manager.py) that feed the extracted WS server.
@@ -402,7 +409,8 @@ class Validator(ValidatorBase):
                 api_host=getattr(self.config, 'api_host', '0.0.0.0'),
                 api_rest_port=getattr(self.config, 'api_rest_port', 48888),
                 api_ws_port=getattr(self.config, 'api_ws_port', 8765),
-                is_mainnet=self.is_mainnet
+                is_mainnet=self.is_mainnet,
+                netuid=self.config.netuid
             )
 
             # Start the API Manager in a separate thread. Handle seperately from other RPCServers as Flask was giving issues.
@@ -541,6 +549,8 @@ class Validator(ValidatorBase):
         if is_shutdown():
             synapse.successfully_processed = False
             synapse.error_message = "Validator is restarting due to update. Please try again later."
+            if method == SynapseMethod.SIGNAL:
+                synapse.error_code = OrderErrorCode.RESTARTING.value
             return True
 
         if method == SynapseMethod.POSITION_INSPECTOR:
@@ -557,6 +567,11 @@ class Validator(ValidatorBase):
             msg = f"Rate limited. Please wait {wait_time} seconds before sending another signal. {method.value}"
             synapse.successfully_processed = False
             synapse.error_message = msg
+            if method == SynapseMethod.SIGNAL:
+                # Not a transient failure: a retry within the window is refused again, and a placer's resend of the
+                # same uuid would then be refused as a duplicate. The message carries the wait
+                synapse.should_retry = False
+                synapse.error_code = OrderErrorCode.RATE_LIMITED.value
             return True
 
         if method == SynapseMethod.POSITION_INSPECTOR:
@@ -645,6 +660,7 @@ class Validator(ValidatorBase):
             synapse.successfully_processed = False
             synapse.error_message = "Missing miner hotkey"
             synapse.should_retry = False
+            synapse.error_code = OrderErrorCode.INVALID_REQUEST.value
             return synapse
 
         if subaccount_id is not None and (isinstance(subaccount_id, bool) or not isinstance(subaccount_id, int) or subaccount_id < 0):
@@ -659,12 +675,125 @@ class Validator(ValidatorBase):
             synapse.error_message = f"Rate limited. Please wait {sender_wait_s} seconds before sending another signal."
             return synapse
 
+        relay_hotkey = None
+        envelope_claim = None
+        envelope_signed_ms = None
+        if synapse.origin_payload is not None or synapse.origin_signature is not None:
+            # A permissionless entity miner relaying an order its trader signed (docs/pem_envelope.md). The order
+            # is processed as the trader's and records the relay. Checked before the trader's rate limit, so a relay can't
+            # spend a trader's limit with orders the trader never signed.
+            envelope = None
+            error_message = None
+            error_code = None
+            # The sender's own budget comes first, before the envelope is parsed and its signature checked. It also
+            # bounds how often a sender without the role costs a role lookup
+            relay_allowed, relay_wait_s = self.relay_rate_limiter.is_allowed(miner_hotkey)
+            if not relay_allowed:
+                synapse.successfully_processed = False
+                synapse.should_retry = False
+                synapse.error_code = OrderErrorCode.RELAY_RATE_LIMITED.value
+                synapse.error_message = f"Relay rate limited. Please wait {relay_wait_s} seconds before relaying another order."
+                logger.info(f"Relay rate limited: {miner_hotkey}")
+                return synapse
+            if subaccount_id is not None:
+                error_message, error_code = "A relayed trader order cannot carry a subaccount_id", OrderErrorCode.INVALID_REQUEST.value
+            else:
+                try:
+                    envelope = verify_envelope(synapse.origin_payload, synapse.origin_signature)
+                except EnvelopeError as e:
+                    error_message, error_code = f"Invalid order envelope: {e}", OrderErrorCode.INVALID_ENVELOPE.value
+            if error_message is None:
+                if envelope.relay_hotkey != miner_hotkey:
+                    error_message = f"The envelope's relay_hotkey {envelope.relay_hotkey} is not the sender {miner_hotkey}"
+                    error_code = OrderErrorCode.RELAY_MISMATCH.value
+                elif envelope.netuid != self.config.netuid:
+                    error_message = f"The envelope is for netuid {envelope.netuid}, not {self.config.netuid}"
+                    error_code = OrderErrorCode.WRONG_NETUID.value
+                elif not (now_ms - ValiConfig.PEM_ENVELOPE_MAX_AGE_MS <= envelope.timestamp_ms
+                          <= now_ms + ValiConfig.PEM_ENVELOPE_MAX_FUTURE_MS):
+                    error_message = (f"The envelope's timestamp_ms {envelope.timestamp_ms} is outside the "
+                                     f"{ValiConfig.PEM_ENVELOPE_MAX_AGE_MS // 1000}s window. The trader must sign the order again")
+                    error_code = OrderErrorCode.ENVELOPE_EXPIRED.value
+                elif signal_dict and signal_dict != envelope.signal:
+                    error_message = "The synapse signal differs from the envelope's signal"
+                    error_code = OrderErrorCode.SIGNAL_MISMATCH.value
+                else:
+                    if self.subtensor_ops_manager is not None:
+                        origin_registered = self.subtensor_ops_manager.is_hotkey_registered_cached(envelope.origin_hotkey)
+                    else:
+                        with self._blacklist_cache_lock:
+                            origin_registered = envelope.origin_hotkey in self._blacklist_hotkeys
+                    if not origin_registered:
+                        error_message = f"The trader {envelope.origin_hotkey} is not registered on netuid {self.config.netuid}"
+                        error_code = OrderErrorCode.TRADER_NOT_REGISTERED.value
+            if error_message is None:
+                check_failure = check_retry = None
+                try:
+                    is_relay = self.entity_client.is_permissionless_entity_miner(miner_hotkey, active_only=True)
+                    # Asked again only for a refusal, to tell a closed or blacklisted relay from one without the role
+                    holds_role = is_relay or self.entity_client.is_permissionless_entity_miner(miner_hotkey)
+                    # An elimination leaves the entity's role in place, so it is checked on its own, in the elimination
+                    # client's local cache (refreshed every 5 seconds, no RPC per order). The cache is None until its
+                    # first refresh lands, which is refused for a retry rather than read as "not eliminated"
+                    eliminations = self.elimination_client.get_from_local_cache("eliminations") if is_relay else {}
+                    if eliminations is None:
+                        check_failure, check_retry = "the elimination cache has not loaded yet", True
+                except Exception as e:
+                    check_failure, check_retry = e, ErrorUtils.is_transient_rpc_error(e)
+                if check_failure is not None:
+                    synapse.successfully_processed = False
+                    synapse.should_retry = check_retry
+                    synapse.error_code = OrderErrorCode.RELAY_CHECK_UNAVAILABLE.value
+                    synapse.error_message = f"Could not check the relay {miner_hotkey}. Please try again shortly."
+                    logger.error(f"Relay check failed for {miner_hotkey}: {check_failure}")
+                    return synapse
+                if not holds_role:
+                    error_message = f"{miner_hotkey} is not registered as a permissionless_entity_miner"
+                    error_code = OrderErrorCode.NOT_PERMISSIONLESS_ENTITY_MINER.value
+                elif not is_relay:
+                    error_message = f"The relay {miner_hotkey} has closed or been blacklisted"
+                    error_code = OrderErrorCode.RELAY_DEACTIVATED.value
+                elif miner_hotkey in eliminations:
+                    reason = eliminations[miner_hotkey]["reason"]
+                    error_message = f"The relay {miner_hotkey} has been eliminated ({reason})"
+                    error_code = OrderErrorCode.RELAY_ELIMINATED.value
+            if error_message is not None:
+                synapse.successfully_processed = False
+                synapse.should_retry = False
+                synapse.error_code = error_code
+                synapse.error_message = error_message
+                logger.info(f"Rejected relayed order from {miner_hotkey}: {error_message}")
+                return synapse
+
+            relay_hotkey = miner_hotkey
+            miner_hotkey = envelope.origin_hotkey
+            signal_dict = envelope.signal
+            order_uuid = envelope.miner_order_uuid
+            # One use per signed payload, for every execution type: LIMIT_CANCEL, LIMIT_EDIT and FLAT_ALL name
+            # their target in order_uuid, so the uuid alone can't tell a replay from a new instruction
+            envelope_claim = "envelope:" + hashlib.sha256(synapse.origin_payload.encode("utf-8")).hexdigest()
+            envelope_signed_ms = envelope.timestamp_ms
+
+            # Refuse a payload or order uuid already known to be used before the rate limit below, so resending a
+            # used envelope can't spend the trader's limit. The claims further down stay the authoritative check
+            execution_type = str(envelope.signal.get("execution_type", "MARKET")).upper()
+            if self.uuid_tracker.exists(envelope_claim) or (
+                    execution_type not in ("LIMIT_CANCEL", "LIMIT_EDIT", "FLAT_ALL")
+                    and self.uuid_tracker.exists(order_uuid)):
+                synapse.successfully_processed = False
+                synapse.should_retry = False
+                synapse.error_code = OrderErrorCode.DUPLICATE.value
+                synapse.error_message = "This signed order has already been received. The trader must sign a new order."
+                logger.info(f"Rejected relayed order from {relay_hotkey} for {miner_hotkey}: {synapse.error_message}")
+                return synapse
+
         # For entity miners: construct synthetic hotkey if subaccount_id provided
-        if subaccount_id is not None:
+        elif subaccount_id is not None:
             synthetic_hotkey = f"{miner_hotkey}_{subaccount_id}"
             miner_hotkey = synthetic_hotkey  # Use synthetic hotkey for all downstream ops
 
-        logger.info(f"received signal [{str(order_uuid)[:256]}] [{str(signal_dict)[:2000]}] from miner_hotkey [{miner_hotkey}] using repo version [{str(miner_repo_version)[:64]}].")
+        logger.info(f"received signal [{str(order_uuid)[:256]}] [{str(signal_dict)[:2000]}] from miner_hotkey [{miner_hotkey}] "
+                    f"{f'relayed by [{relay_hotkey}] ' if relay_hotkey else ''}using repo version [{str(miner_repo_version)[:64]}].")
         if speed_bumped:
             logger.info(f"[SPEED_BUMP] [{str(order_uuid)[:256]}] of {miner_hotkey} processed {now_ms - received_ms}ms after it arrived")
 
@@ -680,17 +809,34 @@ class Validator(ValidatorBase):
         if self.order_sync.is_sync_waiting():
             synapse.successfully_processed = False
             synapse.should_retry = True
+            synapse.error_code = OrderErrorCode.SYNCING.value
             synapse.error_message = "Validator is syncing positions. Please try again shortly."
             logger.info(f"Rejected order from {miner_hotkey}: {synapse.error_message}")
             return synapse
 
+        # Bracket uuids the trader signed, read before validation fills the missing ones in place
+        signed_bracket_uuids = []
+        if relay_hotkey is not None and isinstance(signal_dict.get("bracket_orders"), list):
+            signed_bracket_uuids = [b.get("order_uuid") if isinstance(b, dict) else None
+                                    for b in signal_dict["bracket_orders"]]
         try:
             signal = Signal.model_validate(signal_dict)
         except Exception as e:
             synapse.successfully_processed = False
             synapse.should_retry = False
+            synapse.error_code = OrderErrorCode.INVALID_SIGNAL.value
             synapse.error_message = f"Invalid signal payload: {e}"
             return synapse
+
+        # Signal fills a bracket's missing uuid with a random one. A miner's own order is validated once on the miner,
+        # which sends the filled uuids to every validator; a relayed order is validated by each validator from the
+        # signed payload, so each would pick a different one, and a later edit or cancel by uuid would miss on the
+        # others. Derive them from the payload instead, the same on every validator and different for every payload
+        if relay_hotkey is not None and signal.bracket_orders:
+            payload_hash = envelope_claim.split(":", 1)[1]
+            for i, bracket in enumerate(signal.bracket_orders):
+                if i >= len(signed_bracket_uuids) or not signed_bracket_uuids[i]:
+                    bracket["order_uuid"] = f"{payload_hash[:16]}-bracket-{i}"
 
         try:
             Signal.validate_intake(order_uuid, signal)
@@ -710,6 +856,7 @@ class Validator(ValidatorBase):
         if should_dedup and self.uuid_tracker.exists(order_uuid):
             synapse.successfully_processed = False
             synapse.should_retry = False
+            synapse.error_code = OrderErrorCode.DUPLICATE.value
             synapse.error_message = f"Order with uuid [{order_uuid}] has already been processed. Please try again with a new order."
             logger.error(synapse.error_message)
             return synapse
@@ -723,6 +870,7 @@ class Validator(ValidatorBase):
         if not ok:
             synapse.successfully_processed = False
             synapse.should_retry = False
+            synapse.error_code = OrderErrorCode.REJECTED.value
             synapse.error_message = error_msg
             return synapse
 
@@ -736,6 +884,7 @@ class Validator(ValidatorBase):
             if getattr(_admission, 'rejected', False):
                 synapse.successfully_processed = False
                 synapse.should_retry = True
+                synapse.error_code = OrderErrorCode.SYNCING.value
                 synapse.error_message = "Validator is syncing positions. Please try again shortly."
                 logger.info(f"Rejected order from {miner_hotkey}: sync in progress")
                 return synapse
@@ -743,11 +892,42 @@ class Validator(ValidatorBase):
             # error message to send back to miners in case of a problem so they can fix and resend
             error_message = ""
             order_exc = None
+            # A relayed order's signed payload is claimed the same way: confirmed once applied, released if the
+            # apply fails so the relay's retry of the same payload can re-claim it. Unlike order uuids the claim
+            # fails closed, and a payload signed before the claim store started is refused, as its claims were lost
+            if envelope_claim is not None:
+                try:
+                    envelope_claimed = self.uuid_tracker.check_and_add(
+                        envelope_claim, fail_open=False, not_before_ms=envelope_signed_ms)
+                except Exception as claim_err:
+                    synapse.successfully_processed = False
+                    synapse.should_retry = True
+                    synapse.error_code = OrderErrorCode.CLAIM_UNAVAILABLE.value
+                    synapse.error_message = "Could not check whether this signed order was already received. Please try again shortly."
+                    logger.error(f"Envelope claim failed for {miner_hotkey} relayed by {relay_hotkey}: {claim_err}")
+                    return synapse
+                if not envelope_claimed:
+                    synapse.successfully_processed = False
+                    synapse.should_retry = False
+                    # None: signed before the claim store started, so a claim from before the restart may be lost.
+                    # Its outcome there is unknown, unlike a duplicate, which this validator has already received
+                    if envelope_claimed is None:
+                        synapse.error_code = OrderErrorCode.SIGNED_BEFORE_RESTART.value
+                        synapse.error_message = ("This signed order was signed before the validator restarted, so it "
+                                                 "cannot be checked for reuse. The trader must sign a new order.")
+                    else:
+                        synapse.error_code = OrderErrorCode.DUPLICATE.value
+                        synapse.error_message = "This signed order has already been received. The trader must sign a new order."
+                    logger.error(f"{synapse.error_message} {miner_hotkey} relayed by {relay_hotkey}")
+                    return synapse
             # Claim the uuid BEFORE applying so a duplicate can't double-apply; released below if the
             # apply fails (so a transient-error retry can re-claim) or the result is non-trackable.
             if should_dedup and not self.uuid_tracker.check_and_add(order_uuid):
+                if envelope_claim is not None:
+                    self.uuid_tracker.release(envelope_claim)
                 synapse.successfully_processed = False
                 synapse.should_retry = False
+                synapse.error_code = OrderErrorCode.DUPLICATE.value
                 synapse.error_message = f"Order with uuid [{order_uuid}] has already been processed. Please try again with a new order."
                 logger.error(synapse.error_message)
                 return synapse
@@ -760,7 +940,10 @@ class Validator(ValidatorBase):
                     now_ms=now_ms,
                     received_ms=received_ms,
                     speed_bumped=speed_bumped,
+                    relay_hotkey=relay_hotkey,
                 )
+                if envelope_claim is not None:
+                    self.uuid_tracker.confirm(envelope_claim)
 
                 # Set synapse response (centralized - single line instead of 4)
                 synapse.order_json = result.get_response_json()
@@ -786,6 +969,8 @@ class Validator(ValidatorBase):
                 if claimed:
                     self.uuid_tracker.release(order_uuid)
                     claimed = False
+                if envelope_claim is not None:
+                    self.uuid_tracker.release(envelope_claim)
                 logger.error(f"Error processing signal {miner_hotkey} {order_uuid} {e}")
 
             finally:
@@ -800,6 +985,7 @@ class Validator(ValidatorBase):
                     # treated as a permanent rejection that loses the order. Business-logic
                     # rejections (SignalException etc.) stay should_retry=False.
                     synapse.should_retry = ErrorUtils.is_transient_rpc_error(order_exc)
+                    synapse.error_code = OrderErrorCode.UNAVAILABLE.value if synapse.should_retry else OrderErrorCode.REJECTED.value
 
                 # TODO Review overlap with serving in market order manager
                 # Best-effort: the entity server lives in CORE — during a core restart this call

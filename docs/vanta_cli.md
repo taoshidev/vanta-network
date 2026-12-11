@@ -65,6 +65,8 @@ Deposit collateral to the Vanta Network.
 - `--network` - Network to connect to (default: `finney`)
 - `--amount` - Amount of Theta to deposit (prompted if omitted)
 
+If the validator answers that the deposit was not confirmed (a 503 with `outcome_unknown`), or no answer comes back (a dropped connection, a proxy's error page), the command says the deposit may still land. Check `vanta collateral list` before depositing again.
+
 #### List Collateral Balance
 ```bash
 vanta collateral list [OPTIONS]
@@ -123,6 +125,22 @@ For a hotkey whose account is open the command only says so, unless the opening 
 - `--tier` - Leverage tier before 2026-12-12 00:00 UTC: 1 Base, 2 Boost I, 3 Boost II (prompted when omitted)
 - `--drawdown-tier` - Drawdown tier: standard, medium or high (prompted when omitted)
 - `--account-size` - Account size in dollars from 2026-12-12 00:00 UTC: 25000, 50000 or 100000 (prompted when omitted)
+- `--referral` - Hotkey of the permissionless entity miner that referred you (optional). It is signed with the request and recorded on the account for good: the referral earns its share of the account's payouts while the account is open, whichever terminal your orders go through
+- `--prompt/--no-prompt` - Whether to prompt for confirmation
+
+Under the [burn rules](miner.md#accounts-opened-under-the-burn-rules) the collateral the opening prices is burned at opening instead of locked; the rest of the deposit stays withdrawable. When the quote says the opening burns (`burns_collateral`), the command warns of it and shows the theta burned and its dollar cost, and confirming signs your consent to the burn (`burn_collateral`). The request always signs the subnet it is for (`netuid`, from `--network`), which an opening under the burn rules requires, and `--referral` when given.
+
+#### Close Account
+```bash
+vanta account close [OPTIONS]
+```
+Close for good an account opened under the [burn rules](miner.md#accounts-opened-under-the-burn-rules), once every position is closed: nothing is slashed, payouts not yet received are forfeited, and the reply says whether the opening cost is refunded (in dollars, paid as emission over about 7 days, when the net PnL since the account was funded is above it). An account at or past a loss limit, or under plagiarism review, cannot be closed. The request is signed by your coldkey for the network's subnet. An account that locks its collateral closes by withdrawing into the locked theta (`vanta collateral withdraw`) instead.
+
+**Options:**
+- `--wallet-name, --name` - Name of the wallet (required)
+- `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)
+- `--hotkey, --wallet_hotkey` - Hotkey name
+- `--network` - Network to connect to (default: `finney`)
 - `--prompt/--no-prompt` - Whether to prompt for confirmation
 
 ### Miner Data
@@ -156,7 +174,16 @@ These commands are for entity miners. See the [entity miner guide](entity_miner.
 ```bash
 vanta entity register [OPTIONS]
 ```
-Register your hotkey as an entity on the Vanta Network.
+Register your hotkey as an entity on the Vanta Network, or add a role to a registered entity. Each role costs 1,000 Theta.
+
+**Additional options:**
+- `--role` - `entity_miner` (default: creates subaccounts) or `permissionless_entity_miner` (relays orders its traders sign, see [Permissionless Entity Miners](entity_miner.md#permissionless-entity-miners))
+- `--take` - Profit share of a permissionless entity miner, e.g. `0.2` for 20% (from 0.2 to 1.0, both included). Required for `permissionless_entity_miner` (prompted when omitted)
+
+```bash
+# Register as a permissionless entity miner, or add the role to an entity miner
+vanta entity register --wallet-name <wallet> --hotkey <entity> --role permissionless_entity_miner --take 0.2
+```
 
 #### Create Subaccount
 ```bash
@@ -174,7 +201,13 @@ vanta entity apikey [OPTIONS]
 ```
 Request or retrieve the API key your entity miner uses to connect to validators.
 
-All entity commands accept `--wallet-name`, `--wallet-path`, `--hotkey` and `--network` as above. `register` and `create-subaccount` also accept `--prompt/--no-prompt`.
+#### Close Permissionless Entity Miner
+```bash
+vanta entity close [OPTIONS]
+```
+Close your permissionless entity miner for good: validators refuse the orders it relays, traders can no longer name it as their referral, and its referral and terminal shares are paid to no one (they go to the other miners). Signed by your coldkey for `--network`. An entity miner role the hotkey also holds, and its subaccounts, are not affected.
+
+All entity commands accept `--wallet-name`, `--wallet-path`, `--hotkey` and `--network` as above. `register`, `create-subaccount` and `close` also accept `--prompt/--no-prompt`.
 
 ## License
 The MIT License (MIT)

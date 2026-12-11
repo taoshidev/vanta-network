@@ -72,7 +72,7 @@ OPENED = {"successfully_processed": True,
           "account": {"account_size": 50_000.0, "opening_leverage_tier": 3, "drawdown_tier": "medium",
                       "miner_share": 0.8, "asset_class": "all_markets", "locked_theta": 7.0, "opening_price_usd": 100.0}}
 SIGNED_FIELDS = {"leverage_tier", "drawdown_tier", "confirmed_collateral_pct", "miner_coldkey", "miner_hotkey", "nonce",
-                 "timestamp"}
+                 "timestamp", "netuid"}
 
 
 def _text(result) -> str:
@@ -131,6 +131,25 @@ class TestAccountOpenCommand(unittest.TestCase):
         text = _text(result)
         self.assertIn("You are paid 80% of every payout; the other 20% goes to the other miners", text)
         self.assertIn("Paid to you", text)
+
+    def test_the_burn_consent_follows_the_quote_and_the_referral_is_signed(self):
+        referral = Keypair.create_from_uri("//Charlie").ss58_address
+        result = self._run("--drawdown-tier", "medium", "--account-size", "50000", "--referral", referral,
+                           "--no-prompt", quote={**QUOTE, "burns_collateral": True})
+        payload = self._opening()
+        signed_fields = SIGNED_FIELDS | {"account_size", "burn_collateral", "referral_hotkey"}
+        self.assertEqual(set(payload), signed_fields | {"signature"})
+        self.assertEqual((payload["burn_collateral"], payload["referral_hotkey"], payload["netuid"]),
+                         (True, referral, 8))
+        signed = json.dumps({**{field: payload[field] for field in signed_fields}, "action": "account_open"},
+                            sort_keys=True).encode("utf-8")
+        self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
+        self.assertIn("This opening burns the collateral it locks", _text(result))
+        # A quote without the burn: no consent is signed, and no warning shown
+        self.requests.clear()
+        result = self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt")
+        self.assertNotIn("burn_collateral", self._opening())
+        self.assertNotIn("burns the collateral", _text(result))
 
     def test_the_quote_shows_each_sizes_deposit(self):
         text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt"))

@@ -195,8 +195,11 @@ class OrderProcessor:
         now_ms: int,
         received_ms: Optional[int] = None,
         speed_bumped: bool = False,
+        relay_hotkey: Optional[str] = None,
     ) -> OrderProcessingResult:
-        """speed_bumped: the account's speed bump held the request, which is processed at now_ms as if it arrived then."""
+        """speed_bumped: the account's speed bump held the request, which is processed at now_ms as if it arrived then.
+        relay_hotkey is the permissionless entity miner that relayed a trader's order, recorded on every
+        order this signal creates (and on the fills and brackets that later come from them)."""
         order_uuid = order_uuid or str(uuid.uuid4())
         execution_type = signal.execution_type
         # The signal is processed as it arrives unless the caller says when it arrived
@@ -204,15 +207,16 @@ class OrderProcessor:
 
         if execution_type == ExecutionType.MARKET:
             return self.process_market_order(hotkey, signal, order_uuid, now_ms, received_ms=received_ms,
-                                             speed_bumped=speed_bumped)
+                                             speed_bumped=speed_bumped, relay_hotkey=relay_hotkey)
 
         elif execution_type == ExecutionType.FLAT_ALL:
             return self.process_flat_all(hotkey, order_uuid, now_ms, received_ms=received_ms,
-                                         speed_bumped=speed_bumped)
+                                         speed_bumped=speed_bumped, relay_hotkey=relay_hotkey)
 
         elif execution_type in (ExecutionType.LIMIT, ExecutionType.BRACKET, ExecutionType.STOP_LIMIT):
             order = self.process_unfilled_order(hotkey, signal, order_uuid, now_ms, execution_type,
-                                                received_ms=received_ms, speed_bumped=speed_bumped)
+                                                received_ms=received_ms, speed_bumped=speed_bumped,
+                                                relay_hotkey=relay_hotkey)
             return OrderProcessingResult(execution_type=execution_type, order=order, should_track_uuid=True)
 
         elif execution_type == ExecutionType.LIMIT_CANCEL:
@@ -221,7 +225,7 @@ class OrderProcessor:
 
         elif execution_type == ExecutionType.LIMIT_EDIT:
             order = self.process_limit_edit(hotkey, signal, order_uuid, now_ms, received_ms=received_ms,
-                                            speed_bumped=speed_bumped)
+                                            speed_bumped=speed_bumped, relay_hotkey=relay_hotkey)
             return OrderProcessingResult(execution_type=ExecutionType.LIMIT_EDIT, order=order, should_track_uuid=False)
 
         else:
@@ -235,6 +239,7 @@ class OrderProcessor:
         now_ms: int,
         received_ms: Optional[int] = None,
         speed_bumped: bool = False,
+        relay_hotkey: Optional[str] = None,
     ) -> OrderProcessingResult:
         order_size = OrderSize(leverage=signal.leverage, value=signal.value, quantity=signal.quantity)
         trade_pair = _validate_required(signal.trade_pair, TradePair)
@@ -261,6 +266,7 @@ class OrderProcessor:
             # Held, the brackets were set against an older price: an order they no longer fit is refused, not
             # filled without them
             bracket_orders=signal.bracket_orders if speed_bumped else None,
+            relay_hotkey=relay_hotkey,
         )
         if result is None:
             return OrderProcessingResult(ExecutionType.MARKET)
@@ -299,6 +305,7 @@ class OrderProcessor:
         now_ms: int,
         received_ms: Optional[int] = None,
         speed_bumped: bool = False,
+        relay_hotkey: Optional[str] = None,
     ) -> OrderProcessingResult:
         close_all = bool(order_uuid and order_uuid.strip().upper() == "ALL")
         position_uuids = None if close_all else [u.strip() for u in order_uuid.split(',')] if order_uuid else []
@@ -309,6 +316,7 @@ class OrderProcessor:
             now_ms=now_ms,
             received_ms=received_ms,
             max_price_age_ms=_max_price_age_ms(speed_bumped),
+            relay_hotkey=relay_hotkey,
         )
         self._cancel_brackets_of_closed_pairs(hotkey, closed_trade_pair_ids, now_ms)
         return OrderProcessingResult(execution_type=ExecutionType.FLAT_ALL, should_track_uuid=True)
@@ -418,6 +426,7 @@ class OrderProcessor:
         is_edit: bool = False,
         received_ms: Optional[int] = None,
         speed_bumped: bool = False,
+        relay_hotkey: Optional[str] = None,
     ) -> Order:
         if execution_type == ExecutionType.BRACKET:
             # Default bracket_pct=1.0 when no explicit size is provided.
@@ -451,6 +460,7 @@ class OrderProcessor:
             bracket_orders=signal.bracket_orders,
             bracket_pct=signal.bracket_pct,
             src=order_src,
+            relay_hotkey=relay_hotkey,
         )
         if execution_type == ExecutionType.BRACKET:
             # BRACKET orders never carry a limit_price.
@@ -490,7 +500,9 @@ class OrderProcessor:
         now_ms: int,
         received_ms: Optional[int] = None,
         speed_bumped: bool = False,
+        relay_hotkey: Optional[str] = None,
     ) -> Optional[Order]:
+        """The edited order is recorded as relayed by whoever relayed the edit, the trader's latest instruction."""
         existing_order_dict = self.limit_order_client.get_limit_order_by_uuid(hotkey, order_uuid)
 
         # If the envelope uuid is also listed in bracket_orders, defer to the
@@ -514,18 +526,18 @@ class OrderProcessor:
             edit_signal = signal.model_copy(update={"execution_type": existing_order.execution_type})
             return self.process_unfilled_order(
                 hotkey, edit_signal, order_uuid, now_ms, existing_order.execution_type, is_edit=True,
-                received_ms=received_ms, speed_bumped=speed_bumped,
+                received_ms=received_ms, speed_bumped=speed_bumped, relay_hotkey=relay_hotkey,
             )
 
         if signal.bracket_orders:
             return self._apply_bulk_bracket_update(hotkey, signal, now_ms, received_ms=received_ms,
-                                                   speed_bumped=speed_bumped)
+                                                   speed_bumped=speed_bumped, relay_hotkey=relay_hotkey)
 
         raise SignalException(f"Cannot edit order {order_uuid}: order not found")
 
     def _apply_bulk_bracket_update(
         self, hotkey: str, signal: Signal, now_ms: int, received_ms: Optional[int] = None,
-        speed_bumped: bool = False,
+        speed_bumped: bool = False, relay_hotkey: Optional[str] = None,
     ) -> Optional[Order]:
         trade_pair = _validate_required(signal.trade_pair, TradePair)
         processed_orders: list[Order] = []
@@ -551,7 +563,7 @@ class OrderProcessor:
             order = self.process_unfilled_order(
                 hotkey, bracket_signal, bracket_uuid, now_ms,
                 ExecutionType.BRACKET, is_edit=bool(existing_bracket), received_ms=received_ms,
-                speed_bumped=speed_bumped,
+                speed_bumped=speed_bumped, relay_hotkey=relay_hotkey,
             )
             processed_orders.append(order)
 

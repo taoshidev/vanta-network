@@ -226,7 +226,9 @@ class MinerRestServer(BaseRestServer):
             logger.info(f"Order {order_uuid} processed in {result.get('processing_time', 0):.2f}s: success={result.get('success')}")
 
             # 4. Return formatted response
-            status_code = 200 if result.get('success') else 400
+            # 503 when the order could not be confirmed (the network was unreachable, or the miner failed while
+            # sending): it may or may not be live. 400 is a rejection
+            status_code = 200 if result.get('success') else (503 if result.get('retryable') else 400)
             return jsonify(result), status_code
 
         except Exception as e:
@@ -246,9 +248,12 @@ class MinerRestServer(BaseRestServer):
         Response (200 OK):
         {
             "order_uuid": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-            "status": "completed" | "failed" | "not_found",
+            "status": "completed" | "failed" | "unconfirmed" | "not_found",
             "details": {...}  // Signal data if found
         }
+
+        unconfirmed: the send could not be confirmed (the mothership was unreachable or kept asking for a retry, or
+        sending failed), so the order may or may not be live on the network.
         """
         # 1. Validate API key
         api_key = self._get_api_key_safe()
@@ -277,11 +282,11 @@ class MinerRestServer(BaseRestServer):
 
             # Check failed_signals/
             if os.path.exists(failed_file):
-                signal_data = ValiBkpUtils.get_file(failed_file)
+                details = json.loads(ValiBkpUtils.get_file(failed_file))
                 return jsonify({
                     'order_uuid': order_uuid,
-                    'status': 'failed',
-                    'details': json.loads(signal_data)
+                    'status': 'unconfirmed' if isinstance(details, dict) and details.get('unconfirmed') else 'failed',
+                    'details': details
                 }), 200
 
             # Not found

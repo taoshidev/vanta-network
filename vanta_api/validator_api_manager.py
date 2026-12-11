@@ -17,7 +17,8 @@ class ValidatorAPIManager:
                  api_host=None,
                  api_rest_port=None,
                  api_ws_port=None,
-                 is_mainnet=True):
+                 is_mainnet=True,
+                 netuid=None):
         """Initialize API management with server configurations.
 
         Uses spawn_process() for process management with:
@@ -42,6 +43,7 @@ class ValidatorAPIManager:
 
         self.refresh_interval = refresh_interval
         self.is_mainnet = is_mainnet
+        self.netuid = netuid  # passed to the REST server, which requires it in coldkey-signed entity requests
 
         # Store API configuration (use ValiConfig defaults if not provided)
         self.api_host = api_host if api_host is not None else ValiConfig.REST_API_HOST
@@ -93,7 +95,8 @@ class ValidatorAPIManager:
             # Pass host/port configuration to REST server
             flask_host=self.api_host,
             flask_port=self.api_rest_port,
-            is_mainnet=self.is_mainnet
+            is_mainnet=self.is_mainnet,
+            netuid=self.netuid
         )
         print(f"REST API server spawned (PID: {self.rest_handle.pid})")
 

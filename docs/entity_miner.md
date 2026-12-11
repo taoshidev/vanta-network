@@ -8,19 +8,87 @@ The **entity hotkey** identifies the operator on the validator. Under it, the en
 
 **Key rule: Entity hotkeys cannot submit orders directly. Only subaccounts can place trades.**
 
+An entity can also register as a **permissionless entity miner** (PEM): a venue that relays orders its traders sign themselves, where each trader is a miner with their own hotkey rather than a subaccount. The two are roles of the same entity, and one hotkey can hold both. See [Permissionless Entity Miners](#permissionless-entity-miners).
+
 ## Basic Rules
 
 1. Entity hotkeys must be registered on the Bittensor network and have sufficient Theta collateral.
-2. An entity pays a one-time registration fee of **1,000 Theta**, which is permanently slashed on registration.
+2. An entity pays a one-time registration fee of **1,000 Theta** for each role it registers (`entity_miner`, `permissionless_entity_miner`), permanently slashed on registration.
 3. Each subaccount requires collateral proportional to its account size (see [Collateral Requirements](#collateral-requirements)).
 4. Each subaccount selects an asset class (`crypto`, `forex`, `equities`, `commodities`, `hl_all`, or `all_markets`) at creation. It **cannot be changed by the entity**; the one exception is promotion onto a pro account, which moves the subaccount to `all_markets` (see [Pro account size](#pro-account-size)). HyperLiquid-linked subaccounts always use `hl_all`.
 5. New subaccounts enter a **challenge period** with stricter thresholds; HL-linked subaccounts also trade at reduced leverage during it (see [Challenge Period](#challenge-period--subaccount-lifecycle)).
 6. Entity hotkeys **cannot place orders**. Orders must be submitted using the subaccount's synthetic hotkey.
 7. Subaccounts follow the same trading rules as regular miners: uni-directional positions, leverage limits, market hours and per-session order types ([Market Hours and Order Types](miner.md#market-hours-and-order-types)), rate limits, etc. That includes the ban on latency arbitrage: each subaccount is scored on its own fills and gets its own [speed bump](miner.md#latency-arbitrage-and-the-speed-bump), which holds every request sent for it for 3 seconds and shows as `speed_bump` on the subaccount dashboard. HL-linked subaccounts are not scored and never get one.
-8. A maximum of **10 entities** can be registered on the network at any time.
+8. A maximum of **100 entities** can be registered on the network at any time, counted by hotkey: an entity holding both roles counts once, and a permissionless entity miner holding no other role that has closed or been blacklisted does not count.
 9. Each entity supports multiple subaccounts.
 10. **CRITICAL**: Never reuse synthetic hotkeys from eliminated subaccounts. Eliminated synthetic hotkeys are permanently blacklisted.
 11. Subaccounts are eliminated for inactivity: a subaccount in any trading bucket — `SUBACCOUNT_CHALLENGE`, `SUBACCOUNT_FUNDED`, `SUBACCOUNT_ALPHA`, or any pro bucket — that goes **60 days** without submitting a single order is eliminated with reason `INACTIVE`, the same rule applied to regular miners. This does not apply to the entity hotkey itself, which never submits orders.
+
+## Permissionless Entity Miners
+
+A permissionless entity miner is a venue or order router. It runs its own interface and infrastructure, onboards traders, and relays the orders they sign to the validators. Anyone can run one.
+
+Its traders are **not subaccounts**. Each trader is a miner with their own hotkey registered on the subnet, trading on the [standard account track](miner.md#standard-account-track) under that hotkey and paid by the network directly. The PEM never holds a trader's keys or collateral, and posts no collateral for them.
+
+### Registering the role
+
+```bash
+# A new entity, or an entity miner adding the role
+vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --role permissionless_entity_miner --take 0.2
+```
+
+- The role costs **1,000 Theta** (`ValiConfig.PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE`), slashed from the entity's collateral, whether the hotkey is new or already registered as an entity miner. An entity miner registers the role with the same command; a PEM adds the entity miner role with `--role entity_miner` (the default), for its own fee. An entity that is already registered pays the fee from the collateral its subaccounts do not require (its balance less their cross-margin requirement); with less than the fee there, registration is refused.
+- A hotkey with an elimination on record, for any reason, cannot register the role, since validators refuse the orders an eliminated relay sends. That includes a hotkey that was deregistered and registered again, whose `DEREGISTERED` elimination stays until it is reverted. It is refused before any fee is taken, and the refusal names the elimination's reason. Register the role with a hotkey that has not been eliminated, or contact the team if you believe the elimination is in error.
+- Vanta Partner affiliates can register the role **without the 1000 theta fee**. Reach out to the team if you are interested in becoming a Vanta Partner.
+- A successful registration returns the entity's validator API key (`api_key`), the same one `vanta entity apikey` / `POST /request-api-key` returns.
+- `--take` is the PEM's profit share of the PnL its traders make through it: from **20%** (`ValiConfig.PEM_MIN_TAKE`) to **100%** (`ValiConfig.PEM_MAX_TAKE`), both included; a take outside that range is refused. It is set at registration and cannot be changed yet.
+- The hotkey goes to the `ENTITY` bucket, like any entity: it receives the entity dust weight and cannot place orders. A hotkey holding only this role cannot create subaccounts.
+
+### How traders join
+
+The PEM's interface creates the trader's keys **on the trader's device** and prepares each step; the trader's keys sign it, and the PEM may submit it. Every step uses the network's existing endpoints, which accept a request from any sender as long as the trader's key signed it.
+
+| Step | What is signed | Submitted to |
+|------|----------------|--------------|
+| Register the hotkey on the subnet | The trader's coldkey (`burned_register`) | The chain |
+| Deposit collateral | The trader's coldkey signs the stake transfer extrinsic | `POST /collateral/deposit` |
+| Open the standard account | The trader's coldkey signs the opening request, naming the PEM as `referral_hotkey` | `POST /account/open` |
+| Withdraw collateral | The trader's coldkey signs the withdrawal request | `POST /collateral/withdraw` |
+
+These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_VERSION`, so a PEM's client sends a version at or above it. See [validator_rest_server.md](validator_rest_server.md).
+
+**Referral.** The PEM that brings a trader in is recorded on the trader's account when it opens: the trader's coldkey signs the PEM's hotkey as `referral_hotkey` in the opening request (`vanta account open --referral <pem_hotkey>`). The mothership checks that it holds this role, is not eliminated and is not the trader's own hotkey, and refuses the opening otherwise, before anything is burned or locked. The referral never changes: it stays the PEM's for as long as the account is open, whichever terminal the trader's orders go through, and a trader who wants another PEM opens a new account. Accounts opened without one, including every account opened before referrals existed, have no referral.
+
+### Relaying orders
+
+1. The trader's device builds the order payload, which names the trader, the PEM's hotkey as `relay_hotkey`, the netuid and the time, and signs it with the trader's hotkey. The format is in [pem_envelope.md](pem_envelope.md).
+2. The PEM posts the payload and signature unchanged to its entity miner's `POST /api/pem/submit-order` ([entity_miner_rest_server.md](entity_miner_rest_server.md#relay-a-traders-order)), which sends them to the validators in `SendSignal`.
+3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules, rate limit and [speed bump](miner.md#latency-arbitrage-and-the-speed-bump) (not the PEM's). Each signed payload is accepted once.
+
+Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The terminal share follows these orders: each week it goes to the PEMs whose orders realized the trader's profit (see below).
+
+### Closing and the blacklist
+
+- A PEM closes itself for good with `vanta entity close` (`POST /entity/close`, signed by its coldkey). An admin may also **blacklist** it (`POST /admin/entity-blacklist`), and lift the blacklist later.
+- While closed or blacklisted, a PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares are paid to no one (they go to the other miners). A PEM holding no other role frees its entity slot.
+- A lifted blacklist restores all of that, including the shares of the weeks it was blacklisted. A close is never undone.
+- An entity miner role the hotkey also holds, and its subaccounts, are not affected.
+
+### Profit share
+
+A trader's gross weekly payout F (its realized PnL above the high-water mark, scaled and withheld as for any standard account, before the account's miner share: 80% for an account opened from 2026-12-12 00:00 UTC on, 100% before) is split, recomputed at every weight setting:
+
+- **Referral**: the PEM named at opening is paid (`pem_take` − 1%) × F, whichever terminal the trader used that week.
+- **Terminal**: 1% × F (`ValiConfig.PEM_TERMINAL_SHARE`) goes to the PEMs that relayed the trader's orders, in proportion to the profit each one's orders realized that week. A PEM whose orders lost on balance gets none of it. The part earned by orders the trader sent directly, and all of it in a week no group made a profit, is paid to no one: it goes to the other miners, as any weight not owed does.
+- **Trader**: F less what the PEMs are paid, but at most its miner share of F and, with a referral, at most (1 − `pem_take`) × F. On the 80% miner share, a 20% take leaves the trader 80% (referral 19%, relays 1%), a 30% take 70% (referral 29%), a 100% take nothing. With no referral the trader keeps 80% and a relay is paid its 1% from the other 20%. An account opened before 2026-12-12 00:00 UTC (100% miner share) keeps 80% with a 20% referral, and with no referral 99% when a relay earned the 1%, else all of it.
+
+For example, a trader on the 80% miner share with a 20% referral and a gross payout F of $1,000, whose week realized $300 through PEM A, −$100 through A, $100 through PEM B and $200 sent directly: the referral is paid $190, A $4 (200 of the 500 in profit), B $2, the trader $800, and the remaining $4 (the direct orders' part of the 1%) goes to the other miners.
+
+A PEM is paid its shares as emission to its own hotkey, the way a standard account is paid: its weight is capped at what it is still owed, a week's shortfall carries to the next, and when the week's emissions do not cover everything owed it is cut pro rata like everyone else. A hotkey that is also an entity miner counts the emission it receives against its subaccounts' payout and its shares in proportion to what each is owed. Shares are paid only while the PEM is active and registered on the subnet: a closed or blacklisted PEM's shares are paid to no one (its traders still keep at most their miner share; a lifted blacklist is owed the weeks it missed again), and one that is not registered is owed them until it is.
+
+A PEM reads the traders that named it as their referral with `GET /entity/<pem_hotkey>/traders`, and its shares by week and trader with `GET /entity/<pem_hotkey>/splits` ([validator_rest_server.md](validator_rest_server.md#get-a-pems-traders)), with its own API key or hotkey signature.
+
+**Reading traders' data.** On the endpoints that return one hotkey's data (`/miner/<hotkey>`, `/miner-positions/<hotkey>`, the ledgers, `/orders/<hotkey>`, ...), a PEM's validator API key (`vanta entity apikey`, tier 200) or its hotkey's signature reads the PEM itself and its traders: every account that named it as its referral, and every hotkey with an order it relayed ([validator_rest_server.md](validator_rest_server.md#reading-one-hotkeys-data)). Any other hotkey answers `403`. The bulk endpoints (`/miner-positions`, `/validator-checkpoint`, `/statistics`, ...) are not scoped: the key reads them at its tier, every miner included.
 
 ## Collateral Requirements
 
@@ -32,7 +100,7 @@ When a subaccount is created, the registration fee is burned from the entity's c
 
 | Created into | Priced by | CPT | Fee at $100,000 | Fee at $10,000 |
 |---|---|---|---|---|
-| Entity registration (one-time) | — | — | 1,000 Theta | — |
+| Entity registration (one-time, per role) | — | — | 1,000 Theta | — |
 | `SUBACCOUNT_CHALLENGE` or `PRO_CHALLENGE_DIRECT` | 5% daily loss limit (default) | 1,500 | 66.67 Theta | 13.33 Theta |
 | `SUBACCOUNT_CHALLENGE` or `PRO_CHALLENGE_DIRECT` | 3% daily loss limit | 2,500 | 40 Theta | 8 Theta |
 | Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 5% EOD limit | 400 | 250 Theta | 50 Theta |
@@ -706,13 +774,15 @@ vanta entity register --wallet-name <wallet> --wallet-hotkey <entity>
 vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --network test
 ```
 
-`vanta entity register`, `vanta entity apikey` and subaccount creation need vanta-cli 3.3.0 or later; the validator answers an older client's request with a 400 naming that version.
+`vanta entity register`, `vanta entity apikey` and subaccount creation need the latest vanta-cli; the validator answers an older client's request with a 400 asking to update.
 
 On success, the entity hotkey is assigned to the `ENTITY` bucket and receives a baseline 4× dust weight in the incentive system.
 
+To register as a [permissionless entity miner](#permissionless-entity-miners) instead, or to add that role to a registered entity, pass `--role permissionless_entity_miner --take <share>`. Each role costs its own 1,000 Theta.
+
 ### 7. Obtain Validator API Key
 
-After registering your entity, request a validator API key. This key authenticates the entity miner gateway's WebSocket connection to the validator, which is required for real-time subaccount dashboard streaming.
+Registration already returns your validator API key (shown by `vanta entity register`); the command below returns the same key again if you need it. This key authenticates the entity miner gateway's WebSocket connection to the validator, which is required for real-time subaccount dashboard streaming.
 
 ```bash
 # Mainnet
@@ -974,7 +1044,7 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 
 | Method | Endpoint | Description                                                       |
 |---|---|-------------------------------------------------------------------|
-| POST | `/entity/register` | Register a new entity (requires coldkey signature + 1,000 Theta)  |
+| POST | `/entity/register` | Register a new entity or add a role to one (requires coldkey signature + 1,000 Theta per role) |
 | POST | `/entity/create-subaccount` | Create a subaccount (requires coldkey signature + collateral)     |
 | GET | `/entity/<entity_hotkey>` | Get entity data and subaccount list                               |
 | GET | `/entities` | List all registered entities (an entity's key: its own entity only) |
@@ -989,15 +1059,19 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 {
   "entity_coldkey": "<coldkey_ss58>",
   "entity_hotkey": "<hotkey_ss58>",
-  "nonce": "<single_use_string>",
-  "timestamp": 1733300000000,
+  "role": "entity_miner",
+  "network": "finney",
+  "nonce": "a-single-use-string",
+  "timestamp": 1795000000000,
   "signature": "<coldkey_signature>"
 }
 ```
 
-The signature is produced by signing `{"action": "entity_register", "entity_coldkey": "...", "entity_hotkey": "...", "nonce": "...", "timestamp": ...}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body.
+The signature is produced by signing `{"action": "entity_register", "entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
 
-Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window; a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 naming vanta-cli >= 3.3.0. vanta-cli 3.3.0 and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
+To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (from 0.2 to 1.0, both included; outside that range a 400, before the signature check), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
+
+Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window, and a request signed before the validator's REST server started is refused (sign it again); a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 asking for the latest vanta-cli (`/entity/register` and `/request-api-key` also sign `network`). The latest vanta-cli and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
 
 #### POST /entity/create-subaccount
 
@@ -1039,6 +1113,7 @@ Response:
 |---|---|---|
 | POST | `/api/create-subaccount` | Create a standard subaccount (proxies to validator) |
 | POST | `/api/promote` | Promote a subaccount a step up the pro track (proxies to validator) |
+| POST | `/api/pem/submit-order` | Relay an order a trader signed, as a permissionless entity miner ([details](entity_miner_rest_server.md#relay-a-traders-order)) |
 | GET | `/api/health` | Health check |
 
 #### POST /api/promote
@@ -1115,7 +1190,8 @@ Each subaccount is identified by a synthetic hotkey with the format `{entity_hot
 
 | Constraint                                    | Value                                  |
 |------------------------------------------------|----------------------------------------|
-| Max entities on the network                   | 10                                     |
+| Max entities on the network                   | 10, by hotkey (both roles count once)  |
+| Permissionless entity miner profit share      | At least 20%, set at registration      |
 | Max account size per subaccount               | $100,000 USD                           |
 | Challenge period return threshold             | 10% crypto/equities/commodities/multi-class, 8% forex; on equity, held 3 minutes |
 | Challenge period drawdown threshold (trailing) | 5%                                     |

@@ -16,6 +16,7 @@ from bittensor_wallet import Keypair
 from flask import Flask
 
 from vali_objects.vali_config import ValiConfig
+from vanta_cli.src.config import VANTA_CLI_VERSION
 from vanta_api.nonce_manager import NonceManager
 from vanta_api.validator_rest_server import ValidatorRestServer
 
@@ -38,6 +39,7 @@ def _server():
     server.api_keys_data = {key: {"tier": tier} for key, (_, tier) in KEYS.items()}
     server.api_key_to_alias = {key: alias for key, (alias, _) in KEYS.items()}
     server.nonce_manager = NonceManager()
+    server.network = "finney"
     server.check_vanta_cli_version = MagicMock(return_value=None)
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
 
@@ -78,6 +80,7 @@ class TestSignedEntityRequests(unittest.TestCase):
         app.route("/admin/rebuild-account/<hotkey>", methods=["POST"])(s.rebuild_miner_account)
         self.client = app.test_client()
         self.keys = {"entity_coldkey": COLDKEY.ss58_address, "entity_hotkey": ENTITY.ss58_address}
+        self.registration = {**self.keys, "role": "entity_miner", "network": "finney"}
 
     def _post(self, path, body, key=None):
         headers = {"Authorization": f"Bearer {key}"} if key else {}
@@ -86,7 +89,7 @@ class TestSignedEntityRequests(unittest.TestCase):
     # ---------------------------------------------------------------- signed requests
 
     def test_register_accepts_a_signed_request_once(self):
-        body = _signed("entity_register", self.keys)
+        body = _signed("entity_register", self.registration)
         self.assertEqual(self._post("/entity/register", body).status_code, 200)
         self.assertEqual(self._post("/entity/register", body).status_code, 401)
         self.server._entity_client.register_entity.assert_called_once()
@@ -94,19 +97,19 @@ class TestSignedEntityRequests(unittest.TestCase):
     def test_register_requires_nonce_and_timestamp(self):
         for missing in ("nonce", "timestamp"):
             with self.subTest(missing=missing):
-                body = _signed("entity_register", self.keys)
+                body = _signed("entity_register", self.registration)
                 del body[missing]
                 resp = self._post("/entity/register", body)
                 self.assertEqual(resp.status_code, 400)
-                self.assertIn(ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION, resp.get_json()["error"])
+                self.assertIn(f"update vanta-cli to {VANTA_CLI_VERSION}", resp.get_json()["error"])
 
     def test_signature_is_bound_to_its_action(self):
-        body = _signed("request_api_key", self.keys)
+        body = _signed("request_api_key", self.registration)
         self.assertEqual(self._post("/entity/register", body).status_code, 401)
         self.server._entity_client.register_entity.assert_not_called()
 
     def test_timestamp_outside_the_window_is_refused(self):
-        body = {**self.keys, "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000) - 3_600_000}
+        body = {**self.registration, "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000) - 3_600_000}
         message = json.dumps({**body, "action": "entity_register"}, sort_keys=True).encode("utf-8")
         body["signature"] = COLDKEY.sign(message).hex()
         self.assertEqual(self._post("/entity/register", body).status_code, 401)
@@ -115,7 +118,7 @@ class TestSignedEntityRequests(unittest.TestCase):
         for field, value in (("entity_coldkey", "not-ss58"), ("entity_hotkey", "not-ss58"),
                              ("signature", "zz"), ("timestamp", "soon")):
             with self.subTest(field=field):
-                body = _signed("entity_register", self.keys)
+                body = _signed("entity_register", self.registration)
                 body[field] = value
                 self.assertEqual(self._post("/entity/register", body).status_code, 400)
 
@@ -152,7 +155,7 @@ class TestSignedEntityRequests(unittest.TestCase):
 
     def test_payout_for_an_entity_key_covers_its_own_subaccounts(self):
         body = {"subaccount_uuid": "u", "start_time_ms": 0}
-        for key, status in (("entity-key", 200), ("admin", 200), ("operator-200", 200), ("other-entity-key", 403)):
+        for key, status in (("entity-key", 200), ("admin", 200), ("operator-200", 403), ("other-entity-key", 403)):
             with self.subTest(key=key):
                 self.assertEqual(self._post("/entity/subaccount/payout", body, key).status_code, status)
 
