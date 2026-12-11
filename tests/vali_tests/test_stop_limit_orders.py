@@ -164,28 +164,38 @@ class TestStopLimitOrders(TestBase):
         orders = self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
         self.assertEqual(orders[0].stop_condition, StopCondition.LTE)
 
-    def test_submit_stop_limit_does_not_fill_immediately(self):
-        """Test that stop-limit orders are never filled immediately, even if price already past stop"""
-        # Set price that would trigger the stop (price >= stop_price for GTE)
-        trigger_price_source = self.create_test_price_source(60000.0, bid=60000.0, ask=60000.0)
-        self.live_price_fetcher_client.set_test_price_source(self.DEFAULT_TRADE_PAIR, trigger_price_source)
+    def test_submit_stop_limit_already_crossed_is_rejected_while_the_market_is_open(self):
+        """A stop-limit is never filled on submission: only a LIMIT order fills when its trigger is already crossed,
+        so a stop-limit whose stop the live price is already past is rejected, and nothing is stored or filled"""
+        self.live_price_fetcher_client.set_test_market_open(True)
+        # The price (60,000) is already past the GTE stop (55,000)
+        self.live_price_fetcher_client.set_test_price_source(
+            self.DEFAULT_TRADE_PAIR, self.create_test_price_source(60000.0, bid=60000.0, ask=60000.0))
+        order = self.create_stop_limit_order(stop_price=55000.0, stop_condition=StopCondition.GTE, limit_price=56000.0)
 
-        order = self.create_stop_limit_order(
-            stop_price=55000.0,
-            stop_condition=StopCondition.GTE,
-            limit_price=56000.0
-        )
+        with self.assertRaises(SignalException) as context:
+            self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, order)
 
-        result = self.limit_order_client.process_limit_order(
-            self.DEFAULT_MINER_HOTKEY, order
-        )
+        self.assertIn("already crossed", str(context.exception))
+        self.assertEqual(self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR), [])
+        self.assertEqual(self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY), [])
+
+    def test_submit_stop_limit_already_crossed_waits_while_the_market_is_closed(self):
+        """With the market closed nothing is checked against the price on submission: the stop-limit is stored
+        unfilled, not filled"""
+        self.live_price_fetcher_client.set_test_market_open(False)
+        # The price (60,000) is already past the GTE stop (55,000)
+        self.live_price_fetcher_client.set_test_price_source(
+            self.DEFAULT_TRADE_PAIR, self.create_test_price_source(60000.0, bid=60000.0, ask=60000.0))
+        order = self.create_stop_limit_order(stop_price=55000.0, stop_condition=StopCondition.GTE, limit_price=56000.0)
+
+        result = self.limit_order_client.process_limit_order(self.DEFAULT_MINER_HOTKEY, order)
 
         self.assertEqual(result["status"], "success")
-
-        # Order should remain unfilled - stop-limit orders skip immediate fill
         orders = self.get_orders_from_server(self.DEFAULT_MINER_HOTKEY, self.DEFAULT_TRADE_PAIR)
         self.assertEqual(len(orders), 1)
         self.assertEqual(orders[0].src, OrderSource.STOP_LIMIT_UNFILLED)
+        self.assertEqual(self.position_client.get_positions_for_one_hotkey(self.DEFAULT_MINER_HOTKEY), [])
 
     # ============================================================================
     # Test: Validation
