@@ -96,6 +96,70 @@ class ChallengePeriodClient(RPCClientBase):
     def get_bucket_history(self, hotkey) -> list[dict] | None:
         return self._server.get_bucket_history_rpc(hotkey)
 
+    def get_bucket_statistics(self, hotkey: str, bucket: str | None = None, start_ms: int | None = None,
+                              include: list[str] | None = None, limit: int | None = None) -> dict | None:
+        """A miner's bucket segments with the sections asked for (summary, positions, snapshots, stats)."""
+        return self._server.get_bucket_statistics_rpc(hotkey, bucket, start_ms, include, limit)
+
+    def get_bucket_history_checkpoint_dict(self) -> dict:
+        """Bucket segment summaries for the validator checkpoint."""
+        return self._server.get_bucket_history_checkpoint_dict_rpc()
+
+    def sync_bucket_history(self, checkpoint_dict: dict) -> dict:
+        """Merge bucket segment summaries from a validator checkpoint."""
+        return self._server.sync_bucket_history_rpc(checkpoint_dict)
+
+    def get_bucket_segments(self, hotkey: str) -> list[dict]:
+        """A miner's bucket segment summaries, oldest first, without reverted ones."""
+        return self._server.get_bucket_segments_rpc(hotkey)
+
+    def get_payout_records(self, hotkey: str) -> list[dict]:
+        """The payout records pinned on a miner's bucket segments."""
+        return self._server.get_payout_records_rpc(hotkey)
+
+    def admin_update_payout_record(self, hotkey: str, segment_start_ms: int, remove: bool = False,
+                                   recompute: bool = False, dry_run: bool = False) -> Tuple[bool, str, dict | None]:
+        """Remove or recompute a segment's payout record (dry_run: compute without saving).
+        Returns (success, message, record)."""
+        return self._server.admin_update_payout_record_rpc(hotkey, segment_start_ms, remove, recompute, dry_run)
+
+    def get_unrecorded_segment_payouts(self, payee: str) -> list[dict]:
+        """The payee's closed earning segments without a payout record, with what a recompute would pin."""
+        return self._server.get_unrecorded_segment_payouts_rpc(payee)
+
+    def on_positions_changed(self, hotkey: str, position_uuids: list[str], from_ms: int) -> list[dict]:
+        """Recompute the segment payouts after positions were edited or removed, from the payout week
+        of from_ms. Returns one row per segment recomputed."""
+        return self._server.on_positions_changed_rpc(hotkey, position_uuids, from_ms)
+
+    def admin_drop_closed_weeks(self, hotkey: str) -> list[int]:
+        """Drop the frozen payout weeks of the bucket a reset starts over. Returns the week starts dropped."""
+        return self._server.admin_drop_closed_weeks_rpc(hotkey)
+
+    def admin_set_payout_override(self, hotkey: str, segment_start_ms: int, week_start_ms: int,
+                                  payout_usd: float | None = None, clear: bool = False,
+                                  note: str | None = None, emissions_only: bool = False) -> Tuple[bool, str, dict | None]:
+        """Set or clear one segment-week's payout. Returns (success, message, the segment's overrides)."""
+        return self._server.admin_set_payout_override_rpc(hotkey, segment_start_ms, week_start_ms, payout_usd,
+                                                          clear, note, emissions_only)
+
+    def get_payout_overrides(self, hotkey: str) -> list[dict]:
+        """The payout overrides of a miner's segments."""
+        return self._server.get_payout_overrides_rpc(hotkey)
+
+    def get_soft_breach_weeks(self, hotkey: str) -> dict | None:
+        """Week start -> latched calmar breach days."""
+        return self._server.get_soft_breach_weeks_rpc(hotkey)
+
+    def admin_set_soft_breach_week(self, hotkey: str, week_start_ms: int,
+                                   days: list[int] | None) -> Tuple[bool, str]:
+        """Set one week's breached days (None drops the week). Returns (success, message)."""
+        return self._server.admin_set_soft_breach_week_rpc(hotkey, week_start_ms, days)
+
+    def get_drawdown_snapshot_fields(self, hotkeys: list[str] | None = None) -> dict[str, dict]:
+        """Per-hotkey drawdown fields stamped onto account snapshots."""
+        return self._server.get_drawdown_snapshot_fields_rpc(hotkeys)
+
     def set_miner_bucket(
         self,
         hotkey: str,
@@ -136,9 +200,9 @@ class ChallengePeriodClient(RPCClientBase):
         """Remove a miner from active_miners."""
         return self._server.remove_miners_rpc(hotkeys)
 
-    def revert_elimination(self, hotkey: str) -> bool:
+    def revert_elimination(self, hotkey: str, resume_segment: bool = True) -> bool:
         """Remove the ELIMINATED bucket entry, clear the elimination record, and persist to disk."""
-        return self._server.revert_elimination_rpc(hotkey)
+        return self._server.revert_elimination_rpc(hotkey, resume_segment)
 
     def set_miner_drawdown_stats(self, hotkey: str, updates: dict, force: bool = False) -> Tuple[bool, str, dict | None]:
         """Overwrite fields on a miner's drawdown stats. Returns (success, message, resulting stats)."""

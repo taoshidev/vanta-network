@@ -853,7 +853,9 @@ class TestAdminEndpoints(TestBase):
                     self.server._entity_client.reset_mock()
                     response = self.client.post(path + hotkey, json={})
                     self.assertEqual(response.status_code, 200, response.get_json())
-                    self.server._challenge_period_client.revert_elimination.assert_called_with(hotkey)
+                    # A reset wipes the positions, so it does not resume the payout segment
+                    self.server._challenge_period_client.revert_elimination.assert_called_with(
+                        hotkey, **({"resume_segment": False} if path == "/admin/reset/" else {}))
                     if reopened:
                         # The account manager answers for a hotkey without a record, so the call is made for every
                         # real hotkey
