@@ -40,23 +40,25 @@ AccountSize = Annotated[Optional[int], typer.Option(
 )]
 
 
-def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier: str,
-                    confirmed_collateral_pct: float, account_size: Optional[int] = None) -> dict:
-    """The signed request the validator verifies; its nonce and timestamp make it single use. The collateral percentage
-    is the one the miner confirmed from the quote, and the opening is refused if it has risen since. The account size
-    is sent once the drawdown tiers start; before then the size follows the collateral."""
+def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+                    confirmed_collateral_pct: Optional[float] = None, account_size: Optional[int] = None) -> dict:
+    """The signed request the validator verifies; its nonce and timestamp make it single use, and the signature also
+    covers the action (account_open), which is not sent. The collateral percentage is the one the miner confirmed from
+    the quote, and the opening is refused if it has risen since. The account size is sent once the drawdown tiers
+    start; before then the size follows the collateral. Finishing an opening sends none of the three: the account
+    keeps the terms it opened with."""
     opening_data = {
         "leverage_tier": leverage_tier,
-        "drawdown_tier": drawdown_tier,
-        "confirmed_collateral_pct": confirmed_collateral_pct,
         "miner_coldkey": coldkey.ss58_address,
         "miner_hotkey": hotkey_ss58,
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
-    if account_size is not None:
-        opening_data["account_size"] = account_size
-    message = json.dumps(opening_data, sort_keys=True)
+    for field, value in (("drawdown_tier", drawdown_tier), ("confirmed_collateral_pct", confirmed_collateral_pct),
+                         ("account_size", account_size)):
+        if value is not None:
+            opening_data[field] = value
+    message = json.dumps({**opening_data, "action": "account_open"}, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
     return {**opening_data, "signature": signature}
 
@@ -100,8 +102,9 @@ def _quote_table(quote: dict) -> Table:
 
 
 def _get_quote(hotkey_ss58: str, leverage_tier: int, base_url: str) -> Optional[dict]:
-    """The quote's tiers, or None after saying why there is nothing to open. An answer without a quote (no JSON, an
-    error, a validator older than this vanta-cli) never falls through to an opening request."""
+    """The quote's tiers, or None after saying why there is nothing to open (an exit with 0 when the account is open). An answer without a quote (no JSON, an
+    error, a validator older than this vanta-cli) never falls through to an opening request. An opened account comes
+    back only when its opening did not finish (needs_completion), which sending the opening again finishes."""
     quote = make_api_request(f"/account/quote/{hotkey_ss58}?leverage_tier={leverage_tier}", method="GET",
                              base_url=base_url)
     if not isinstance(quote, dict) or "error" in quote:
@@ -110,9 +113,11 @@ def _get_quote(hotkey_ss58: str, leverage_tier: int, base_url: str) -> Optional[
                       f"support this vanta-cli version yet; try again later.[/red]")
         return None
     if quote.get("already_opened"):
+        if quote.get("needs_completion"):
+            return quote
         console.print(f"[yellow]This hotkey already opened its account (drawdown tier "
                       f"{quote.get('drawdown_tier')}).[/yellow]")
-        return None
+        raise typer.Exit(0)  # the account is open, as the validator answers a repeated opening
     if not isinstance(quote.get("tiers"), dict):
         console.print(f"[red]This hotkey cannot open an account: {escape(quote.get('reason') or 'no reason given')}[/red]")
         return None
@@ -151,91 +156,99 @@ def open_account(
         hotkey_ss58 = wallet.hotkey.ss58_address
     except Exception as e:
         console.print(f"[red]Failed to read the hotkey: {e}[/red]")
-        return False
+        raise typer.Exit(1)
 
     # Once the drawdown tiers start a new account opens on Boost II, so the first quote asks for it; before then the
     # leverage tier sets the price, so the quote is asked again for the tier chosen
     quote = _get_quote(hotkey_ss58, leverage_tier or BOOST_II, base_url)
     if quote is None:
-        return False
-    if quote.get("rules_active"):
-        if leverage_tier not in (None, BOOST_II):
-            console.print(f"[red]New accounts open on leverage tier {BOOST_II} (Boost II) only: run the command again "
-                          f"without --tier[/red]")
-            return False
-        leverage_tier = BOOST_II
+        raise typer.Exit(1)
+    # An opened account whose opening did not finish: sending the opening again finishes it
+    finishing = bool(quote.get("already_opened"))
+    if finishing:
+        console.print(f"[yellow]This hotkey's account is open (drawdown tier {quote.get('drawdown_tier')}), but its "
+                      f"opening did not finish. Sending it again finishes it; the account keeps the terms it opened "
+                      f"with, and the options given are not used.[/yellow]")
     else:
-        if account_size is not None:
-            console.print("[red]The account size cannot be chosen yet: until the drawdown tiers start it follows your "
-                          "collateral. Run the command again without --account-size[/red]")
-            return False
-        if leverage_tier is None:
-            console.print("\nLeverage tiers (a higher tier allows more leverage during the challenge):")
-            for tier, name in LEVERAGE_TIERS.items():
-                console.print(f"{tier}. {name}")
-
-            leverage_tier = IntPrompt.ask(
-                "\nEnter the [bold]number[/bold] of the leverage tier",
-                choices=[str(tier) for tier in LEVERAGE_TIERS],
-                show_choices=False,
-            )
-            if leverage_tier != BOOST_II:
-                quote = _get_quote(hotkey_ss58, leverage_tier, base_url)
-                if quote is None:
-                    return False
-    if quote.get("over_cap"):  # every tier is refused for it
-        console.print(f"[red]All {quote.get('slot_cap') or 0:,} standard account slots are taken; try again once an "
-                      f"account closes.[/red]")
-        return False
-    console.print(_quote_table(quote))
-    if not quote.get("rules_active"):
-        console.print("[dim]Until the drawdown tiers start, the leverage tier sets the collateral percentage.[/dim]")
-    elif (quote.get("miner_share") or 1) < 1:
-        console.print(f"You are paid {quote['miner_share']:.0%} of every payout; the other "
-                      f"{1 - quote['miner_share']:.0%} goes to the other miners.")
-    if quote.get("promo_discount"):
-        console.print(f"[green]Launch promotion: the collateral above is {quote['promo_discount']:.0%} off. Each "
-                      f"coldkey gets this discount once, on one account ({quote.get('promo_openings_left') or 0:,} "
-                      f"discounted openings left).[/green]")
-    elif quote.get("promo_coldkey_used"):
-        console.print("[dim]Each coldkey gets the launch discount once, and this coldkey has had it: the collateral "
-                      "above is the full price.[/dim]")
-    for tier, terms in quote["tiers"].items():
-        if not terms.get("can_open"):
-            console.print(f"[red]{tier}: {escape(terms.get('reason') or 'cannot open')}[/red]")
-    if quote.get("rules_active"):
-        console.print("[dim]✗: the collateral does not cover that size. The theta locked follows the theta price until "
-                      "the opening is processed.[/dim]")
-    else:
-        console.print("[dim]The account size and the locked theta follow the theta price until the opening is "
-                      "processed; the collateral percentage is what you confirm.[/dim]")
-
-    openable = [tier for tier, terms in quote["tiers"].items() if terms.get("can_open")]
-    if not openable:
-        console.print("[red]No drawdown tier can open with this collateral.[/red]")
-        return False
-    if drawdown_tier is None:
-        if len(quote["tiers"]) == 1:  # only the standard tier is offered before the tiers start
-            drawdown_tier = openable[0]
+        if quote.get("rules_active"):
+            if leverage_tier not in (None, BOOST_II):
+                console.print(f"[red]New accounts open on leverage tier {BOOST_II} (Boost II) only: run the command "
+                              f"again without --tier[/red]")
+                raise typer.Exit(1)
+            leverage_tier = BOOST_II
         else:
-            drawdown_tier = Prompt.ask("\nEnter the [bold]drawdown tier[/bold]", choices=openable)
-    elif drawdown_tier not in openable:
-        reason = (quote["tiers"].get(drawdown_tier) or {}).get("reason") or "not offered now"
-        console.print(f"[red]The {drawdown_tier} drawdown tier cannot open: {escape(reason)}[/red]")
-        return False
-    collateral_pct = quote["tiers"][drawdown_tier]["collateral_pct"]
-    chosen_size = None
-    if quote.get("rules_active"):  # the account size is chosen among those the collateral covers
-        sizes = {size["account_size"]: size for size in quote["tiers"][drawdown_tier].get("sizes") or []}
-        covered = [str(size) for size, terms in sizes.items() if terms.get("can_open")]
-        if account_size is None:
-            account_size = int(covered[0] if len(covered) == 1 else
-                               Prompt.ask("\nEnter the [bold]account size[/bold] in dollars", choices=covered))
-        elif not sizes.get(account_size, {}).get("can_open"):
-            reason = (sizes.get(account_size) or {}).get("reason") or f"it must be one of {list(sizes)}"
-            console.print(f"[red]A ${account_size:,} {drawdown_tier} account cannot open: {escape(reason)}[/red]")
-            return False
-        chosen_size = sizes[account_size]
+            if account_size is not None:
+                console.print("[red]The account size cannot be chosen yet: until the drawdown tiers start it follows "
+                              "your collateral. Run the command again without --account-size[/red]")
+                raise typer.Exit(1)
+            if leverage_tier is None:
+                console.print("\nLeverage tiers (a higher tier allows more leverage during the challenge):")
+                for tier, name in LEVERAGE_TIERS.items():
+                    console.print(f"{tier}. {name}")
+
+                leverage_tier = IntPrompt.ask(
+                    "\nEnter the [bold]number[/bold] of the leverage tier",
+                    choices=[str(tier) for tier in LEVERAGE_TIERS],
+                    show_choices=False,
+                )
+                if leverage_tier != BOOST_II:
+                    quote = _get_quote(hotkey_ss58, leverage_tier, base_url)
+                    if quote is None:
+                        raise typer.Exit(1)
+        if quote.get("over_cap"):  # every tier is refused for it
+            console.print(f"[red]All {quote.get('slot_cap') or 0:,} standard account slots are taken; try again once "
+                          f"an account closes.[/red]")
+            raise typer.Exit(1)
+        console.print(_quote_table(quote))
+        if not quote.get("rules_active"):
+            console.print("[dim]Until the drawdown tiers start, the leverage tier sets the collateral "
+                          "percentage.[/dim]")
+        elif (quote.get("miner_share") or 1) < 1:
+            console.print(f"You are paid {quote['miner_share']:.0%} of every payout; the other "
+                          f"{1 - quote['miner_share']:.0%} goes to the other miners.")
+        if quote.get("promo_discount"):
+            console.print(f"[green]Launch promotion: the collateral above is {quote['promo_discount']:.0%} off. Each "
+                          f"coldkey gets this discount once, on one account "
+                          f"({quote.get('promo_openings_left') or 0:,} discounted openings left).[/green]")
+        elif quote.get("promo_coldkey_used"):
+            console.print("[dim]Each coldkey gets the launch discount once, and this coldkey has had it: the "
+                          "collateral above is the full price.[/dim]")
+        for tier, terms in quote["tiers"].items():
+            if not terms.get("can_open"):
+                console.print(f"[red]{tier}: {escape(terms.get('reason') or 'cannot open')}[/red]")
+        if quote.get("rules_active"):
+            console.print("[dim]✗: the collateral does not cover that size. The theta locked follows the theta price "
+                          "until the opening is processed.[/dim]")
+        else:
+            console.print("[dim]The account size and the locked theta follow the theta price until the opening is "
+                          "processed; the collateral percentage is what you confirm.[/dim]")
+
+        openable = [tier for tier, terms in quote["tiers"].items() if terms.get("can_open")]
+        if not openable:
+            console.print("[red]No drawdown tier can open with this collateral.[/red]")
+            raise typer.Exit(1)
+        if drawdown_tier is None:
+            if len(quote["tiers"]) == 1:  # only the standard tier is offered before the tiers start
+                drawdown_tier = openable[0]
+            else:
+                drawdown_tier = Prompt.ask("\nEnter the [bold]drawdown tier[/bold]", choices=openable)
+        elif drawdown_tier not in openable:
+            reason = (quote["tiers"].get(drawdown_tier) or {}).get("reason") or "not offered now"
+            console.print(f"[red]The {drawdown_tier} drawdown tier cannot open: {escape(reason)}[/red]")
+            raise typer.Exit(1)
+        collateral_pct = quote["tiers"][drawdown_tier]["collateral_pct"]
+        chosen_size = None
+        if quote.get("rules_active"):  # the account size is chosen among those the collateral covers
+            sizes = {size["account_size"]: size for size in quote["tiers"][drawdown_tier].get("sizes") or []}
+            covered = [str(size) for size, terms in sizes.items() if terms.get("can_open")]
+            if account_size is None:
+                account_size = int(covered[0] if len(covered) == 1 else
+                                   Prompt.ask("\nEnter the [bold]account size[/bold] in dollars", choices=covered))
+            elif not sizes.get(account_size, {}).get("can_open"):
+                reason = (sizes.get(account_size) or {}).get("reason") or f"it must be one of {list(sizes)}"
+                console.print(f"[red]A ${account_size:,} {drawdown_tier} account cannot open: {escape(reason)}[/red]")
+                raise typer.Exit(1)
+            chosen_size = sizes[account_size]
 
     title = Text("🔗 VANTA NETWORK 🔗", style="bold blue")
     subtitle = Text("Trading Account Opening", style="italic cyan")
@@ -255,30 +268,38 @@ def open_account(
         coldkey = wallet.get_coldkey(password=password)
     except Exception as e:
         console.print(f"[red]Failed to unlock wallet: {e}[/red]")
-        return False
+        raise typer.Exit(1)
 
     console.print(f"[cyan]Miner hotkey:[/cyan] {hotkey_ss58}")
-    console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
-    console.print(f"[cyan]Drawdown tier:[/cyan] {drawdown_tier}, {collateral_pct:.2%} collateral")
-    if chosen_size:
-        console.print(f"[cyan]Account size:[/cyan] ${account_size:,}, locking ${chosen_size['deposit_usd']:,.2f} of "
-                      f"collateral (about {chosen_size['locked_theta']:.4f} theta at the quoted price)")
-        console.print("[yellow]The account size and the drawdown tier never change once the account opens.[/yellow]")
-    else:
-        console.print("[yellow]The account size and the drawdown tier never change once the account opens. The "
-                      "leverage tier is fixed until the challenge is passed, which moves the account to tier "
-                      "3.[/yellow]")
-
-    if prompt:
-        size = f"${account_size:,} " if chosen_size else ""
-        confirm = typer.confirm(f"Open the {size}trading account of miner {hotkey_ss58} at leverage tier "
-                                f"{leverage_tier}, drawdown tier {drawdown_tier}, {collateral_pct:.2%} collateral?")
-        if not confirm:
+    if finishing:
+        if prompt and not typer.confirm(f"Finish the opening of the trading account of miner {hotkey_ss58}?"):
             console.print("[yellow]Account opening cancelled[/yellow]")
             return False
+        # The account keeps the terms it opened with, so none are sent; any valid leverage tier is taken
+        payload = opening_request(coldkey, hotkey_ss58, BOOST_II)
+    else:
+        console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
+        console.print(f"[cyan]Drawdown tier:[/cyan] {drawdown_tier}, {collateral_pct:.2%} collateral")
+        if chosen_size:
+            console.print(f"[cyan]Account size:[/cyan] ${account_size:,}, locking ${chosen_size['deposit_usd']:,.2f} "
+                          f"of collateral (about {chosen_size['locked_theta']:.4f} theta at the quoted price)")
+            console.print("[yellow]The account size and the drawdown tier never change once the account "
+                          "opens.[/yellow]")
+        else:
+            console.print("[yellow]The account size and the drawdown tier never change once the account opens. The "
+                          "leverage tier is fixed until the challenge is passed, which moves the account to tier "
+                          "3.[/yellow]")
 
-    payload = opening_request(coldkey, hotkey_ss58, leverage_tier, drawdown_tier, collateral_pct,
-                              account_size if chosen_size else None)
+        if prompt:
+            size = f"${account_size:,} " if chosen_size else ""
+            confirm = typer.confirm(f"Open the {size}trading account of miner {hotkey_ss58} at leverage tier "
+                                    f"{leverage_tier}, drawdown tier {drawdown_tier}, {collateral_pct:.2%} collateral?")
+            if not confirm:
+                console.print("[yellow]Account opening cancelled[/yellow]")
+                return False
+
+        payload = opening_request(coldkey, hotkey_ss58, leverage_tier, drawdown_tier, collateral_pct,
+                                  account_size if chosen_size else None)
 
     console.print("\n[cyan]Sending account opening request...[/cyan]")
     console.print(f"[dim]Using network: {network}[/dim]")
@@ -288,7 +309,7 @@ def open_account(
 
         if response is None:
             console.print("[red]Account opening failed[/red]")
-            return False
+            raise typer.Exit(1)
 
         if response.get("successfully_processed"):
             account = response.get("account") or {}
@@ -317,7 +338,9 @@ def open_account(
                 "An unknown error occurred."
             )
             console.print(f"[red]❌ Account opening failed: {error_message}[/red]")
-            return False
+            raise typer.Exit(1)
+    except typer.Exit:
+        raise
     except Exception as e:
         console.print(f"[red]❌ Error during account opening: {e}[/red]")
-        return False
+        raise typer.Exit(1)

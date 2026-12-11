@@ -90,20 +90,24 @@ class TestAccountOpenCommand(unittest.TestCase):
         self.wallet.get_coldkey.return_value = self.coldkey
         self.requests = []
 
-    def _run(self, *args, quote=QUOTE, keys="", opened=OPENED):
+    def _run(self, *args, quote=QUOTE, keys="", opened=OPENED, exit_code=0):
         """quote answers every quote request, or is a function of the leverage tier the request asks for; opened
-        answers the opening."""
+        answers the opening, or is raised. The command must exit with exit_code."""
         def api(endpoint, payload=None, method="POST", base_url=None):
             self.requests.append((method, endpoint, payload))
             if endpoint.startswith("/account/quote/"):
                 return quote(int(endpoint.rsplit("=", 1)[1])) if callable(quote) else quote
+            if isinstance(opened, Exception):
+                raise opened
             return opened
 
         with patch.object(account, "wallet_ask", return_value=self.wallet), \
                 patch.object(account, "make_api_request", side_effect=api), \
                 patch.object(account.getpass, "getpass", return_value="password"):
             result = CliRunner().invoke(main.app, ["account", "open", *args], input=keys)
-        self.assertIsNone(result.exception, result.output)
+        self.assertEqual(result.exit_code, exit_code, result.output)
+        if not exit_code:
+            self.assertIsNone(result.exception, result.output)
         return result
 
     def _opening(self):
@@ -121,8 +125,8 @@ class TestAccountOpenCommand(unittest.TestCase):
         self.assertEqual(set(payload), SIGNED_FIELDS | {"account_size", "signature"})
         self.assertEqual((payload["leverage_tier"], payload["drawdown_tier"], payload["account_size"],
                           payload["confirmed_collateral_pct"]), (3, "medium", 50_000, 0.014))
-        signed = json.dumps({field: payload[field] for field in SIGNED_FIELDS | {"account_size"}},
-                            sort_keys=True).encode("utf-8")
+        signed = json.dumps({**{field: payload[field] for field in SIGNED_FIELDS | {"account_size"}},
+                             "action": "account_open"}, sort_keys=True).encode("utf-8")
         self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
         text = _text(result)
         self.assertIn("You are paid 80% of every payout; the other 20% goes to the other miners", text)
@@ -172,19 +176,21 @@ class TestAccountOpenCommand(unittest.TestCase):
                  "it must be one of [25000, 50000, 100000]")):
             with self.subTest(args=args):
                 self.requests.clear()
-                self.assertIn(shown, _text(self._run(*args, "--no-prompt", quote=quote)))
+                self.assertIn(shown, _text(self._run(*args, "--no-prompt", quote=quote, exit_code=1)))
                 self.assertIsNone(self._opening())
         self.wallet.get_coldkey.assert_not_called()
 
     def test_when_every_slot_is_taken_nothing_is_opened(self):
-        text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt", quote=FULL_QUOTE))
+        text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt", quote=FULL_QUOTE,
+                               exit_code=1))
         self.assertIn(SLOTS_TAKEN, text)
         self.assertEqual(text.count("slots are taken"), 1)
         self.assertIsNone(self._opening())
         self.wallet.get_coldkey.assert_not_called()
 
     def test_a_leverage_tier_other_than_boost_ii_is_refused(self):
-        text = _text(self._run("--tier", "2", "--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt"))
+        text = _text(self._run("--tier", "2", "--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt",
+                               exit_code=1))
         self.assertIn("New accounts open on leverage tier 3 (Boost II) only", text)
         self.assertIsNone(self._opening())
         self.wallet.get_coldkey.assert_not_called()
@@ -214,7 +220,8 @@ class TestAccountOpenCommand(unittest.TestCase):
                 self.assertEqual(self._opening()["confirmed_collateral_pct"], pct)
 
     def test_before_the_start_an_account_size_is_refused(self):
-        text = _text(self._run("--tier", "2", "--account-size", "50000", "--no-prompt", quote=before_the_start))
+        text = _text(self._run("--tier", "2", "--account-size", "50000", "--no-prompt", quote=before_the_start,
+                               exit_code=1))
         self.assertIn("The account size cannot be chosen yet", text)
         self.assertIsNone(self._opening())
         self.wallet.get_coldkey.assert_not_called()
@@ -222,18 +229,53 @@ class TestAccountOpenCommand(unittest.TestCase):
     # ── Either way ──
 
     def test_nothing_is_sent_or_unlocked_without_a_quote(self):
-        for quote, shown in ((None, "Could not get an opening quote"),
-                             ({"error": "Opening quotes are only given by the mothership validator"},
-                              "only given by the mothership"),
-                             ({"can_open": False, "reason": "An eliminated hotkey cannot open a trading account"},
-                              "An eliminated hotkey cannot open"),
-                             ({"already_opened": True, "drawdown_tier": "high"}, "already opened")):
+        for quote, shown, exit_code in (
+                (None, "Could not get an opening quote", 1),
+                ({"error": "Opening quotes are only given by the mothership validator"}, "only given by the mothership",
+                 1),
+                ({"can_open": False, "reason": "An eliminated hotkey cannot open a trading account"},
+                 "An eliminated hotkey cannot open", 1),
+                # An account already open, its opening finished, is not a failure
+                ({"already_opened": True, "drawdown_tier": "high"}, "already opened", 0),
+                ({"already_opened": True, "drawdown_tier": "high", "needs_completion": False}, "already opened", 0)):
             with self.subTest(quote=quote):
                 self.requests.clear()
-                result = self._run("--drawdown-tier", "medium", "--no-prompt", quote=quote)
+                result = self._run("--drawdown-tier", "medium", "--no-prompt", quote=quote, exit_code=exit_code)
                 self.assertIn(shown, _text(result))
                 self.assertIsNone(self._opening())
         self.wallet.get_coldkey.assert_not_called()
+
+    def test_a_refused_or_failed_opening_exits_with_1(self):
+        for opened, shown in (({"successfully_processed": False, "error_message": "All 2,300 slots are taken"},
+                               "Account opening failed: All 2,300 slots are taken"),
+                              (None, "Account opening failed"),
+                              (ConnectionError("connection reset"), "Error during account opening: connection reset")):
+            with self.subTest(opened=opened):
+                self.requests.clear()
+                text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt",
+                                       opened=opened, exit_code=1))
+                self.assertIn(shown, text)
+                self.assertIsNotNone(self._opening())
+
+    # ── An opened account whose opening did not finish ──
+
+    def test_an_unfinished_opening_is_sent_again_without_terms_to_finish_it(self):
+        unfinished = {"already_opened": True, "drawdown_tier": "medium", "needs_completion": True}
+        text = _text(self._run("--drawdown-tier", "high", "--account-size", "25000", "--no-prompt", quote=unfinished))
+        self.assertIn("its opening did not finish", text)
+        self.assertNotIn("Opening quote", text)
+        payload = self._opening()
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) - {"drawdown_tier", "confirmed_collateral_pct"}
+                         | {"signature"})  # the account keeps the terms it opened with
+        signed = json.dumps({**{field: payload[field] for field in payload if field != "signature"},
+                             "action": "account_open"}, sort_keys=True).encode("utf-8")
+        self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
+        self.assertIn("Paid to you", text)  # the account the validator returns is shown
+        # Asked first unless --no-prompt; declining sends nothing
+        self.requests.clear()
+        result = self._run(quote=unfinished, keys="n\n")
+        self.assertIn("Finish the opening of the trading account", result.output)
+        self.assertIsNone(self._opening())
 
     def test_an_invalid_option_stops_before_anything_is_asked(self):
         for args in (["--drawdown-tier", "extreme"], ["--tier", "4"], ["--account-size", "-5"]):

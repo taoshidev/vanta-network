@@ -55,6 +55,8 @@ from shared_objects.log import logger
 TARGET_MS = 1782338400000
 # How long opening quotes reuse the open-account count; openings count again under their lock
 OPEN_ACCOUNTS_QUOTE_TTL_MS = 10_000
+# How long opening quotes reuse a hotkey's collateral balance; an opening reads it again
+QUOTE_BALANCE_TTL_MS = 10_000
 
 
 class CollateralBusyError(RuntimeError):
@@ -120,6 +122,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._promo_usage_cache: Optional[tuple[int, int, tuple[int, frozenset]]] = None
         # Bumped by every opening, so a count a quote took before it, even one stored after it, is never reused
         self._opening_generation = 0
+        # hotkey -> (read at ms, collateral theta), reused by quotes for QUOTE_BALANCE_TTL_MS. Only hotkeys in the
+        # metagraph reach the read, and expired entries are dropped on every write, so it stays small
+        self._quote_balance_cache: Dict[str, tuple[int, float]] = {}
+        self._quote_balance_cache_lock = threading.Lock()
 
         # Create RPC clients (forward compatibility - no parameter passing)
         self._position_client = PositionManagerClient(
@@ -837,15 +843,18 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         prices take off the launch discount of the coldkey that owns the hotkey in the last metagraph sync, when it
         has one (see _promo_terms). Writes nothing and takes no lock: the opening counts the open accounts and the
         discounted openings and prices again under its lock, so a quote that went stale is refused there rather than
-        honored. An opened hotkey gets only its drawdown tier, since the record itself is not public."""
+        honored. An opened hotkey gets only its drawdown tier, since the record itself is not public, and
+        needs_completion: true when its opening did not finish (no stage yet), which sending the opening again
+        finishes."""
         if not self.running_unit_tests and not self.is_mothership:
             return {"error": "Opening quotes are only given by the mothership validator"}
         try:
-            existing, collateral_theta, price_usd = self._opening_inputs(hotkey)
+            existing, collateral_theta, price_usd = self._opening_inputs(hotkey, for_quote=True)
         except OpeningRejected as e:
             return {"can_open": False, "reason": str(e)}
         if existing is not None:
-            return {"already_opened": True, "drawdown_tier": existing.drawdown_tier}
+            return {"already_opened": True, "drawdown_tier": existing.drawdown_tier,
+                    "needs_completion": not self._challenge_period_client.has_miner(hotkey)}
         now_ms = TimeUtil.now_in_millis()
         active = self._tiers_active(now_ms)
         open_accounts = self._cached_open_account_count(now_ms)
@@ -1006,10 +1015,12 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if not result.get("successfully_processed"):
             raise RuntimeError(f"Could not move {hotkey} onto all markets: {result.get('error_message')}")
 
-    def _opening_inputs(self, hotkey: str) -> tuple[Optional[StandardMinerAccount], Optional[float], Optional[float]]:
+    def _opening_inputs(self, hotkey: str, for_quote: bool = False) -> tuple[Optional[StandardMinerAccount],
+                                                                              Optional[float], Optional[float]]:
         """What an opening starts from, or OpeningRejected: the record of an account already open (it stays), else the
         collateral in theta and the theta price. Only a post-cutoff hotkey that is not eliminated, a validator, an
-        entity or trading on the existing rules opens."""
+        entity or trading on the existing rules opens. A quote (for_quote) reuses a balance read in the last
+        QUOTE_BALANCE_TTL_MS and reads the chain once, without retries; an opening always reads it, with retries."""
         after_cutoff = self._metagraph_client.is_registered_after_cutoff(hotkey)
         if after_cutoff is None:
             raise OpeningRejected("This hotkey is not in the last metagraph sync; try again shortly")
@@ -1032,7 +1043,22 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             raise OpeningRejected("An entity hotkey cannot open a trading account")
         if self._challenge_period_client.has_miner(hotkey):
             raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account")
-        collateral_theta = self.get_miner_collateral_balance(hotkey)
+        if for_quote:
+            now_ms = TimeUtil.now_in_millis()
+            with self._quote_balance_cache_lock:
+                cached = self._quote_balance_cache.get(hotkey)
+            if cached is not None and now_ms - cached[0] < QUOTE_BALANCE_TTL_MS:
+                collateral_theta = cached[1]
+            else:
+                collateral_theta = self.get_miner_collateral_balance(hotkey, max_retries=1)
+                if collateral_theta is not None:
+                    with self._quote_balance_cache_lock:
+                        self._quote_balance_cache = {
+                            key: entry for key, entry in self._quote_balance_cache.items()
+                            if now_ms - entry[0] < QUOTE_BALANCE_TTL_MS}
+                        self._quote_balance_cache[hotkey] = (now_ms, collateral_theta)
+        else:
+            collateral_theta = self.get_miner_collateral_balance(hotkey)
         if collateral_theta is None:
             raise OpeningRejected("The collateral balance could not be read; try again shortly")
         from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
@@ -1852,6 +1878,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         # Acquire lock to prevent concurrent modifications (race condition fix)
         with self._test_balances_lock:
             self._test_collateral_balances[miner_hotkey] = balance_rao
+        with self._quote_balance_cache_lock:  # a quote reads the injected balance, not one cached before it
+            self._quote_balance_cache.pop(miner_hotkey, None)
 
     def queue_test_collateral_balance(self, miner_hotkey: str, balance_rao: int) -> None:
         """
@@ -1874,6 +1902,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             if miner_hotkey not in self._test_collateral_balance_queues:
                 self._test_collateral_balance_queues[miner_hotkey] = []
             self._test_collateral_balance_queues[miner_hotkey].append(balance_rao)
+        with self._quote_balance_cache_lock:  # a quote reads the queued balance, not one cached before it
+            self._quote_balance_cache.pop(miner_hotkey, None)
 
     def clear_test_collateral_balances(self) -> None:
         """Clear all test collateral balances and queues (for test isolation)."""
@@ -1884,6 +1914,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         with self._test_balances_lock:
             self._test_collateral_balances.clear()
             self._test_collateral_balance_queues.clear()
+        with self._quote_balance_cache_lock:
+            self._quote_balance_cache.clear()
 
     def _get_test_collateral_balance(self, miner_hotkey: str) -> Optional[int]:
         """

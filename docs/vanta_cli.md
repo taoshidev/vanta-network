@@ -113,6 +113,8 @@ vanta account open [OPTIONS]
 ```
 Open the trading account of a miner on the [standard account track](miner.md#standard-account-track), on all markets and leverage tier 3 (Boost II). Deposit collateral first; no asset class is selected. The command first shows a quote: each drawdown tier's limits and collateral percentage, the deposit for each account size, and the share of every payout the miner is paid, with the launch discount taken off when it applies (each coldkey gets it once). It opens only after confirmation, or without asking under `--no-prompt`; nothing opens while all 2,300 account slots are taken. The request carries the chosen drawdown tier and account size and the confirmed percentage. The size and the drawdown tier cannot be changed afterwards. Before 2026-12-12 00:00 UTC the command asks for the leverage tier instead of the size, and the size follows the collateral.
 
+For a hotkey whose account is open the command only says so, unless the opening did not finish (the validator could not complete it): it then sends the opening again, without terms, to finish it, and the account keeps the terms it opened with. The command exits with 1 when nothing opened (no quote, a choice that cannot open, a refused or failed request) and with 0 once the account is open or the miner declines the confirmation.
+
 **Options:**
 - `--wallet-name, --name` - Name of the wallet (required)
 - `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)

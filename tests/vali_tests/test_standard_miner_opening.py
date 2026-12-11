@@ -1168,11 +1168,27 @@ class TestTieredOpening(TestBase):
     def test_the_quote_for_an_opened_or_a_refused_hotkey(self):
         self.assertTrue(self._open(NEW, "high", TIERED_PCT["high"])[0])
         self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II),
-                         {"already_opened": True, "drawdown_tier": "high"})
+                         {"already_opened": True, "drawdown_tier": "high", "needs_completion": False})
         refused = self.mothership.quote_standard_miner_opening(LEGACY, BOOST_II)
         self.assertEqual(set(refused), {"can_open", "reason"})
         self.assertFalse(refused["can_open"])
         self.assertIn("existing rules", refused["reason"])
+
+    def test_an_opening_that_did_not_finish_is_quoted_as_such_and_finished_by_a_request_without_terms(self):
+        with patch.object(self.mothership._challenge_period_client, "set_miner_bucket",
+                          side_effect=RuntimeError("challenge period server unavailable")):
+            with self.assertRaises(RuntimeError):
+                self._open(NEW, "high", TIERED_PCT["high"])
+        self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II),
+                         {"already_opened": True, "drawdown_tier": "high", "needs_completion": True})
+        # What vanta-cli sends to finish it: no terms, which the opened account does not need
+        opened, message, record_dict = self.mothership.open_standard_miner_account(NEW, BOOST_II)
+        self.assertTrue(opened, message)
+        self.assertEqual(record_dict["drawdown_tier"], "high")
+        self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["needs_completion"], False)
+        stats = self.challenge_period_client.get_drawdown_stats(NEW)
+        self.assertEqual((stats["intraday_drawdown_threshold"], stats["static_drawdown_threshold"]),
+                         ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS["high"])
 
     def test_quotes_reuse_the_open_account_count_for_ten_seconds(self):
         with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
@@ -1181,6 +1197,32 @@ class TestTieredOpening(TestBase):
             self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["open_accounts"], 0)
         with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS + 10_000):
             self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["open_accounts"], 1)
+
+    def test_quotes_reuse_the_collateral_balance_for_ten_seconds_and_read_it_once(self):
+        with patch.object(self.mothership, "get_miner_collateral_balance", return_value=10.0) as read:
+            with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+                self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["collateral_theta"], 10.0)
+                read.return_value = 20.0
+                self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["collateral_theta"], 10.0)
+            read.assert_called_once_with(NEW, max_retries=1)
+            with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS + 10_000):
+                self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["collateral_theta"], 20.0)
+            self.assertEqual(read.call_count, 2)
+
+    def test_a_failed_balance_read_is_not_reused_by_quotes(self):
+        with patch.object(self.mothership, "get_miner_collateral_balance", side_effect=[None, 10.0]) as read, \
+                patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+            self.assertIn("could not be read", self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["reason"])
+            self.assertEqual(self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["collateral_theta"], 10.0)
+            self.assertEqual(read.call_count, 2)
+
+    def test_an_opening_reads_the_collateral_balance_again_with_retries(self):
+        self.mothership.quote_standard_miner_opening(NEW, BOOST_II)  # caches the $1,000 balance
+        with patch.object(self.mothership, "get_miner_collateral_balance", return_value=1.0) as read:
+            opened, message, _ = self._open()
+        read.assert_called_once_with(NEW)
+        self.assertFalse(opened)
+        self.assertIn("collateral is worth $100.00", message)
 
     def test_only_the_mothership_quotes(self):
         self.mothership.running_unit_tests, self.mothership.is_mothership = False, False

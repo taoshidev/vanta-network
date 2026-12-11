@@ -50,9 +50,10 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.server, self.client = _client()
         self.opening = self.server._contract_client.open_standard_miner_account
 
-    def _body(self, signed=None, drop=(), **after_signing):
+    def _body(self, signed=None, drop=(), action="account_open", **after_signing):
         """A correctly signed request. `signed` overrides fields before signing, `drop` removes them before
-        signing, `after_signing` overrides fields after signing."""
+        signing, `action` is signed but not sent (None signs without one, as vanta-cli before 3.4.0), `after_signing`
+        overrides fields after signing."""
         fields = {
             "leverage_tier": 2,
             "miner_coldkey": self.coldkey.ss58_address,
@@ -63,7 +64,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         fields.update(signed or {})
         for field in drop:
             fields.pop(field, None)
-        message = json.dumps(fields, sort_keys=True).encode("utf-8")
+        message = json.dumps({**fields, "action": action} if action else fields, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         body.update(after_signing)
         return body
@@ -97,6 +98,24 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertEqual(self._post(payload)[0], 200)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
                                              drawdown_tier="standard", confirmed_collateral_pct=0.011)
+
+    def test_the_request_the_cli_sends_to_finish_an_opening_is_accepted(self):
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(REQUIRED_FIELDS) | {"signature", "version"})
+        status, reply = self._post(payload)
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address)
+
+    def test_the_signature_covers_the_action(self):
+        # A request with the chosen terms is signed with the action
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action=None))[0], 401)
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action="asset_selection"))[0], 401)
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS))[0], 200)
+        # One without them (vanta-cli before 3.4.0) may be signed without it, but not with another action
+        self.assertEqual(self._post(self._body(action=None))[0], 200)
+        self.assertEqual(self._post(self._body(action="asset_selection"))[0], 401)
+        self.assertEqual(self.opening.call_count, 2)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):

@@ -1713,10 +1713,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and the
         first account of miner_coldkey takes the launch discount while discounted openings are left;
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
-        is the coldkey's over the sorted JSON of leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
-        whichever of the three the request carries; nonce and timestamp are single use within the NonceManager window,
-        so every request is freshly signed. A rejection is a 400 with the reason; a validator service that did not
-        answer the opening itself is a 503.
+        is the coldkey's over the sorted JSON of an action, "account_open", which is not sent, and leverage_tier,
+        miner_coldkey, miner_hotkey, nonce, timestamp and whichever of the three the request carries; a request
+        carrying none of the three may be signed without the action (vanta-cli before 3.4.0). nonce and timestamp are
+        single use within the NonceManager window, so every request is freshly signed. Sending the request again for
+        an opened account finishes an opening that did not finish and returns the account, whatever terms it carries.
+        A rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
         """
         if not self.contract_manager:
             return jsonify({'error': 'Collateral operations not available'}), 503
@@ -1773,18 +1775,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
                                          'signature a hex string and timestamp an integer'}), 400
 
-            signed = json.dumps({
+            signed_fields = {
                 "leverage_tier": leverage_tier,
                 "miner_coldkey": data['miner_coldkey'],
                 "miner_hotkey": data['miner_hotkey'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp'],
                 **chosen_terms,
-            }, sort_keys=True).encode('utf-8')
-            try:
-                is_valid = keypair.verify(signed, signature)
-            except ValueError:  # a signature of the wrong length
-                is_valid = False
+            }
+            # The signature covers the action, account_open, too; a request without the chosen terms (vanta-cli
+            # before 3.4.0) may be signed without it
+            messages = [{**signed_fields, "action": "account_open"}] + ([] if chosen_terms else [signed_fields])
+            is_valid = False
+            for message in messages:
+                try:
+                    if keypair.verify(json.dumps(message, sort_keys=True).encode('utf-8'), signature):
+                        is_valid = True
+                        break
+                except ValueError:  # a signature of the wrong length
+                    break
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Account opening request unauthorized'}), 401
 
