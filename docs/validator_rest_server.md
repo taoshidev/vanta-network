@@ -191,7 +191,7 @@ Basic liveness check for the REST server process itself. Does not check any down
 
 `GET /api/health/rpc`
 
-Fan-out liveness check across every RPC service the validator depends on (position manager, debt ledger, perf ledger, challenge period, elimination, entity, metagraph, weight calculator, etc.). Each service is checked concurrently with a single short-retry connect attempt, so one down or wedged service can't stall the rest of the check.
+Fan-out liveness + daemon-staleness check across every RPC service the validator depends on (position manager, debt ledger, perf ledger, challenge period, elimination, entity, metagraph, weight calculator, etc.). Each service is checked concurrently with a single short-retry connect attempt, so one down or wedged service can't stall the rest of the check.
 
 **Authentication:** None required. Public endpoint.
 
@@ -201,21 +201,24 @@ Fan-out liveness check across every RPC service the validator depends on (positi
   "status": "healthy",
   "timestamp_ms": 1234567890123,
   "services": {
-    "position_manager": {"status": "ok", "detail": {"...": "..."}},
-    "metagraph": {"status": "unreachable", "error": "Connection refused"}
+    "position_manager": {"rpc_health": "ok", "daemon_health": "ok", "detail": {"...": "..."}},
+    "miner_account": {"rpc_health": "ok", "daemon_health": "stale", "detail": {"...": "..."}},
+    "position_lock": {"rpc_health": "ok", "daemon_health": null, "detail": {"...": "..."}},
+    "metagraph": {"rpc_health": "unreachable", "daemon_health": null, "error": "Connection refused"}
   }
 }
 ```
 
 **Response Fields:**
-- `status`: `"healthy"` if every service reports `"ok"`, otherwise `"degraded"`
-- `services.<name>.status`: `"ok"` or `"unreachable"` per service
-- `services.<name>.detail`: Service-specific health payload (only present when `status` is `"ok"`)
-- `services.<name>.error`: Exception message (only present when `status` is `"unreachable"`)
+- `status`: `"healthy"` if every service's `rpc_health` is `"ok"` and `daemon_health` is `"ok"` or `null`, otherwise `"degraded"`
+- `services.<name>.rpc_health`: `"ok"` or `"unreachable"` — whether the service answered at all
+- `services.<name>.daemon_health`: `"ok"` or `"stale"` when the service's daemon is running and tracked; `"not_started"` if the service has a real daemon loop (`daemon_interval_s != 0`) that isn't running — this also means its watchdog never started, so a hang here produces no Slack alert on its own; `null` if `rpc_health` is `"unreachable"` or the service has no daemon loop by design (`daemon_interval_s == 0`)
+- `services.<name>.detail`: Service-specific health payload (only present when `rpc_health` is `"ok"`)
+- `services.<name>.error`: Exception message (only present when `rpc_health` is `"unreachable"`)
 
 **Status Codes:**
 - `200` — all services healthy
-- `503` — one or more services unreachable
+- `503` — one or more services unreachable or stale
 
 ### All Miners Positions 
 
