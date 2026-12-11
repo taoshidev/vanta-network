@@ -156,10 +156,18 @@ class ContractServer(RPCServerBase):
         """Refresh a miner's cached account size from their current on-chain collateral balance."""
         return self._manager.refresh_miner_account_size(hotkey)
 
-    def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int, burn_consent: bool = False,
-                                        netuid: Optional[int] = None, referral_hotkey: Optional[str] = None) -> tuple:
+    def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+                                        confirmed_collateral_pct: Optional[float] = None,
+                                        account_size: Optional[int] = None, coldkey: Optional[str] = None,
+                                        burn_consent: bool = False, netuid: Optional[int] = None,
+                                        referral_hotkey: Optional[str] = None) -> tuple:
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
-        return self._manager.open_standard_miner_account(hotkey, leverage_tier, burn_consent, netuid, referral_hotkey)
+        return self._manager.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct,
+                                                         account_size, coldkey, burn_consent, netuid, referral_hotkey)
+
+    def quote_standard_miner_opening_rpc(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
+        """What opening a standard miner's account would give now, by drawdown tier. Read only."""
+        return self._manager.quote_standard_miner_opening(hotkey, leverage_tier)
 
     def has_pending_burn_rpc(self, hotkey: str) -> bool:
         """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""
@@ -188,6 +196,10 @@ class ContractServer(RPCServerBase):
     def set_test_tiers_start_ms_rpc(self, start_ms: Optional[int], use_config: bool = False) -> None:
         """Override the drawdown tiers' start (TEST ONLY - requires running_unit_tests=True)."""
         return self._manager.set_test_tiers_start_ms(start_ms, use_config)
+
+    def set_test_burn_start_ms_rpc(self, start_ms: Optional[int], use_config: bool = False) -> None:
+        """Override the opening burn's start (TEST ONLY - requires running_unit_tests=True)."""
+        return self._manager.set_test_burn_start_ms(start_ms, use_config)
 
     def set_test_collateral_balance_rpc(self, miner_hotkey: str, balance_rao: int) -> None:
         """Inject test collateral balance (TEST ONLY - requires running_unit_tests=True)."""

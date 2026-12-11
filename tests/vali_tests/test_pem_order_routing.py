@@ -52,6 +52,9 @@ class TestPemOrderRouting(unittest.TestCase):
         v.elimination_client = Mock()
         v.elimination_client.get_from_local_cache.side_effect = self._from_elimination_cache
         v.order_rate_limiter = RateLimiter()
+        v.is_mothership = False
+        v.order_sender_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.ORDER_SENDER_RATE_LIMIT_PER_MINUTE,
+                                                  rate_limit_window_duration_seconds=60)
         v.position_inspector_rate_limiter = RateLimiter()
         v.relay_rate_limiter = RateLimiter(max_requests_per_window=ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE,
                                            rate_limit_window_duration_seconds=60)

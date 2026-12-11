@@ -64,9 +64,9 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         with open(self.api_keys_file) as f:
             return json.load(f)
 
-    def _signed(self, fields, **tampered):
-        """`fields` signed by the coldkey, then `tampered` applied after signing."""
-        message = json.dumps(fields, sort_keys=True).encode("utf-8")
+    def _signed(self, fields, action="entity_register", **tampered):
+        """`fields` signed by the coldkey with the unsent action, then `tampered` applied after signing."""
+        message = json.dumps({**fields, "action": action}, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         body.update(tampered)
         return body
@@ -224,7 +224,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def _api_key_request(self):
         fields = self._keys()
-        message = json.dumps(fields, sort_keys=True).encode("utf-8")
+        message = json.dumps({**fields, "action": "request_api_key"}, sort_keys=True).encode("utf-8")
         return {**fields, "signature": self.coldkey.sign(message).hex()}
 
     def test_request_api_key_is_single_use_and_needs_a_nonce(self):

@@ -259,6 +259,9 @@ def bare_contract_manager() -> ValidatorContractManager:
     m._burn_intents_lock = threading.Lock()
     m._burn_intents_unreadable = False
     m._save_burn_intents = MagicMock()
+    m._opening_lock = threading.Lock()
+    m._opening_generation = 0
+    m._test_burn_start = None
     m._slack_notifier = None
     m.BURN_WAIT_S = 0.0
     m.BURN_POLL_S = 0.0
@@ -276,7 +279,7 @@ class TestTheOpeningBurn(TestBase):
         super().setUp()
         m = bare_contract_manager()
         m.get_miner_collateral_balance = MagicMock(return_value=10.0)
-        m._standard_miner_opening = MagicMock(side_effect=lambda hotkey, tier, referral_hotkey=None: (record(), False))
+        m._standard_miner_opening = MagicMock(side_effect=lambda hotkey, tier, *terms: (record(), False))
         m._opening_checks = MagicMock(return_value=None)
         m._challenge_period_client = MagicMock()
         m._challenge_period_client.has_miner.return_value = False
@@ -312,7 +315,7 @@ class TestTheOpeningBurn(TestBase):
             self.addCleanup(switch.stop)
 
     def _open(self, consent=True, netuid=8):
-        return self.m.open_standard_miner_account(HOTKEY, 3, consent, netuid)
+        return self.m.open_standard_miner_account(HOTKEY, 3, burn_consent=consent, netuid=netuid)
 
     def _pending_first(self):
         """The next signed burn stays pending until told otherwise."""
@@ -413,9 +416,9 @@ class TestTheOpeningBurn(TestBase):
 
     def test_what_is_refused_before_anything_is_signed(self):
         self._start(mainnet=NOW_MS)
-        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, referral_hotkey=None: (record(locked_theta=1_500.0), False)
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms: (record(locked_theta=1_500.0), False)
         self.assertIn("one burn takes", self._open()[1])
-        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, referral_hotkey=None: (record(), False)
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms: (record(), False)
         self.m.get_miner_collateral_balance.return_value = LOCKED - 0.01  # withdrawn since the sizing read
         message = self._open()[1]
         self.assertIn("is below the", message)
@@ -569,12 +572,13 @@ class TestTheOpeningBurn(TestBase):
         self.assertTrue(self._open()[0])
 
     def test_the_opening_rpc_outlasts_the_opening(self):
+        # The hotkey's lock, then the opening lock, then the burn
         self.assertGreater(ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S,
-                           ValidatorContractManager.OPENING_LOCK_WAIT_S + ValidatorContractManager.BURN_WAIT_S
+                           2 * ValidatorContractManager.OPENING_LOCK_WAIT_S + ValidatorContractManager.BURN_WAIT_S
                            + 2 * ValidatorContractManager.BURN_POLL_S)
         client = object.__new__(ContractClient)
         client._invoke_rpc = MagicMock(return_value=(True, "", {}))
-        client.open_standard_miner_account(HOTKEY, 3, True, 8)
+        client.open_standard_miner_account(HOTKEY, 3, burn_consent=True, netuid=8)
         self.assertEqual(client._invoke_rpc.call_args.kwargs["timeout_s"],
                          ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
 
@@ -594,7 +598,7 @@ class TestTheOpeningBurn(TestBase):
 
     def test_an_account_already_opened_is_not_burned_again(self):
         self._start(mainnet=NOW_MS)
-        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, referral_hotkey=None: (burned(), True)
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms: (burned(), True)
         self.m._challenge_period_client.has_miner.return_value = True
         opened, message, _ = self._open()
         self.assertTrue(opened)

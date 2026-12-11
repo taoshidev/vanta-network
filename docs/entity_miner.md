@@ -18,7 +18,7 @@ An entity can also register as a **permissionless entity miner** (PEM): a venue 
 4. Each subaccount selects an asset class (`crypto`, `forex`, `equities`, `commodities`, `hl_all`, or `all_markets`) at creation. It **cannot be changed by the entity**; the one exception is promotion onto a pro account, which moves the subaccount to `all_markets` (see [Pro account size](#pro-account-size)). HyperLiquid-linked subaccounts always use `hl_all`.
 5. New subaccounts enter a **challenge period** with stricter thresholds; HL-linked subaccounts also trade at reduced leverage during it (see [Challenge Period](#challenge-period--subaccount-lifecycle)).
 6. Entity hotkeys **cannot place orders**. Orders must be submitted using the subaccount's synthetic hotkey.
-7. Subaccounts follow the same trading rules as regular miners: uni-directional positions, leverage limits, market hours and per-session order types ([Market Hours and Order Types](miner.md#market-hours-and-order-types)), rate limits, etc.
+7. Subaccounts follow the same trading rules as regular miners: uni-directional positions, leverage limits, market hours and per-session order types ([Market Hours and Order Types](miner.md#market-hours-and-order-types)), rate limits, etc. That includes the ban on latency arbitrage: each subaccount is scored on its own fills and gets its own [speed bump](miner.md#latency-arbitrage-and-the-speed-bump), which holds every request sent for it for 3 seconds and shows as `speed_bump` on the subaccount dashboard. HL-linked subaccounts are not scored and never get one.
 8. A maximum of **100 entities** can be registered on the network at any time, counted by hotkey: an entity holding both roles counts once, and a permissionless entity miner holding no other role that has closed or been blacklisted does not count.
 9. Each entity supports multiple subaccounts.
 10. **CRITICAL**: Never reuse synthetic hotkeys from eliminated subaccounts. Eliminated synthetic hotkeys are permanently blacklisted.
@@ -63,7 +63,7 @@ These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_
 
 1. The trader's device builds the order payload, which names the trader, the PEM's hotkey as `relay_hotkey`, the netuid and the time, and signs it with the trader's hotkey. The format is in [pem_envelope.md](pem_envelope.md).
 2. The PEM posts the payload and signature unchanged to its entity miner's `POST /api/pem/submit-order` ([entity_miner_rest_server.md](entity_miner_rest_server.md#relay-a-traders-order)), which sends them to the validators in `SendSignal`.
-3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules and rate limit. Each signed payload is accepted once.
+3. The validator checks the trader's signature, that the sender is the PEM the payload names, holds the role and is not eliminated, the netuid, that the payload is at most 60 seconds old, and that the trader is registered. It then processes the order as the trader's, under the trader's account rules, rate limit and [speed bump](miner.md#latency-arbitrage-and-the-speed-bump) (not the PEM's). Each signed payload is accepted once.
 
 Every order the trader places through the PEM records the PEM as `relay_hotkey`, and so do the orders that follow from it: limit and stop-limit fills, brackets, and the closes of a `FLAT_ALL`. The terminal share follows these orders: each week it goes to the PEMs whose orders realized the trader's profit (see below).
 
@@ -774,7 +774,7 @@ vanta entity register --wallet-name <wallet> --wallet-hotkey <entity>
 vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --network test
 ```
 
-`vanta entity register`, `vanta entity apikey` and subaccount creation need vanta-cli 3.3.0 or later; the validator answers an older client's request with a 400 naming that version.
+`vanta entity register` and `vanta entity apikey` need vanta-cli 3.5.0 or later, and subaccount creation 3.3.0 or later; the validator answers an older client's request with a 400 naming the version it needs.
 
 On success, the entity hotkey is assigned to the `ENTITY` bucket and receives a baseline 4× dust weight in the incentive system.
 
@@ -1067,9 +1067,11 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 }
 ```
 
-The signature is produced by signing `{"entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
+The signature is produced by signing `{"action": "entity_register", "entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
 
 To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (at least 0.2, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
+
+Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window, and a request signed before the validator's REST server started is refused (sign it again); a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 naming vanta-cli >= 3.3.0 (3.5.0 for `/entity/register` and `/request-api-key`, which also sign `network`). vanta-cli 3.5.0 and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
 
 #### POST /entity/create-subaccount
 

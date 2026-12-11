@@ -27,6 +27,8 @@ RECORD = {"opened_at_ms": 1_700_000_000_000, "opening_leverage_tier": 2, "asset_
           "pro_account_size": None, "payout_scale": None, "closed_at_ms": None}
 OPENED = (True, "Opened a $50,000.00 account at tier 2, locking 5.5000 theta at $100.0000 per theta", RECORD)
 CHOSEN_TERMS = {"drawdown_tier": "medium", "account_size": 50_000, "confirmed_collateral_pct": 0.014}
+# What the endpoint passes on for a request without burn consent, a subnet or a referral
+NO_BURN_NO_REFERRAL = {"burn_consent": False, "netuid": None, "referral_hotkey": None}
 
 
 def _client():
@@ -79,14 +81,46 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertTrue(reply["successfully_processed"])
         self.assertEqual(reply["success_message"], OPENED[1])
         self.assertEqual(reply["account"], RECORD)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False, None, None)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                             **NO_BURN_NO_REFERRAL)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, 8), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"burn_collateral", "netuid", "signature", "version"})
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True, 8, None)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="medium", account_size=50_000,
+                                             confirmed_collateral_pct=0.014, **NO_BURN_NO_REFERRAL)
+        # Before the drawdown tiers start the CLI sends no size
+        self.opening.reset_mock()
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 2, "standard", 0.011),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        self.assertEqual(self._post(payload)[0], 200)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="standard", confirmed_collateral_pct=0.011,
+                                             **NO_BURN_NO_REFERRAL)
+
+    def test_the_request_the_cli_sends_to_finish_an_opening_is_accepted(self):
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3),
+                   "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        self.assertEqual(set(payload), set(REQUIRED_FIELDS) | {"signature", "version"})
+        status, reply = self._post(payload)
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
+                                             **NO_BURN_NO_REFERRAL)
+
+    def test_the_signature_covers_the_action(self):
+        # A request with the chosen terms is signed with the action
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action=None))[0], 401)
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS, action="asset_selection"))[0], 401)
+        self.assertEqual(self._post(self._body(signed=CHOSEN_TERMS))[0], 200)
+        # One without them (vanta-cli before 3.4.0) may be signed without it, but not with another action
+        self.assertEqual(self._post(self._body(action=None))[0], 200)
+        self.assertEqual(self._post(self._body(action="asset_selection"))[0], 401)
+        self.assertEqual(self.opening.call_count, 2)
 
     def test_the_burn_consent_and_the_subnet_are_signed(self):
         # Sent but not signed, or signed differently: the signature does not verify
@@ -96,6 +130,9 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                 self.assertEqual(status, 401)
         status, _ = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}, netuid=8))
         self.assertEqual(status, 401)
+        # Signed without the action: refused once any of the optional fields is sent
+        status, _ = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}, action=None))
+        self.assertEqual(status, 401)
         for netuid in ("8", True, 8.0):
             with self.subTest(netuid=netuid):
                 status, reply = self._post(self._body(signed={"netuid": netuid}))
@@ -104,34 +141,21 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_not_called()
         status, reply = self._post(self._body(signed={"burn_collateral": True, "netuid": 116}))
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, True, 116, None)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
+                                             burn_consent=True, netuid=116, referral_hotkey=None)
 
-    def test_the_referral_is_signed_and_passed_on(self):
-        referral = Keypair.create_from_uri("//Charlie").ss58_address
-        # Sent but not signed, or signed as another hotkey: the signature does not verify
-        for body in (self._body(referral_hotkey=referral),
-                     self._body(signed={"referral_hotkey": Keypair.create_from_uri("//Dave").ss58_address},
-                                referral_hotkey=referral)):
-            with self.subTest(body=body):
-                self.assertEqual(self._post(body)[0], 401)
-        for bad in ("not an address", 42, None):
-            with self.subTest(referral=bad):
-                status, reply = self._post(self._body(signed={"referral_hotkey": bad}))
-                self.assertEqual(status, 400)
-                self.assertIn("referral_hotkey", reply["error"])
-        self.opening.assert_not_called()
-        status, reply = self._post(self._body(signed={"referral_hotkey": referral}))
-        self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, False, None, referral)
-
-    def test_the_request_the_cli_signs_with_a_referral_is_accepted(self):
-        referral = Keypair.create_from_uri("//Charlie").ss58_address
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, 8, referral),
+    def test_the_request_the_cli_signs_with_the_burn_consent_is_accepted(self):
+        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000, netuid=8,
+                                     burn_collateral=True),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(payload["referral_hotkey"], referral)
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "burn_collateral", "netuid", "signature",
+                                                              "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
-        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, True, 8, referral)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
+                                             drawdown_tier="medium", account_size=50_000,
+                                             confirmed_collateral_pct=0.014, burn_consent=True, netuid=8,
+                                             referral_hotkey=None)
 
     def test_the_tier_is_checked_before_the_signature_and_ownership(self):
         for tier in (0, 4, "2", 2.0, True, None):
@@ -236,12 +260,12 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.assertEqual(status, 200, reply)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
                                              drawdown_tier="medium", account_size=50_000,
-                                             confirmed_collateral_pct=0.014)
+                                             confirmed_collateral_pct=0.014, **NO_BURN_NO_REFERRAL)
         # One field alone goes on too; the mothership decides whether that is enough
         self.opening.reset_mock()
         self.assertEqual(self._post(self._body(signed={"drawdown_tier": "high"}))[0], 200)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
-                                             drawdown_tier="high")
+                                             drawdown_tier="high", **NO_BURN_NO_REFERRAL)
         # Every percentage the quote can serve goes through the signature as it is
         for pct in (*ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER.values(),
                     *ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER.values(),
@@ -252,7 +276,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                 fields = {"drawdown_tier": "medium", "confirmed_collateral_pct": pct}
                 self.assertEqual(self._post(self._body(signed=fields))[0], 200)
                 self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
-                                                     **fields)
+                                                     **NO_BURN_NO_REFERRAL, **fields)
 
     def test_the_chosen_terms_are_bound_by_the_signature(self):
         for tampered in ({"drawdown_tier": "high"}, {"account_size": 100_000}, {"confirmed_collateral_pct": 0.019}):

@@ -988,6 +988,7 @@ class TestThroughTheServers(TestBase):
         self.contract_client.clear_test_collateral_balances()
         # This opening carries no drawdown tier terms, which only the rules before the start take
         self.contract_client.set_test_tiers_start_ms(None)
+        self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
@@ -998,6 +999,7 @@ class TestThroughTheServers(TestBase):
 
     def tearDown(self):
         self.contract_client.set_test_tiers_start_ms(None, use_config=True)
+        self.contract_client.set_test_burn_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()

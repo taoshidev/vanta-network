@@ -164,5 +164,5 @@ class TestIdleAccountElimination(TestBase):
         self.m._contract_client.slash_miner_collateral.assert_not_called()
         self.m._contract_client.slash_miner_collateral_proportion.assert_not_called()
         self.m._miner_account_client.close_standard_account.assert_called_once_with(
-            HOTKEY, row.elimination_initiated_time_ms)
+            HOTKEY, row.elimination_initiated_time_ms, reason=EliminationReason.INACTIVE.value)
         self.m._miner_account_client.set_miner_bucket.assert_called_once_with(HOTKEY, MinerBucket.ELIMINATED)
