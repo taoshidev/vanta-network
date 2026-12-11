@@ -200,6 +200,8 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
             {"role": PEM},
             {"role": PEM, "pem_take": "0.2"},
             {"role": PEM, "pem_take": True},
+            {"role": PEM, "pem_take": 0.1},
+            {"role": PEM, "pem_take": 1.01},
             {"role": EM, "pem_take": 0.2},
         ):
             with self.subTest(fields=fields):
@@ -215,10 +217,11 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.register.assert_not_called()
 
     def test_a_refusal_from_the_entity_manager_is_400(self):
-        self.register.return_value = (False, "pem_take must be at least 0.2 and below 1, got 0.05")
-        status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 0.05}))
+        self.register.return_value = (False, "Maximum number of entities reached")
+        status, reply = self._post(self._signed({**self._base(PEM), "pem_take": 1.0}))
         self.assertEqual(status, 400)
-        self.assertIn("pem_take", reply["error"])
+        self.assertIn("Maximum number of entities", reply["error"])
+        self.register.assert_called_once()
 
     # ==================== The entity API key ====================
 

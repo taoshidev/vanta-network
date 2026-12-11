@@ -41,7 +41,7 @@ vanta entity register --wallet-name <wallet> --wallet-hotkey <entity> --role per
 - A hotkey with an elimination on record, for any reason, cannot register the role, since validators refuse the orders an eliminated relay sends. That includes a hotkey that was deregistered and registered again, whose `DEREGISTERED` elimination stays until it is reverted. It is refused before any fee is taken, and the refusal names the elimination's reason. Register the role with a hotkey that has not been eliminated, or contact the team if you believe the elimination is in error.
 - Vanta Partner affiliates can register the role **without the 1000 theta fee**. Reach out to the team if you are interested in becoming a Vanta Partner.
 - A successful registration returns the entity's validator API key (`api_key`), the same one `vanta entity apikey` / `POST /request-api-key` returns.
-- `--take` is the PEM's profit share of the PnL its traders make through it: at least **20%** (`ValiConfig.PEM_MIN_TAKE`) and below 100%. It is set at registration and cannot be changed yet.
+- `--take` is the PEM's profit share of the PnL its traders make through it: from **20%** (`ValiConfig.PEM_MIN_TAKE`) to **100%** (`ValiConfig.PEM_MAX_TAKE`), both included; a take outside that range is refused. It is set at registration and cannot be changed yet.
 - The hotkey goes to the `ENTITY` bucket, like any entity: it receives the entity dust weight and cannot place orders. A hotkey holding only this role cannot create subaccounts.
 
 ### How traders join
@@ -70,21 +70,21 @@ Every order the trader places through the PEM records the PEM as `relay_hotkey`,
 ### Closing and the blacklist
 
 - A PEM closes itself for good with `vanta entity close` (`POST /entity/close`, signed by its coldkey). An admin may also **blacklist** it (`POST /admin/entity-blacklist`), and lift the blacklist later.
-- While closed or blacklisted, a PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares stay with its traders. A PEM holding no other role frees its entity slot.
+- While closed or blacklisted, a PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares are paid to no one (they go to the other miners). A PEM holding no other role frees its entity slot.
 - A lifted blacklist restores all of that, including the shares of the weeks it was blacklisted. A close is never undone.
 - An entity miner role the hotkey also holds, and its subaccounts, are not affected.
 
 ### Profit share
 
-A trader's weekly payout G (its realized PnL above the high-water mark, scaled and withheld as for any standard account) is split three ways, recomputed at every weight setting:
+A trader's gross weekly payout F (its realized PnL above the high-water mark, scaled and withheld as for any standard account, before the account's miner share: 80% for an account opened from 2026-12-12 00:00 UTC on, 100% before) is split, recomputed at every weight setting:
 
-- **Referral**: the PEM named at opening is paid (`pem_take` − 1%) × G, whichever terminal the trader used that week.
-- **Terminal**: 1% × G (`ValiConfig.PEM_TERMINAL_SHARE`) goes to the PEMs that relayed the trader's orders, in proportion to the profit each one's orders realized that week. A PEM whose orders lost on balance gets none of it; the part earned by orders the trader sent directly stays with the trader, as does all of it in a week no group made a profit. A trader with no referral (every account opened before referrals) still pays the terminal share out of its own part.
-- **Trader**: the rest. With a 20% take and every order through its referral, the trader keeps 80%.
+- **Referral**: the PEM named at opening is paid (`pem_take` − 1%) × F, whichever terminal the trader used that week.
+- **Terminal**: 1% × F (`ValiConfig.PEM_TERMINAL_SHARE`) goes to the PEMs that relayed the trader's orders, in proportion to the profit each one's orders realized that week. A PEM whose orders lost on balance gets none of it. The part earned by orders the trader sent directly, and all of it in a week no group made a profit, is paid to no one: it goes to the other miners, as any weight not owed does.
+- **Trader**: F less what the PEMs are paid, but at most its miner share of F and, with a referral, at most (1 − `pem_take`) × F. On the 80% miner share, a 20% take leaves the trader 80% (referral 19%, relays 1%), a 30% take 70% (referral 29%), a 100% take nothing. With no referral the trader keeps 80% and a relay is paid its 1% from the other 20%. An account opened before 2026-12-12 00:00 UTC (100% miner share) keeps 80% with a 20% referral, and with no referral 99% when a relay earned the 1%, else all of it.
 
-For example, a trader with a 20% referral owed $1,000, whose week realized $300 through PEM A, −$100 through A and $100 through PEM B, and $200 sent directly: the referral is paid $190, A $4 (200 of the 500 in profit), B $2, and the trader $804.
+For example, a trader on the 80% miner share with a 20% referral and a gross payout F of $1,000, whose week realized $300 through PEM A, −$100 through A, $100 through PEM B and $200 sent directly: the referral is paid $190, A $4 (200 of the 500 in profit), B $2, the trader $800, and the remaining $4 (the direct orders' part of the 1%) goes to the other miners.
 
-A PEM is paid its shares as emission to its own hotkey, the way a standard account is paid: its weight is capped at what it is still owed, a week's shortfall carries to the next, and when the week's emissions do not cover everything owed it is cut pro rata like everyone else. A hotkey that is also an entity miner counts the emission it receives against its subaccounts' payout and its shares in proportion to what each is owed. Shares are paid only while the PEM is active and registered on the subnet: a closed or blacklisted PEM's shares stay with its traders (a lifted blacklist is owed the weeks it missed again), and one that is not registered is owed them until it is.
+A PEM is paid its shares as emission to its own hotkey, the way a standard account is paid: its weight is capped at what it is still owed, a week's shortfall carries to the next, and when the week's emissions do not cover everything owed it is cut pro rata like everyone else. A hotkey that is also an entity miner counts the emission it receives against its subaccounts' payout and its shares in proportion to what each is owed. Shares are paid only while the PEM is active and registered on the subnet: a closed or blacklisted PEM's shares are paid to no one (its traders still keep at most their miner share; a lifted blacklist is owed the weeks it missed again), and one that is not registered is owed them until it is.
 
 A PEM reads the traders that named it as their referral with `GET /entity/<pem_hotkey>/traders`, and its shares by week and trader with `GET /entity/<pem_hotkey>/splits` ([validator_rest_server.md](validator_rest_server.md#get-a-pems-traders)), with its own API key or hotkey signature.
 
@@ -1069,7 +1069,7 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 
 The signature is produced by signing `{"action": "entity_register", "entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
 
-To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (at least 0.2, below 1), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
+To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (from 0.2 to 1.0, both included; outside that range a 400, before the signature check), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
 
 Every coldkey-signed request (`/entity/register`, `/request-api-key`, `/entity/create-subaccount`, `/entity/set-endpoint`) carries a `nonce` (string) and a `timestamp` (integer, ms) and signs them together with an `action` string (`entity_register`, `request_api_key`, `create_subaccount`, `set_endpoint`) that is not sent. Each nonce is accepted once within the validator's 5-minute window, and a request signed before the validator's REST server started is refused (sign it again); a timestamp outside the window, a reused nonce or a bad signature is a 401, and a missing field is a 400 asking for the latest vanta-cli (`/entity/register` and `/request-api-key` also sign `network`). The latest vanta-cli and the entity miner gateway sign this way. See [Signed Coldkey Requests](validator_rest_server.md#signed-coldkey-requests).
 

@@ -94,7 +94,7 @@ The envelope module checks the payload's structure and the trader's signature (`
 6. The payload has not been received before. Each signed payload is accepted once, for every execution type (its SHA-256 is claimed through the validator's order de-duplication); a failed apply releases the claim so the PEM can retry the same payload. A new instruction with the same `miner_order_uuid`, such as a second `FLAT_ALL` of `ALL`, is signed at a new time, so it is a different payload. The claim fails closed: if the de-duplication store cannot be reached the order is refused with `should_retry` set, and a payload signed before the store started (a validator restart loses earlier claims) is refused, so the trader signs again.
 7. For MARKET, LIMIT, STOP_LIMIT and BRACKET, `miner_order_uuid` has not been used before, as for any order.
 
-Before any of this, the sender's own budget is checked, ahead of parsing the envelope or checking its signature: a sender may relay up to 600 orders a minute (`ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE`). Rate-limit refusals, the relay's and the trader's, are not retried by the sender: the message carries the wait.
+Before any of this, the sender's own budget is checked, ahead of parsing the envelope or checking its signature: a sender may relay up to 1,200 orders a minute (`ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE`), the same as the per-sender order limit (`ValiConfig.ORDER_SENDER_RATE_LIMIT_PER_MINUTE`) an entity miner's subaccounts share. Each account (each subaccount, each trader) also has its own 10 orders a minute. Rate-limit refusals, the relay's and the trader's, are not retried by the sender: the message carries the wait.
 
 A payload or order uuid already known to be used is refused before the trader's rate limit is counted, so resending a used envelope cannot use up the trader's limit. The other checks also run before it. Then the order is processed as `origin_hotkey`, under that miner's account rules, and every order it creates records the PEM as `relay_hotkey`: the order itself, the closes of a FLAT_ALL, the fills of its limit and stop-limit orders, and the brackets placed with it. The signature itself is not stored.
 
@@ -107,7 +107,7 @@ A refused `SendSignal` carries `error_code` alongside `error_message`, one of th
 | `error_code` | Meaning | Retry the same payload? |
 |---|---|---|
 | `invalid_request` | Malformed request, e.g. an envelope together with `subaccount_id` | No |
-| `relay_rate_limited` | The relay is over its 600 per minute | No: wait, as the message says |
+| `relay_rate_limited` | The relay is over its 1,200 per minute | No: wait, as the message says |
 | `rate_limited` | The trader is over their order rate limit | No: wait, as the message says |
 | `invalid_envelope` | Malformed payload or a bad signature | No |
 | `relay_mismatch` | `relay_hotkey` is not the sender | No |

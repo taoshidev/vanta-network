@@ -531,26 +531,31 @@ class DebtBasedScoring:
         settlements: dict[str, list[PayoutSettlement]],
         referrals: dict[str, str],
         active_pem_takes: dict[str, float],
+        miner_shares: dict[str, float] | None = None,
         breakdown: dict | None = None,
     ) -> tuple[dict[str, list[PayoutSettlement]], dict[str, dict[int, float]]]:
-        """Split each standard account's weekly payout G with the permissionless entity miners it owes. The referral
-        named at opening is paid (pem_take - PEM_TERMINAL_SHARE) x G, whoever relays; PEM_TERMINAL_SHARE x G goes to
-        the relays of the week's orders, in proportion to the profit each one's orders realized (a relay whose orders
-        lost on balance gets none), the part earned by orders sent directly (or relayed by the trader itself) staying
-        with the trader, as does all of it when no group made a profit (a payout of settled weeks carries no orders).
-        Only active PEMs (active_pem_takes: neither closed nor blacklisted, as of now) are paid; an inactive one's share
-        stays with the trader. Returns the settlements with each week's payout_penalized cut to the trader's part (new
-        objects; those given are not changed) and each PEM's shares, {pem: {week_start_ms: usd}}. A breakdown dict
-        given is filled with each share's source: {pem: {week_start_ms: {trader: {"gross_usd", "referral_usd",
-        "terminal_usd"}}}}."""
+        """Split each standard account's weekly payout with the permissionless entity miners it owes. A settlement's
+        payout_penalized is the trader's miner_share (miner_shares, else 1) of its gross payout F. The referral named
+        at opening is paid (pem_take - PEM_TERMINAL_SHARE) x F, whoever relays; PEM_TERMINAL_SHARE x F goes to the
+        relays of the week's orders, in proportion to the profit each one's orders realized (a relay whose orders lost
+        on balance gets none, and the part earned by orders sent directly, or relayed by the trader itself, is paid to
+        no one, as is all of it when no group made a profit). The trader keeps F less what the PEMs are paid, at most
+        its miner_share of F and, with an active referral, at most (1 - pem_take) x F; what no one is paid goes to the
+        other miners, as any weight not owed does. Only active PEMs (active_pem_takes: neither closed nor blacklisted,
+        as of now) are paid; an inactive referral's share is paid to no one either. Returns the settlements with each
+        week's payout_penalized set to the trader's part (new objects; those given are not changed) and each PEM's
+        shares, {pem: {week_start_ms: usd}}. A breakdown dict given is filled with each share's source:
+        {pem: {week_start_ms: {trader: {"gross_usd", "trader_usd", "referral_usd", "terminal_usd"}}}}."""
         terminal_share = ValiConfig.PEM_TERMINAL_SHARE
         split_settlements, pem_shares = {}, {}
         for hotkey, weeks in settlements.items():
+            miner_share = (miner_shares or {}).get(hotkey) or 1.0  # in (0, 1], StandardMinerAccount checks it
             referral = referrals.get(hotkey)
             referral_take = active_pem_takes.get(referral) if referral and referral != hotkey else None
+            trader_cap = miner_share if referral_take is None else min(miner_share, 1.0 - referral_take)
             split_weeks = []
             for week in weeks:
-                gross = week.payout_penalized
+                gross = week.payout_penalized / miner_share
                 if gross <= 0:
                     split_weeks.append(week)
                     continue
@@ -566,14 +571,17 @@ class DebtBasedScoring:
                 for relay, pnl in realized.items():
                     if relay is not None and pnl > 0 and relay in active_pem_takes:
                         shares[relay] = shares.get(relay, 0.0) + terminal_share * gross * pnl / total_profit
+                trader_usd = max(0.0, min(trader_cap * gross, gross - sum(shares.values())))
                 for pem, usd in shares.items():
                     pem_weeks = pem_shares.setdefault(pem, {})
                     pem_weeks[week.start_ms] = pem_weeks.get(week.start_ms, 0.0) + usd
                     if breakdown is not None:
                         from_referral = referral_usd if pem == referral else 0.0
                         breakdown.setdefault(pem, {}).setdefault(week.start_ms, {})[hotkey] = {
-                            "gross_usd": gross, "referral_usd": from_referral, "terminal_usd": usd - from_referral}
-                split_weeks.append(replace(week, payout_penalized=gross - sum(shares.values())) if shares else week)
+                            "gross_usd": gross, "trader_usd": trader_usd, "referral_usd": from_referral,
+                            "terminal_usd": usd - from_referral}
+                split_weeks.append(replace(week, payout_penalized=trader_usd)
+                                   if trader_usd != week.payout_penalized else week)
             split_settlements[hotkey] = split_weeks
         return split_settlements, pem_shares
 

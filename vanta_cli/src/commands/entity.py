@@ -2,6 +2,7 @@
 from datetime import datetime, timezone
 import getpass
 import json
+import math
 import secrets
 from typing import Annotated, Optional
 
@@ -18,6 +19,7 @@ from vanta_cli.src.utils.console import console
 ENTITY_MINER_ROLE = "entity_miner"
 PERMISSIONLESS_ENTITY_MINER_ROLE = "permissionless_entity_miner"
 PEM_MIN_TAKE = 0.2  # mirrors ValiConfig.PEM_MIN_TAKE
+PEM_MAX_TAKE = 1.0  # mirrors ValiConfig.PEM_MAX_TAKE
 
 app = typer.Typer(no_args_is_help=True, help="Vanta Network - Entity management commands", epilog=EPILOG,
                   pretty_exceptions_show_locals=False)
@@ -59,7 +61,7 @@ def register(
                        "A registered entity adds the role, paying its own fee"
     )] = ENTITY_MINER_ROLE,
     take: Annotated[Optional[float], typer.Option(
-        "--take", help="Profit share of a permissionless entity miner, e.g. 0.1 for 10% (at least 0.1, below 1)"
+        "--take", help="Profit share of a permissionless entity miner, e.g. 0.2 for 20% (from 0.2 to 1)"
     )] = None,
     prompt: PromptFlag = True,
 ):
@@ -74,12 +76,12 @@ def register(
         if not prompt:
             console.print(f"[red]--take is required for the {PERMISSIONLESS_ENTITY_MINER_ROLE} role[/red]")
             return False
-        take = FloatPrompt.ask("Profit share (e.g. 0.1 for 10%)")
+        take = FloatPrompt.ask("Profit share (e.g. 0.2 for 20%, from 0.2 to 1)")
     if not is_pem and take is not None:
         console.print(f"[red]--take only applies to the {PERMISSIONLESS_ENTITY_MINER_ROLE} role[/red]")
         return False
-    if is_pem and not PEM_MIN_TAKE <= take < 1:
-        console.print(f"[red]--take must be at least {PEM_MIN_TAKE} and below 1[/red]")
+    if is_pem and not (math.isfinite(take) and PEM_MIN_TAKE <= take <= PEM_MAX_TAKE):
+        console.print(f"[red]--take must be from {PEM_MIN_TAKE} to {PEM_MAX_TAKE}[/red]")
         return False
 
     wallet = wallet_ask(wallet_name, wallet_path, wallet_hotkey)

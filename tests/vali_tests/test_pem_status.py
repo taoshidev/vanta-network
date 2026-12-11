@@ -152,6 +152,23 @@ class TestPemStatus(TestBase):
                 self.assertFalse(self.peer.receive_entity_registration_update(data, ValiConfig.MOTHERSHIP_HOTKEY_TESTNET))
         self.assertTrue(self.peer.is_permissionless_entity_miner(PEM_HOTKEY, active_only=True))
 
+    def test_a_take_out_of_range_in_a_broadcast_is_refused(self):
+        for take in (0.1, 1.01, float("nan"), True, "0.3"):
+            with self.subTest(take=take):
+                data = dict(self.sent[-1].entity_data, pem_take=take)
+                self.assertFalse(self.peer.receive_entity_registration_update(data, ValiConfig.MOTHERSHIP_HOTKEY_TESTNET))
+        self.assertIsNone(self._entity(self.peer))
+        self.assertTrue(self.peer.receive_entity_registration_update(
+            dict(self.sent[-1].entity_data, pem_take=1.0), ValiConfig.MOTHERSHIP_HOTKEY_TESTNET))
+        self.assertEqual(self._entity(self.peer).pem_take, 1.0)
+
+    def test_a_take_out_of_range_in_a_checkpoint_is_not_taken(self):
+        checkpoint = self.mothership.to_checkpoint_dict()
+        checkpoint[PEM_HOTKEY]["pem_take"] = 1.5
+        self.peer.sync_entity_data(checkpoint)
+        self.assertIsNone(self._entity(self.peer).pem_take)
+        self.assertNotIn(PEM_HOTKEY, self.peer.get_active_pem_takes())
+
     def test_the_checkpoint_sync_takes_the_later_status(self):
         self._deliver()
         self.mothership.set_pem_blacklisted(PEM_HOTKEY, True)

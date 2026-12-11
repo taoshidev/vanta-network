@@ -105,13 +105,14 @@ class TestEntityRoles(TestBase):
         self.assertIsNone(self.entity_client.get_entity_data(self.ENTITY))
 
     def test_the_take_is_bounded(self):
-        for take in (None, 0.0, 0.05, 0.1, 0.15, ValiConfig.PEM_MIN_TAKE - 1e-9, 1, 1.5, -0.3, float('nan'), float('inf'), True, "0.3"):
+        for take in (None, 0.0, 0.05, 0.1, 0.15, ValiConfig.PEM_MIN_TAKE - 1e-9, ValiConfig.PEM_MAX_TAKE + 1e-9, 1.5,
+                     -0.3, float('nan'), float('inf'), True, "0.3"):
             with self.subTest(take=take):
                 success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=take)
                 self.assertFalse(success)
                 self.assertIn("pem_take", message)
         self.assertIsNone(self.entity_client.get_entity_data(self.ENTITY))
-        for take in (ValiConfig.PEM_MIN_TAKE, 0.5, 0.99):
+        for take in (ValiConfig.PEM_MIN_TAKE, 0.5, 0.99, 1, ValiConfig.PEM_MAX_TAKE):
             with self.subTest(take=take):
                 self.orchestrator.clear_all_test_data()
                 success, message = self.entity_client.register_entity(entity_hotkey=self.ENTITY, role=PEM, pem_take=take)

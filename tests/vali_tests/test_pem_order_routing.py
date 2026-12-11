@@ -480,9 +480,9 @@ class TestPemOrderRouting(unittest.TestCase):
         payload, signature = self._envelope(relay=OTHER_PEM)
         self.assertTrue(self._send(payload, signature, sender=OTHER_PEM).successfully_processed)
 
-    def test_the_default_relay_budget_is_600_a_minute(self):
-        self.assertEqual(ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE, 600)
-        self.assertEqual(self.validator.relay_rate_limiter.max_requests_per_window, 600)
+    def test_the_default_relay_budget_matches_the_sender_limit(self):
+        self.assertEqual(ValiConfig.PEM_RELAY_RATE_LIMIT_PER_MINUTE, ValiConfig.ORDER_SENDER_RATE_LIMIT_PER_MINUTE)
+        self.assertEqual(self.validator.relay_rate_limiter.max_requests_per_window, 1200)
 
     # ==================== Refusal codes ====================
 

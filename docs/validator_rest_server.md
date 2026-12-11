@@ -853,6 +853,15 @@ Process a collateral deposit with encoded extrinsic data.
 }
 ```
 
+If the call from the REST server to the contract server fails or times out (it waits up to 600 s, `ValiConfig.RPC_CHAIN_CALL_TIMEOUT_S`), the answer is a 503:
+```json
+{
+  "error": "The deposit was not confirmed and may still land. Check your collateral balance (vanta collateral list) before sending it again.",
+  "outcome_unknown": true
+}
+```
+The signed transfer may still land, so check the collateral balance before sending another deposit. A client posting deposits (such as a permissionless entity miner's backend) treats a 503 or a dropped connection the same way, and any proxy in front of the REST server must allow the wait.
+
 **Parameters:**
 - `extrinsic` (string, required): The signed stake-transfer extrinsic, hex-encoded without a `0x` prefix: an even number of hex digits (anything else, a `0x` prefix included, is a 400), at most 200,000 characters (a longer one is a 413)
 - `version` (string, required): The vanta-cli version (`ptncli_version` is accepted in its place). It is checked before `extrinsic`: a missing or outdated one is a 400. A client other than vanta-cli, such as a permissionless entity miner's backend posting a deposit its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`. The deposit is authorized by the extrinsic's signature, whoever posts it
@@ -1075,7 +1084,7 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 
 From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
-From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`: 2026-12-05 17:00 UTC on testnet, not set on mainnet), the opening burns the theta it would lock (the drawdown tier's percentage of the account size, launch discount applied) from the collateral contract instead (`burned_theta` in the account) and the rest of the deposit withdraws freely. Such an opening needs `burn_collateral: true` and `netuid` (8 on mainnet, 116 on testnet) in the request, signed with the other fields (see `signature` above); without them, or with another subnet's `netuid`, it is rejected. An opening that needs more than 1,000 theta burned is rejected. The burn is one signed transaction, written to the mothership's disk before it is sent; the account opens only once its receipt is in a finalized block. One not confirmed within about 90 seconds is rejected for now: the mothership keeps checking it every 30 seconds and opens the account as soon as it is confirmed, with no further request (sending the request again sends the same transaction again, which can be mined only once). Only a transaction proven never to be mined (reverted, or another transaction found holding its nonce) lets a new opening sign a new burn; it is never given up on a timer. While its burn is pending, the opening holds its account slot and, if discounted, its place among the 200 discounted openings, until the account is written. The success message gives the size, the leverage tier, the drawdown tier, the theta burned, its cost and the condition for its refund. A hotkey with an opening burn pending cannot register as an entity. See [the burn rules](miner.md#accounts-opened-under-the-burn-rules).
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`: 2026-12-05 17:00 UTC on testnet, 2026-12-14 00:00 UTC on mainnet), the opening burns the theta it would lock (the drawdown tier's percentage of the account size, launch discount applied) from the collateral contract instead (`burned_theta` in the account) and the rest of the deposit withdraws freely. Such an opening needs `burn_collateral: true` and `netuid` (8 on mainnet, 116 on testnet) in the request, signed with the other fields (see `signature` above); without them, or with another subnet's `netuid`, it is rejected. An opening that needs more than 1,000 theta burned is rejected. The burn is one signed transaction, written to the mothership's disk before it is sent; the account opens only once its receipt is in a finalized block. One not confirmed within about 90 seconds is rejected for now: the mothership keeps checking it every 30 seconds and opens the account as soon as it is confirmed, with no further request (sending the request again sends the same transaction again, which can be mined only once). Only a transaction proven never to be mined (reverted, or another transaction found holding its nonce) lets a new opening sign a new burn; it is never given up on a timer. While its burn is pending, the opening holds its account slot and, if discounted, its place among the 200 discounted openings, until the account is written. The success message gives the size, the leverage tier, the drawdown tier, the theta burned, its cost and the condition for its refund. A hotkey with an opening burn pending cannot register as an entity. See [the burn rules](miner.md#accounts-opened-under-the-burn-rules).
 
 A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid `leverage_tier`, `drawdown_tier`, `account_size` or `confirmed_collateral_pct`, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce, a timestamp outside the accepted window, or a request signed before the server last started (re-sign it); 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the collateral does not cover the chosen size (before 2026-12-12 00:00 UTC, an account of $5,000); there is no theta price; its miner has closed the account; from 2026-12-12 00:00 UTC, `drawdown_tier`, `account_size` or `confirmed_collateral_pct` is missing (an older vanta-cli), the leverage tier is not 3, the size is not one of the three, or all 2,300 standard account slots are taken; before it, a drawdown tier other than standard or an account size was requested; the collateral percentage is above `confirmed_collateral_pct` (the price rose since the quote: request a new one); `referral_hotkey` is not an active, non-eliminated permissionless entity miner, or is `miner_hotkey`; or, under the burn rules, `burn_collateral` is not true, `netuid` is not this subnet's, or more than 1,000 theta would be burned. Openings are counted and priced one at a time; a request that cannot get its turn within 15 seconds is told to send it again, and nothing is taken. Sending the request again for an open account returns that account, whatever terms it carries; if the opening did not finish (the quote's `needs_completion`), it also finishes it. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
@@ -1446,7 +1455,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 - `entity_coldkey` (string, required): The coldkey that owns `entity_hotkey` on chain
 - `entity_hotkey` (string, required): The entity's hotkey SS58 address
 - `role` (string, required): `entity_miner` or `permissionless_entity_miner`
-- `pem_take` (float): The permissionless entity miner's profit share, at least `ValiConfig.PEM_MIN_TAKE` (0.2) and below 1. Required for `permissionless_entity_miner`, refused for `entity_miner`
+- `pem_take` (float): The permissionless entity miner's profit share, from `ValiConfig.PEM_MIN_TAKE` (0.2) to `ValiConfig.PEM_MAX_TAKE` (1.0), both included; outside that range a 400, before the signature check. Required for `permissionless_entity_miner`, refused for `entity_miner`
 - `network` (string, required): the network the request is for, `finney` (mainnet) or `test` (testnet). It must be the validator's own, so a body signed for one network can't be used on the other (400 otherwise). vanta-cli signs its `--network`
 - `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed. A request signed before the server last started is refused (401), since the nonces used before a restart are not kept
 - `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `action` (`"entity_register"`, signed but not sent), `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
@@ -1527,7 +1536,7 @@ Errors: 400 for an invalid entry or a request to a validator other than the moth
 
 ### Entity Blacklist (admin)
 
-Blacklisted permissionless entity miners. A blacklisted PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, its referral and terminal shares stay with its traders, and, if it holds no other role, its entity slot is free. Lifting the blacklist restores all of that, including the shares of the weeks it was blacklisted, which are owed to it again. Kept on the entity's record (`pem_blacklisted_at_ms`) and broadcast by the mothership to the other validators, so a lifted blacklist reaches them too. All three endpoints require **tier 500** access and change it only on the mothership.
+Blacklisted permissionless entity miners. A blacklisted PEM keeps its role, but validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, its referral and terminal shares are paid to no one (they go to the other miners), and, if it holds no other role, its entity slot is free. Lifting the blacklist restores all of that, including the shares of the weeks it was blacklisted, which are owed to it again. Kept on the entity's record (`pem_blacklisted_at_ms`) and broadcast by the mothership to the other validators, so a lifted blacklist reaches them too. All three endpoints require **tier 500** access and change it only on the mothership.
 
 `GET /admin/entity-blacklist`
 
@@ -1550,7 +1559,7 @@ Errors: 400 for a hotkey that is not a permissionless entity miner, one already 
 
 `POST /entity/close`
 
-Closes a permissionless entity miner at its own request, for good: validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares stay with its traders. Its role and record stay; if it holds no other role its entity slot is freed. An entity miner role it also holds, and its subaccounts, are not affected. Processed by the mothership and broadcast to the other validators.
+Closes a permissionless entity miner at its own request, for good: validators refuse the orders it relays (`relay_deactivated`), traders cannot name it as their referral, and its referral and terminal shares are paid to no one (they go to the other miners). Its role and record stay; if it holds no other role its entity slot is freed. An entity miner role it also holds, and its subaccounts, are not affected. Processed by the mothership and broadcast to the other validators.
 
 ```json
 {
@@ -2031,7 +2040,7 @@ The standard accounts that named this permissionless entity miner as their refer
 
 `GET /entity/<entity_hotkey>/splits?from_week=<ms>&to_week=<ms>`
 
-This permissionless entity miner's referral and terminal shares, by week and trader, as the latest weight setting computed them (see [Profit share](entity_miner.md#profit-share)). Weeks are named by their start in ms (Monday 00:00 UTC); `from_week` and `to_week` are optional and inclusive, and weeks come newest first. The figures are recomputed at every weight setting from the traders' payouts, so a week's can change while those do; while the PEM is closed or blacklisted it has none (they stay with its traders), and a lifted blacklist brings them back. `computed_ms` is when they were computed, `null` before this validator's first weight setting. The shares are what the PEM is owed, not what it has received. Read as [Get a PEM's Traders](#get-a-pems-traders); 400 for a bound that is not an integer.
+This permissionless entity miner's referral and terminal shares, by week and trader, as the latest weight setting computed them (see [Profit share](entity_miner.md#profit-share)). Weeks are named by their start in ms (Monday 00:00 UTC); `from_week` and `to_week` are optional and inclusive, and weeks come newest first. The figures are recomputed at every weight setting from the traders' payouts, so a week's can change while those do; while the PEM is closed or blacklisted it has none (they are paid to no one), and a lifted blacklist brings them back. `computed_ms` is when they were computed, `null` before this validator's first weight setting. The shares are what the PEM is owed, not what it has received. Read as [Get a PEM's Traders](#get-a-pems-traders); 400 for a bound that is not an integer.
 
 **Response:**
 ```json
@@ -2047,14 +2056,14 @@ This permissionless entity miner's referral and terminal shares, by week and tra
       "terminal_usd": 4.0,
       "total_usd": 194.0,
       "traders": [
-        {"hotkey": "5FTrader...xyz", "gross_usd": 1000.0, "referral_usd": 190.0, "terminal_usd": 4.0}
+        {"hotkey": "5FTrader...xyz", "gross_usd": 1000.0, "trader_usd": 800.0, "referral_usd": 190.0, "terminal_usd": 4.0}
       ]
     }
   ]
 }
 ```
 
-`gross_usd` is the trader's payout for the week before the split.
+`gross_usd` is the trader's payout for the week before its miner share and the split, and `trader_usd` what the trader keeps.
 
 **Example:**
 ```bash

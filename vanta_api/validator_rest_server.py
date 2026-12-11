@@ -1366,10 +1366,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if len(extrinsic) % 2 != 0 or not all(c in hexdigits for c in extrinsic):
                 return jsonify({'error': 'extrinsic must be even-length hex'}), 400
 
-            # Process the deposit using raw data
-            result = self.contract_manager.process_deposit_request(
-                extrinsic_hex=extrinsic
-            )
+            # Process the deposit using raw data. A failed call (a timeout included) leaves the deposit's outcome
+            # unknown: the contract server may still be processing it, and it may land
+            try:
+                result = self.contract_manager.process_deposit_request(
+                    extrinsic_hex=extrinsic
+                )
+            except Exception as e:
+                logger.error(f"Collateral deposit call failed, outcome unknown: {e}")
+                return jsonify({'error': 'The deposit was not confirmed and may still land. Check your collateral '
+                                         'balance (vanta collateral list) before sending it again.',
+                                'outcome_unknown': True}), 503
 
             # Return response
             return jsonify(result)
@@ -3170,7 +3177,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           }'
 
         role is an EntityRole value and is required. pem_take, the profit
-        share of a permissionless entity miner (at least ValiConfig.PEM_MIN_TAKE, below 1), is required
+        share of a permissionless entity miner (ValiConfig.PEM_MIN_TAKE to PEM_MAX_TAKE inclusive), is required
         for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
         the action (entity_register, signed but not sent), entity_coldkey, entity_hotkey, role, network, nonce,
         timestamp, and pem_take when the request carries it. network (finney or test) must be this validator's.
@@ -3223,8 +3230,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if role == EntityRole.PERMISSIONLESS_ENTITY_MINER.value:
                 if pem_take is None:
                     return jsonify({'error': f'pem_take is required for the {role} role'}), 400
-                if isinstance(pem_take, bool) or not isinstance(pem_take, (int, float)):
-                    return jsonify({'error': 'pem_take must be a number'}), 400
+                if (isinstance(pem_take, bool) or not isinstance(pem_take, (int, float)) or not math.isfinite(pem_take)
+                        or not ValiConfig.PEM_MIN_TAKE <= pem_take <= ValiConfig.PEM_MAX_TAKE):
+                    return jsonify({'error': f'pem_take must be a number from {ValiConfig.PEM_MIN_TAKE} to '
+                                             f'{ValiConfig.PEM_MAX_TAKE}'}), 400
             elif pem_take is not None:
                 return jsonify({'error': f'pem_take only applies to the {EntityRole.PERMISSIONLESS_ENTITY_MINER.value} role'}), 400
 

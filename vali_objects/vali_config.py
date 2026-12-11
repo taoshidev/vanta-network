@@ -666,7 +666,7 @@ class ValiConfig:
     # cost in dollars on closing (or going inactive) with net PnL since funded above it; an eliminated account gets
     # nothing. Accounts opened before keep the collateral in the contract. None = off; set it after every validator runs
     # the release that reads it, and never move it back
-    STANDARD_MINER_BURN_START_MS = None
+    STANDARD_MINER_BURN_START_MS = 1797206400000  # 2026-12-14 00:00:00 UTC; may move before release
     STANDARD_MINER_BURN_START_MS_TESTNET = 1796490000000  # 2026-12-05 17:00:00 UTC
     # A refund is paid over this many days: a day pays at most this share of it
     STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
@@ -982,18 +982,22 @@ class ValiConfig:
     # Entity Miner Collateral
     ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity (the entity_miner role)
     PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE = 1000  # Theta required to add the permissionless_entity_miner role
-    PEM_MIN_TAKE = 0.20  # Smallest profit share a permissionless entity miner may set at registration
-    # Share of a standard account's weekly payout paid to the permissionless entity miners that relayed its orders (the
-    # terminal share), split by the profit each relay's orders realized that week; a referral PEM is paid its pem_take
-    # less this, whoever relays
+    # Profit share a permissionless entity miner sets at registration, from PEM_MIN_TAKE to PEM_MAX_TAKE inclusive.
+    # A trader who named it as referral keeps 1 - pem_take of its gross weekly payout, at most its miner_share
+    PEM_MIN_TAKE = 0.20
+    PEM_MAX_TAKE = 1.0
+    # Share of a standard account's gross weekly payout paid to the permissionless entity miners that relayed its orders
+    # (the terminal share), split by the profit each relay's orders realized that week; a referral PEM is paid its
+    # pem_take less this, whoever relays. A part no relay earns is paid to no one (it goes to the other miners)
     PEM_TERMINAL_SHARE = 0.01
     # Freshness window for a trader-signed order relayed by a permissionless entity miner (docs/pem_envelope.md):
     # its timestamp_ms may be at most this far behind or ahead of the validator's clock
     PEM_ENVELOPE_MAX_AGE_MS = 60_000
     PEM_ENVELOPE_MAX_FUTURE_MS = 5_000
     # Orders a sender may relay per minute, counted before the envelope is verified, so a flood of envelopes
-    # costs it rate limit rather than signature checks and entity-server lookups
-    PEM_RELAY_RATE_LIMIT_PER_MINUTE = 600
+    # costs it rate limit rather than signature checks and entity-server lookups. The same as the per-sender order
+    # limit an entity miner's subaccounts share (ORDER_SENDER_RATE_LIMIT_PER_MINUTE)
+    PEM_RELAY_RATE_LIMIT_PER_MINUTE = 1200
     MAX_SUBACCOUNT_ACCOUNT_SIZE = 100_000  # Maximum account size in USD for entity subaccounts
     # Largest pro account size in USD. There is no network default: the entity picks the size when it
     # promotes onto the pro track (POST /entity/subaccount/promote), and the network enforces only that
