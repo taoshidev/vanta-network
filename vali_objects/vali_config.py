@@ -739,7 +739,7 @@ class ValiConfig:
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.
     STANDARD_MINER_TIERS_START_MS = 1797033600000  # 2026-12-12 00:00:00 UTC
-    STANDARD_MINER_TIERS_START_MS_TESTNET = 1797033600000  # 2026-12-12 00:00:00 UTC
+    STANDARD_MINER_TIERS_START_MS_TESTNET = 1796860800000  # 2026-12-10 00:00:00 UTC, ahead of mainnet for testing
     # The leverage tier a standard miner trades from SUBACCOUNT_FUNDED on, whatever tier it opened on
     STANDARD_MINER_FUNDED_LEVERAGE_TIER = 3
 

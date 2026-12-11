@@ -180,6 +180,10 @@ class ContractServer(RPCServerBase):
             logger.error(f"Exception in receive_standard_miner_opening: {e}")
         return synapse
 
+    def set_test_tiers_start_ms_rpc(self, start_ms: Optional[int], use_config: bool = False) -> None:
+        """Override the drawdown tiers' start (TEST ONLY - requires running_unit_tests=True)."""
+        return self._manager.set_test_tiers_start_ms(start_ms, use_config)
+
     def set_test_collateral_balance_rpc(self, miner_hotkey: str, balance_rao: int) -> None:
         """Inject test collateral balance (TEST ONLY - requires running_unit_tests=True)."""
         return self._manager.set_test_collateral_balance(miner_hotkey, balance_rao)

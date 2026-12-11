@@ -162,6 +162,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
         # Lock for test collateral balances dict (prevents concurrent modifications in tests)
         self._test_balances_lock = threading.Lock()
+        # (TEST ONLY) The drawdown tiers' start in place of the configured one, when set: (start ms or None,)
+        self._test_tiers_start: Optional[tuple[Optional[int]]] = None
         # Lock for coldkey-hotkey ownership cache (prevents concurrent modifications)
         self._coldkey_hotkey_cache_lock = threading.Lock()
 
@@ -952,7 +954,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
     def _tiers_active(self, now_ms: int) -> bool:
         """Whether the drawdown tiers' pricing applies; only the mothership reads the switch."""
-        start = ValiConfig.standard_miner_tiers_start_ms(self.is_testnet)
+        if self._test_tiers_start is not None:
+            start = self._test_tiers_start[0]
+        else:
+            start = ValiConfig.standard_miner_tiers_start_ms(self.is_testnet)
         return start is not None and now_ms >= start
 
     def _opening_terms(self, leverage_tier: int, drawdown_tier: Optional[str], now_ms: int, open_accounts: int,
@@ -1859,6 +1864,14 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._ownership_query_executor.shutdown(wait=False, cancel_futures=True)
 
     # ==================== Test Data Injection Methods ====================
+
+    def set_test_tiers_start_ms(self, start_ms: Optional[int], use_config: bool = False) -> None:
+        """Test-only: open on the drawdown tiers' rules from start_ms (None = never), whatever the configured start,
+        so a test does not change behavior once the real start passes; use_config goes back to the configured start.
+        Only works when running_unit_tests=True."""
+        if not self.running_unit_tests:
+            raise RuntimeError("set_test_tiers_start_ms can only be used in unit test mode")
+        self._test_tiers_start = None if use_config else (start_ms,)
 
     def set_test_collateral_balance(self, miner_hotkey: str, balance_rao: int) -> None:
         """

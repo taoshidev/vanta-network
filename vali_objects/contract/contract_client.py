@@ -136,6 +136,10 @@ class ContractClient(RPCClientBase):
 
     # ==================== Test Data Injection Methods ====================
 
+    def set_test_tiers_start_ms(self, start_ms: Optional[int], use_config: bool = False) -> None:
+        """Override the drawdown tiers' start: None = never, use_config = the configured one again (TEST ONLY)."""
+        return self._server.set_test_tiers_start_ms_rpc(start_ms, use_config)
+
     def set_test_collateral_balance(self, miner_hotkey: str, balance_rao: int) -> None:
         """Inject test collateral balance (TEST ONLY - requires running_unit_tests=True)."""
         return self._server.set_test_collateral_balance_rpc(miner_hotkey, balance_rao)

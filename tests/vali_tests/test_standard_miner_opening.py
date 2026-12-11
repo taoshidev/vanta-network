@@ -168,12 +168,15 @@ class TestOpening(TestBase):
         super().setUp()
         self.orchestrator.clear_all_test_data()
         self.contract_client.clear_test_collateral_balances()
+        # These openings carry no drawdown tier terms, which only the rules before the start take
+        self.contract_client.set_test_tiers_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.account_client.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
         self.contract_client.set_test_collateral_balance(NEW, int(5.5 * RAO))
 
     def tearDown(self):
+        self.contract_client.set_test_tiers_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()
