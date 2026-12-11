@@ -75,6 +75,8 @@ class TestAxonSignatureVerification(unittest.TestCase):
         validator.subtensor = None
         validator._entity_client = _EntityClientStub()
         validator._thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        # No account's speed bump is on: receive_signal hands each request straight to the handler
+        validator._miner_account_client = Mock(has_speed_bump_local_cache=Mock(return_value=False))
         with patch.object(bt.Axon, "serve"), patch.object(bt.Axon, "start"):
             validator.wire_axon()
         cls.validator = validator
@@ -180,7 +182,8 @@ class TestAxonSignatureVerification(unittest.TestCase):
             if message["type"] == "http.response.start":
                 status.append(message["status"])
 
-        handler = Mock(side_effect=lambda s: s)
+        # receive_signal also passes when the request arrived and whether it was held
+        handler = Mock(side_effect=lambda s, *args, **kwargs: s)
         with patch.object(self.validator, "_receive_signal_sync", handler, create=True), \
                 patch.object(self.validator, "_get_positions", handler, create=True):
             asyncio.run(self.axon.app(scope, receive, send))
