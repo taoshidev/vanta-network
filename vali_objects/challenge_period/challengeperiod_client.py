@@ -143,6 +143,11 @@ class ChallengePeriodClient(RPCClientBase):
         """Remove the ELIMINATED bucket entry, clear the elimination record, and persist to disk."""
         return self._server.revert_elimination_rpc(hotkey)
 
+    def reset_drawdown(self, hotkey: str) -> bool:
+        """Clear a miner's drawdown stats (the EOD high-water mark included) and pro stats, as an admin reset
+        does. Returns whether the miner is known."""
+        return self._server.reset_drawdown_rpc(hotkey)
+
     def set_miner_drawdown_stats(self, hotkey: str, updates: dict, force: bool = False) -> Tuple[bool, str, dict | None]:
         """Overwrite fields on a miner's drawdown stats. Returns (success, message, resulting stats)."""
         return self._server.set_miner_drawdown_stats_rpc(hotkey, updates, force)

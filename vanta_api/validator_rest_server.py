@@ -2216,7 +2216,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     def reset_hotkey(self, hotkey: str):
         """
         Admin reset of a miner: deletes all positions, wipes perf/debt ledgers, removes
-        any active elimination, and optionally updates the account size. account_size is
+        any active elimination, clears its challenge period drawdown (the EOD high-water mark
+        included) and pro stats, and optionally updates the account size. account_size is
         only accepted for entity subaccounts, where it is mirrored into the EntityManager's
         SubaccountInfo (not just the MinerAccount record); regular miner account sizes are
         derived from actual on-chain collateral and cannot be set here.
@@ -2289,6 +2290,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             self._debt_ledger_client.delete_debt_ledger(hotkey)
             self._elimination_client.remove_elimination(hotkey)
             self._challenge_period_client.revert_elimination(hotkey)
+            # After the revert, which keeps a pro account's EOD high-water mark: the account starts again from
+            # its size, so no drawdown, high-water mark or pro stats from before the reset is kept
+            self._challenge_period_client.reset_drawdown(hotkey)
             if not is_subaccount:
                 self._miner_account_client.reopen_standard_account(hotkey, TimeUtil.now_in_millis())
             self._miner_account_client.reset_account(hotkey)

@@ -730,13 +730,10 @@ class EliminationManager(CacheController):
 
         candidate_hotkeys = set()
         candidate_hotkeys.update(self._challenge_period_client.get_hotkeys_by_bucket(active_buckets))
-        # Open standard accounts, each holding an account slot. A miner enters a stage with its first order, so an
-        # account that never traded is in none and is added here
+        # Open standard accounts, read with their archived orders when they have no live one
         standard_accounts = {
             hotkey: record for hotkey, record in self._miner_account_client.get_standard_accounts().items()
             if not record.is_closed}
-        staged_hotkeys = set(self._challenge_period_client.get_all_miner_hotkeys())
-        candidate_hotkeys.update(hotkey for hotkey in standard_accounts if hotkey not in staged_hotkeys)
 
         if not candidate_hotkeys:
             return set()
@@ -763,10 +760,10 @@ class EliminationManager(CacheController):
 
             orders = PositionUtils.flatten_orders(positions)
             last_order_ms = max(orders, key=lambda o: o.processed_ms).processed_ms if orders else None
-            if hotkey in no_live_order and (orders or hotkey not in staged_hotkeys):
-                # A standard account counts from its last archived order, or from its opening if it never traded; an
-                # admin reopening restarts the count. One in a stage with no order at all (an admin reset deletes
-                # them) is left alone, as any miner without orders
+            if hotkey in no_live_order and orders:
+                # A standard account counts from its last archived order; an admin reopening restarts the count. One
+                # with no order at all (never traded, or an admin reset deleted them) is left alone, as any miner
+                # without orders: it earns nothing, so it is the first to be deregistered
                 record = standard_accounts[hotkey]
                 last_order_ms = max(last_order_ms or 0, record.opened_at_ms, record.reopened_at_ms or 0)
 

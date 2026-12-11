@@ -1843,6 +1843,20 @@ class ChallengePeriodManager(CacheController):
             for i, (hotkey, _) in enumerate(sorted_scores):
                 self.miner_states[hotkey].rank = i + 1
 
+    def reset_drawdown(self, hotkey: str) -> bool:
+        """Clear a miner's drawdown stats, the end-of-day high-water mark included, and its pro stats, as an admin
+        reset of its account does: the account starts again from its size, so no drawdown it had before is kept (a
+        plain revert of an elimination keeps a pro account's, see revert_elimination). Returns whether the miner is
+        known."""
+        with self._buckets_lock:
+            if hotkey not in self.miner_states:
+                return False
+            self._reset_drawdown_stats_cache(hotkey)
+            self.miner_states[hotkey].pro_stats = ProStats()
+        self._save_to_disk()
+        logger.info(f"[CHALLENGE] drawdown and pro stats of {hotkey} reset")
+        return True
+
     def _reset_drawdown_stats_cache(self, hotkey: str, preserve_eod: bool = False) -> None:
         """Reset a hotkey's drawdown stats cache to neutral default values.
 

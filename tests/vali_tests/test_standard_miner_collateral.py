@@ -863,6 +863,20 @@ class TestAdminEndpoints(TestBase):
                         self.server._miner_account_client.reopen_standard_account.assert_not_called()
                         self.server._entity_client.restore_subaccount.assert_called_once_with(hotkey)
 
+    def test_a_reset_clears_the_drawdown_after_the_revert_for_every_miner(self):
+        for hotkey in (HOTKEY, LEGACY, SUBACCOUNT):
+            with self.subTest(hotkey=hotkey):
+                self.server._challenge_period_client.reset_mock()
+                self.assertEqual(self.client.post("/admin/reset/" + hotkey, json={}).status_code, 200)
+                calls = [call[0] for call in self.server._challenge_period_client.mock_calls
+                         if call[0] in ("revert_elimination", "reset_drawdown")]
+                self.assertEqual(calls, ["revert_elimination", "reset_drawdown"])
+                self.server._challenge_period_client.reset_drawdown.assert_called_once_with(hotkey)
+        # Reverting an elimination alone keeps what the revert decides, a pro account's EOD high-water mark included
+        self.server._challenge_period_client.reset_mock()
+        self.assertEqual(self.client.post("/admin/revert-elimination/" + HOTKEY, json={}).status_code, 200)
+        self.server._challenge_period_client.reset_drawdown.assert_not_called()
+
     def test_an_account_its_miner_closed_is_not_reopened(self):
         self.server._elimination_client.get_elimination.return_value = elimination_row()
         for path in ("/admin/revert-elimination/", "/admin/reset/"):
