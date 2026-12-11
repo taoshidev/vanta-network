@@ -498,6 +498,9 @@ class ChallengePeriodManager(CacheController):
 
         self._buckets_lock = threading.Lock()
         self.miner_states: dict[str, MinerBucketState] = self._read_states_from_disk()
+        # hotkey -> how many times reset_drawdown has cleared its drawdown. A refresh notes it before reading its
+        # inputs and leaves alone a hotkey reset since: what it read is from before the reset
+        self._drawdown_resets: dict[str, int] = {}
 
         # Cached scores for MinerStatisticsManager
         self._cached_asset_softmaxed_scores: dict[MinerAssetClass, dict[str, float]] = {}
@@ -540,6 +543,8 @@ class ChallengePeriodManager(CacheController):
         logger.info(f"[CHALLENGE] Starting challenge period loop {current_time_ms} iteration_epoch={iteration_epoch}")
 
         timer = StageTimer()
+        # Before any input is read: a hotkey reset after this point is left to the next refresh
+        resets_at_start = dict(self._drawdown_resets)
 
         asset_selections = self._asset_selection_client.get_asset_selections()
         # Only first order times here; full positions are fetched below for rank-based miners only
@@ -571,9 +576,10 @@ class ChallengePeriodManager(CacheController):
         ledgers = self._perf_ledger_client.filtered_ledger_for_scoring(evaluation_hotkeys)
         rank_positions, _ = self._position_client.filtered_positions_for_scoring(hotkeys=rank_hotkeys)
         timer.lap("fetch_eval_data")
-        self._refresh_drawdown_cache(evaluation_hotkeys, accounts, ledgers, set(hk_to_first_order_time), current_time_ms)
+        self._refresh_drawdown_cache(evaluation_hotkeys, accounts, ledgers, set(hk_to_first_order_time), current_time_ms,
+                                     resets_at_start)
         timer.lap("drawdown_cache")
-        self._refresh_pro_stats(evaluation_hotkeys, ledgers, accounts)
+        self._refresh_pro_stats(evaluation_hotkeys, ledgers, accounts, resets_at_start)
         timer.lap("pro_stats")
         # Before the eliminations, so a failure here must not stop them: nothing is evaluated this refresh
         try:
@@ -602,6 +608,9 @@ class ChallengePeriodManager(CacheController):
             if hotkey not in evaluation_hotkeys:
                 if state.current_bucket == MinerBucket.UNKNOWN:
                     logger.warning(f"[CHALLENGE] {hotkey} bucket unknown")
+                continue
+            if self._drawdown_resets.get(hotkey, 0) != resets_at_start.get(hotkey, 0):
+                # Reset by an admin after this refresh read its inputs: the next refresh evaluates it
                 continue
 
             if reason := self._check_time(state, current_time_ms):
@@ -690,7 +699,10 @@ class ChallengePeriodManager(CacheController):
 
         # Last, so a failure here cannot hold up the moves above; each move syncs and saves itself
         try:
-            auto_promotions = self._auto_promote(accounts, set(eliminations), current_time_ms)
+            # A hotkey reset after this refresh read its inputs is not promoted on what it read
+            reset_since_start = {hotkey for hotkey, resets in self._drawdown_resets.items()
+                                 if resets != resets_at_start.get(hotkey, 0)}
+            auto_promotions = self._auto_promote(accounts, set(eliminations) | reset_since_start, current_time_ms)
         except Exception as e:
             logger.error(f"[CHALLENGE] auto-promotion pass failed, retrying next refresh: {e}", exc_info=True)
             auto_promotions = []
@@ -1406,8 +1418,11 @@ class ChallengePeriodManager(CacheController):
         accounts: dict[str, MinerAccount],
         ledgers: dict[str, PerfLedger],
         hotkeys_with_positions: set[str],
-        current_time_ms: int
+        current_time_ms: int,
+        resets_at_start: dict[str, int] | None = None,
     ) -> None:
+        """resets_at_start (the refresh's copy of _drawdown_resets from before it read accounts and ledgers): a hotkey
+        reset since is left as the reset left it, since its account and ledger here are from before the reset."""
         for hotkey in hotkeys:
             # Compute portfolio return: (balance + unrealized_pnl) / account_size
             account = accounts.get(hotkey)
@@ -1435,6 +1450,9 @@ class ChallengePeriodManager(CacheController):
                 logger.warning(f"[CHALLENGE] {hotkey} entity lookup failed, keeping its daily loss reference: {e}")
             # Held so a manual set_miner_drawdown_stats cannot land between reading and writing eod_hwm
             with self._buckets_lock:
+                if (resets_at_start is not None
+                        and self._drawdown_resets.get(hotkey, 0) != resets_at_start.get(hotkey, 0)):
+                    continue
                 existing = self.miner_states[hotkey].drawdown
                 existing.current_equity = current_equity
                 existing.current_balance = current_balance
@@ -1474,8 +1492,10 @@ class ChallengePeriodManager(CacheController):
                     existing.last_eod_checked_ms = last_eod_checked_ms
 
     def _refresh_pro_stats(self, hotkeys: list[str], ledgers: dict[str, PerfLedger],
-                           accounts: dict[str, MinerAccount]) -> None:
+                           accounts: dict[str, MinerAccount], resets_at_start: dict[str, int] | None = None) -> None:
         for hotkey in hotkeys:
+            if resets_at_start is not None and self._drawdown_resets.get(hotkey, 0) != resets_at_start.get(hotkey, 0):
+                continue  # reset after its ledger was read: left as the reset left it
             state = self.miner_states[hotkey]
             if not state.current_bucket.is_pro_track:
                 continue
@@ -1853,6 +1873,11 @@ class ChallengePeriodManager(CacheController):
                 return False
             self._reset_drawdown_stats_cache(hotkey)
             self.miner_states[hotkey].pro_stats = ProStats()
+            # A refresh already running read the account from before the reset: it leaves this hotkey alone
+            self._drawdown_resets[hotkey] = self._drawdown_resets.get(hotkey, 0) + 1
+            # Nor does a fast-track hold or auto-promotion stats from before the reset carry over
+            self._fast_track_since_ms.pop(hotkey, None)
+            self._auto_promotion_stats.pop(hotkey, None)
         self._save_to_disk()
         logger.info(f"[CHALLENGE] drawdown and pro stats of {hotkey} reset")
         return True

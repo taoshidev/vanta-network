@@ -35,6 +35,7 @@ from vali_objects.challenge_period.challengeperiod_manager import (
     ChallengePeriodManager,
     DrawdownStats,
     MinerBucketState,
+    ProStats,
 )
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount
 from vali_objects.utils.vali_utils import ValiUtils
@@ -611,6 +612,44 @@ class TestChallengePeriodManagerLogic(TestBase):
             dd = mgr.miner_states[hk].drawdown
             expected_eod_dd_pct = (1.0 - 1.04 / 1.10) * 100
             self.assertAlmostEqual(dd.eod_drawdown_pct, expected_eod_dd_pct, delta=0.1)
+
+    def test_a_refresh_that_read_the_account_before_a_reset_leaves_the_reset_drawdown_alone(self):
+        """An admin reset landing while a refresh runs: the refresh read the account and the ledger from before the
+        reset (EOD high-water mark 1.10), so it must not write them back and lock them in for the day. The next
+        refresh measures the account again."""
+        now = TimeUtil.now_in_millis()
+        hk = "hk_reset_mid_refresh"
+        account_size = 100_000.0
+        today_midnight_ms = (now // 86400000) * 86400000
+        ledger = PerfLedger(cps=[
+            PerfCheckpoint(last_update_ms=today_midnight_ms - 86400000, prev_portfolio_ret=1.0,
+                           accum_ms=DAILY_MS, equity_ret=1.10, gain=0.1, loss=0.0, mdd=1.0),
+            PerfCheckpoint(last_update_ms=today_midnight_ms, prev_portfolio_ret=1.0,
+                           accum_ms=DAILY_MS, equity_ret=1.10, gain=0.0, loss=0.0, mdd=1.0),
+        ])
+        stale_accounts = {hk: _make_account(hk, account_size, account_size * 1.10, now)}
+
+        mgr, stack = self._make_manager()
+        with stack:
+            mgr.set_miner_bucket(hk, MinerBucket.CHALLENGE, now - DAILY_MS * 10)
+            resets_at_start = dict(mgr._drawdown_resets)  # the refresh notes the resets, then reads its inputs
+            mgr._fast_track_since_ms[hk] = now - 60_000
+            self.assertTrue(mgr.reset_drawdown(hk))  # the admin reset lands mid-refresh
+            self.assertNotIn(hk, mgr._fast_track_since_ms)
+            mgr._refresh_drawdown_cache([hk], stale_accounts, {hk: ledger}, {hk}, now, resets_at_start)
+            mgr._refresh_pro_stats([hk], {hk: ledger}, stale_accounts, resets_at_start)
+            self.assertEqual(mgr.miner_states[hk].drawdown, DrawdownStats())
+            self.assertEqual(mgr.miner_states[hk].pro_stats, ProStats())
+
+            # The next refresh notes the reset before reading: it measures the account as it is now
+            fresh_accounts = {hk: _make_account(hk, account_size, account_size, now)}
+            fresh_ledger = PerfLedger(cps=[
+                PerfCheckpoint(last_update_ms=today_midnight_ms, prev_portfolio_ret=1.0,
+                               accum_ms=DAILY_MS, equity_ret=1.0, gain=0.0, loss=0.0, mdd=1.0),
+            ])
+            mgr._refresh_drawdown_cache([hk], fresh_accounts, {hk: fresh_ledger}, {hk}, now, dict(mgr._drawdown_resets))
+            drawdown = mgr.miner_states[hk].drawdown
+            self.assertEqual((drawdown.eod_hwm, drawdown.daily_open_equity, drawdown.current_equity), (1.0, 1.0, 1.0))
 
     def test_refresh_drawdown_cache_skips_missing_ledger(self):
         """Miner with no ledger is silently skipped; drawdown remains at default."""

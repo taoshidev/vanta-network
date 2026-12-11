@@ -863,14 +863,22 @@ class TestAdminEndpoints(TestBase):
                         self.server._miner_account_client.reopen_standard_account.assert_not_called()
                         self.server._entity_client.restore_subaccount.assert_called_once_with(hotkey)
 
-    def test_a_reset_clears_the_drawdown_after_the_revert_for_every_miner(self):
+    def test_a_reset_clears_the_drawdown_last_for_every_miner(self):
+        # After the revert and after the account's reset, which takes the fresh day-open snapshot a refresh measures
+        # the drawdown from
+        order = MagicMock()
+        for name in ("_challenge_period_client", "_miner_account_client", "_entity_client"):
+            order.attach_mock(getattr(self.server, name), name)
         for hotkey in (HOTKEY, LEGACY, SUBACCOUNT):
             with self.subTest(hotkey=hotkey):
-                self.server._challenge_period_client.reset_mock()
+                order.reset_mock()
                 self.assertEqual(self.client.post("/admin/reset/" + hotkey, json={}).status_code, 200)
-                calls = [call[0] for call in self.server._challenge_period_client.mock_calls
-                         if call[0] in ("revert_elimination", "reset_drawdown")]
-                self.assertEqual(calls, ["revert_elimination", "reset_drawdown"])
+                calls = [call[0].split(".", 1)[1] for call in order.mock_calls
+                         if call[0].split(".", 1)[1] in ("revert_elimination", "reset_account", "restore_subaccount",
+                                                         "reset_drawdown")]
+                expected = ["revert_elimination", "reset_account"]
+                expected += ["restore_subaccount"] if hotkey == SUBACCOUNT else []
+                self.assertEqual(calls, expected + ["reset_drawdown"])
                 self.server._challenge_period_client.reset_drawdown.assert_called_once_with(hotkey)
         # Reverting an elimination alone keeps what the revert decides, a pro account's EOD high-water mark included
         self.server._challenge_period_client.reset_mock()

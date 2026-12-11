@@ -2299,15 +2299,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             self._debt_ledger_client.delete_debt_ledger(hotkey)
             self._elimination_client.remove_elimination(hotkey)
             self._challenge_period_client.revert_elimination(hotkey)
-            # After the revert, which keeps a pro account's EOD high-water mark: the account starts again from
-            # its size, so no drawdown, high-water mark or pro stats from before the reset is kept
-            self._challenge_period_client.reset_drawdown(hotkey)
             if not is_subaccount:
                 self._miner_account_client.reopen_standard_account(hotkey, TimeUtil.now_in_millis())
             self._miner_account_client.reset_account(hotkey)
 
             if is_subaccount and self._entity_client:
                 self._entity_client.restore_subaccount(hotkey)
+            # Last of the reset, after the revert (which keeps a pro account's EOD high-water mark) and the account's
+            # fresh day-open snapshot: the account starts again from its size, so no drawdown, high-water mark or pro
+            # stats from before the reset is kept, and a refresh that read the account before it leaves it alone
+            self._challenge_period_client.reset_drawdown(hotkey)
 
             if move_to_funded:
                 bucket = self._challenge_period_client.get_miner_bucket(hotkey)
