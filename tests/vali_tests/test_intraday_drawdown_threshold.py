@@ -40,7 +40,6 @@ SUBACCOUNT_BUCKETS = (
 OVERRIDE_BUCKETS = tuple(b for b in SUBACCOUNT_BUCKETS if b != MinerBucket.PRO_FUNDED)
 CRITERIA = (DrawdownCriteria.STATIC, DrawdownCriteria.TRAILING)
 DAY_OPEN = 1.10  # up on the starting balance, so the static rule never binds
-HL_ADDRESS = "0x" + "c" * 40
 
 
 def _threshold_state(bucket: MinerBucket, intraday_drawdown_threshold: float | None,
@@ -210,7 +209,6 @@ def validator(keys):
     server = object.__new__(ValidatorRestServer)
     server._entity_client = MagicMock()
     server._entity_client.create_subaccount.return_value = (True, {"synthetic_hotkey": "hk_0"}, "created")
-    server._entity_client.create_hl_subaccount.return_value = (True, {"synthetic_hotkey": "hk_0"}, "created")
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
     from vanta_api.nonce_manager import NonceManager
     server.nonce_manager = NonceManager()
@@ -220,15 +218,13 @@ def validator(keys):
     return server, app.test_client()
 
 
-def _signed_create_body(keys, hl: bool = False, unsigned: dict | None = None, **options) -> dict:
+def _signed_create_body(keys, unsigned: dict | None = None, **options) -> dict:
     """A create body as the gateway sends it: the base field set, a nonce and a timestamp plus any options, all
     signed with the action. `unsigned` is merged in after signing."""
     coldkey, hotkey = keys
-    signed = {"account_size": 100_000.0, "asset_class": "hl_all" if hl else "crypto",
+    signed = {"account_size": 100_000.0, "asset_class": "crypto",
               "entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address,
               "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000), **options}
-    if hl:
-        signed["hl_address"] = HL_ADDRESS
     message = json.dumps({**signed, "action": "create_subaccount"}, sort_keys=True).encode("utf-8")
     return {**signed, "signature": coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION,
             **(unsigned or {})}
@@ -238,22 +234,18 @@ INSTANT_FUNDED = {"bucket": MinerBucket.PRO_CHALLENGE_FROM_STANDARD.value, "pro_
                   "eod_hwm_threshold": 0.08, "intraday_drawdown_threshold": 0.03}
 
 
-@pytest.mark.parametrize("hl", [False, True])
-def test_validator_forwards_the_chosen_threshold(validator, keys, hl):
+def test_validator_forwards_the_chosen_threshold(validator, keys):
     server, client = validator
-    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, hl=hl, intraday_drawdown_threshold=0.03))
+    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, intraday_drawdown_threshold=0.03))
     assert resp.status_code == 200, resp.data
-    create = server._entity_client.create_hl_subaccount if hl else server._entity_client.create_subaccount
-    assert create.call_args.kwargs["intraday_drawdown_threshold"] == 0.03
+    assert server._entity_client.create_subaccount.call_args.kwargs["intraday_drawdown_threshold"] == 0.03
 
 
-@pytest.mark.parametrize("hl", [False, True])
-def test_validator_forwards_none_when_omitted(validator, keys, hl):
+def test_validator_forwards_none_when_omitted(validator, keys):
     server, client = validator
-    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, hl=hl))
+    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys))
     assert resp.status_code == 200, resp.data
-    create = server._entity_client.create_hl_subaccount if hl else server._entity_client.create_subaccount
-    assert create.call_args.kwargs["intraday_drawdown_threshold"] is None
+    assert server._entity_client.create_subaccount.call_args.kwargs["intraday_drawdown_threshold"] is None
 
 
 def test_validator_forwards_signed_instant_funded_options(validator, keys):
@@ -314,10 +306,6 @@ def gateway(keys):
     gw._validator_url = "http://validator.test"
     gw._get_api_key_safe = MagicMock(return_value="key")
     gw.is_valid_api_key = MagicMock(return_value=True)
-    gw._max_hl_traders = None
-    gw._hl_to_synthetic = {}
-    gw._set_hl_mapping = MagicMock()
-    gw._save_hl_mappings = MagicMock()
     gw.slack_notifier = None
     app = Flask(__name__)
     app.config['TESTING'] = True
@@ -340,16 +328,12 @@ def _assert_signed_over(keys, payload, *option_names):
     for name in ("drawdown_criteria", "leverage_tier", "client_ref"):
         if payload.get(name) is not None:
             signed[name] = payload[name]
-    if "hl_address" in payload:
-        signed["hl_address"] = payload["hl_address"]
     message = json.dumps(signed, sort_keys=True).encode("utf-8")
     assert Keypair(ss58_address=keys[0].ss58_address).verify(message, bytes.fromhex(payload["signature"]))
 
 
-@pytest.mark.parametrize("hl", [False, True])
-def test_gateway_signs_the_chosen_threshold(gateway, keys, hl):
-    body = {"account_size": 100_000, "intraday_drawdown_threshold": 0.03}
-    body.update({"hl_address": HL_ADDRESS} if hl else {"asset_class": "crypto"})
+def test_gateway_signs_the_chosen_threshold(gateway, keys):
+    body = {"account_size": 100_000, "asset_class": "crypto", "intraday_drawdown_threshold": 0.03}
     resp, post = _gateway_post(gateway, body)
     assert resp.status_code == 200, resp.data
     payload = post.call_args.kwargs["json"]
@@ -386,49 +370,6 @@ def test_gateway_rejects_an_invalid_limit(gateway, bad):
     post.assert_not_called()
 
 
-# ── REST: Hyperliquid Instant Funded ──────────────────────────────────────────
-
-HL_INSTANT_FUNDED = {"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.05,
-                     "intraday_drawdown_threshold": 0.03}
-
-
-def test_validator_forwards_hl_instant_funded_options(validator, keys):
-    server, client = validator
-    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, hl=True, **HL_INSTANT_FUNDED))
-    assert resp.status_code == 200, resp.data
-    kwargs = server._entity_client.create_hl_subaccount.call_args.kwargs
-    assert {name: kwargs[name] for name in HL_INSTANT_FUNDED} == HL_INSTANT_FUNDED
-
-
-@pytest.mark.parametrize("options,fragment", [
-    ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "pro_account_size": 500_000}, "Hyperliquid"),
-    ({"bucket": MinerBucket.PRO_CHALLENGE_FROM_STANDARD.value, "pro_account_size": 500_000}, "Hyperliquid"),
-    ({"eod_hwm_threshold": 0.05}, "eod_hwm_threshold"),
-])
-def test_validator_rejects_hl_options_outside_instant_funded(validator, keys, options, fragment):
-    server, client = validator
-    resp = client.post("/entity/create-subaccount", json=_signed_create_body(keys, hl=True, **options))
-    assert resp.status_code == 400
-    assert fragment in json.loads(resp.data)["error"]
-    server._entity_client.create_hl_subaccount.assert_not_called()
-
-
-def test_gateway_signs_hl_instant_funded_options(gateway, keys):
-    resp, post = _gateway_post(gateway, {"account_size": 100_000, "hl_address": HL_ADDRESS, **HL_INSTANT_FUNDED})
-    assert resp.status_code == 200, resp.data
-    payload = post.call_args.kwargs["json"]
-    assert {name: payload[name] for name in HL_INSTANT_FUNDED} == HL_INSTANT_FUNDED
-    _assert_signed_over(keys, payload, *HL_INSTANT_FUNDED)
-
-
-@pytest.mark.parametrize("options", [{"eod_hwm_threshold": 0.05},
-                                     {"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "pro_account_size": 500_000}])
-def test_gateway_rejects_hl_options_outside_instant_funded(gateway, options):
-    resp, post = _gateway_post(gateway, {"account_size": 100_000, "hl_address": HL_ADDRESS, **options})
-    assert resp.status_code == 400
-    post.assert_not_called()
-
-
 # ── REST: Instant Funded is trailing only ─────────────────────────────────────
 
 def test_validator_rejects_static_instant_funded(validator, keys):
@@ -439,15 +380,6 @@ def test_validator_rejects_static_instant_funded(validator, keys):
     assert resp.status_code == 400
     assert "drawdown_criteria" in json.loads(resp.data)["error"]
     server._entity_client.create_subaccount.assert_not_called()
-
-
-def test_validator_ignores_static_sent_for_hl_instant_funded(validator, keys):
-    """HL-linked subaccounts are always trailing, so a stray static is not a reason to refuse them."""
-    server, client = validator
-    body = _signed_create_body(keys, hl=True, drawdown_criteria="static", **HL_INSTANT_FUNDED)
-    resp = client.post("/entity/create-subaccount", json=body)
-    assert resp.status_code == 200, resp.data
-    server._entity_client.create_hl_subaccount.assert_called_once()
 
 
 def test_gateway_rejects_static_instant_funded(gateway):

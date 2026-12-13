@@ -315,23 +315,6 @@ class Validator(ValidatorBase):
         # Initialize UUID tracker with existing positions
         self.uuid_tracker.add_initial_uuids(self.position_manager_client.get_positions_for_all_miners())
 
-        # HL tracker is co-resident with the axon (monolith or orders app), never in a core-split
-        # process, so a core restart doesn't drop HL fill ingestion.
-        if getattr(self.config, 'serve_axon', True) or self.orders_app:
-            from entity_management.hyperliquid_tracker import HyperliquidTracker
-            from vanta_api.websocket_notifier import WebSocketNotifierClient
-            hl_ws_notifier = WebSocketNotifierClient(connect_immediately=False)
-            self.hl_tracker = HyperliquidTracker(
-                entity_client=self.entity_client,
-                price_fetcher_client=self.price_fetcher_client,
-                order_processor=self.order_processor,
-                ws_notifier_client=hl_ws_notifier,
-            )
-            self.hl_tracker.start()
-        else:
-            self.hl_tracker = None
-            logger.info("[INIT] --no-axon: HL tracker not started here (runs in vanta-orders app)")
-
         # Verify hotkey is registered (via metagraph_client — available in all roles).
         #
         # The metagraph server binds its RPC port at spawn but serves EMPTY data until core's

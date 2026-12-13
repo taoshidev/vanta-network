@@ -375,41 +375,6 @@ class OrderProcessor:
                     f"failed for [{trade_pair_id}]: {e}"
                 )
 
-
-    def process_hyperliquid_order(
-        self,
-        hotkey: str,
-        order_uuid: str,
-        trade_pair: TradePair,
-        order_type: OrderType,
-        order_size: OrderSize,
-        *,
-        fill_price: Optional[float] = None,
-        price_sources: Optional[list[PriceSource]] = None,
-        is_taker: Optional[bool] = None,
-        now_ms: Optional[int] = None,
-    ):
-        """Direct market execution with HL defaults: no cooldown, HYPERLIQUID source, is_hl=True."""
-        _validate_required(trade_pair, TradePair)
-        _validate_required(order_type, OrderType)
-        _validate_single_size(order_size.quantity, order_size.value, order_size.leverage)
-        return self.market_order_client.execute_order(
-            hotkey,
-            order_uuid,
-            trade_pair,
-            ExecutionType.MARKET,
-            order_type,
-            order_size,
-            fill_price=fill_price,
-            price_sources=price_sources,
-            slippage=0.0,
-            order_src=OrderSource.HYPERLIQUID,
-            is_hl=True,
-            is_hl_taker=is_taker,
-            now_ms=now_ms,
-            enforce_cooldown=False,
-        )
-
     _UNFILLED_SRC_BY_EXEC = {
         ExecutionType.LIMIT: OrderSource.LIMIT_UNFILLED,
         ExecutionType.STOP_LIMIT: OrderSource.STOP_LIMIT_UNFILLED,

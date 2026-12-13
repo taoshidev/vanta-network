@@ -1140,22 +1140,7 @@ class ValiConfig:
     def hl_host(cls) -> str:
         return cls.HL_TESTNET_HOST if cls.HL_USE_TESTNET else cls.HL_MAINNET_HOST
 
-    HL_MAX_TRACKED_ADDRESSES_PER_IP = 10  # HL WebSocket limit: 10 unique users per IP
-    HL_MAX_TRACKED_ADDRESSES = HL_MAX_TRACKED_ADDRESSES_PER_IP  # backward compat alias
-    HL_WS_HEARTBEAT_INTERVAL_S = 30.0
-    HL_WS_RECONNECT_BACKOFF_MAX_S = 30.0
-    HL_PROXY_SECRET_KEY = "hl_proxy_url"  # key in secrets.json for base proxy URL (without port)
-    HL_PROXY_PORTS_SECRET_KEY = "hl_proxy_ports"  # key in secrets.json for port list/range
-    HL_MAX_PROXY_SHARDS = 100  # safety cap on proxy connections (500 addresses max)
-    HL_SHARD_MAX_CONSECUTIVE_FAILURES = 5  # failures before marking a proxy IP as unhealthy
-    HL_PORT_REST_FAILURE_THRESHOLD = 3
-    HL_PORT_HEALTH_PROBE_INTERVAL_S = 30.0
-    HL_PORT_HEALTH_MAX_COOLDOWN_S = 600.0
     HL_ADDRESS_REGEX = r"^0x[a-fA-F0-9]{40}\Z"
-    HL_BACKUP_POLL_INTERVAL_S = 10.0
-    HL_BACKUP_POLL_RATE_BUDGET = 60
-    HL_BACKUP_POLL_LOOKBACK_MS = 60 * 60 * 1000 # TODO: change to 2 min
-    HL_BACKUP_RESTART_LOOKBACK_MS = 60 * 60 * 1000
 
     # L2 orderbook precision: nSigFigs controls price aggregation granularity.
     # HL returns max 20 levels per side regardless of nSigFigs.

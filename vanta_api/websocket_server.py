@@ -720,7 +720,6 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
                 pass
 
             # For entity clients (tier >= 200), auto-subscribe to all active subaccounts
-            hl_mappings = {}
             subscribed_subaccounts = 0
 
             if api_key_tier >= ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER and auto_subscribe_all:
@@ -741,9 +740,6 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
                                 synthetic_hotkey = sub_info.get('synthetic_hotkey') or f"{entity_hotkey}_{sub_id}"
                                 client.dashboard_subscriptions[synthetic_hotkey] = DashboardSubscription()
                                 subscribed_subaccounts += 1
-                                hl_addr = sub_info.get('hl_address')
-                                if hl_addr:
-                                    hl_mappings[hl_addr] = synthetic_hotkey
                             if subscribed_subaccounts > 0:
                                 logger.info(
                                     f"WebSocketServer: Auto-subscribed client {client_id} to "
@@ -758,8 +754,7 @@ class WebSocketServer(APIKeyMixin, RPCServerBase):
                 "message": "Authentication successful.",
                 "current_sequence": 0,
                 "tier": api_key_tier,
-                "subscribed_subaccounts": subscribed_subaccounts,
-                "hl_mappings": hl_mappings
+                "subscribed_subaccounts": subscribed_subaccounts
             }))
 
             # Process client messages (subscriptions, etc.)

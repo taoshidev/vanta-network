@@ -510,41 +510,6 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         self.limit_order_client.cancel_limit_order.assert_not_called()
 
 
-class TestProcessHyperliquidOrder(OrderProcessorTestBase):
-
-    def test_calls_market_order_client_with_hl_defaults(self):
-        from vali_objects.utils.limit_order.order_utils import OrderSize
-        self.market_order_client.execute_order.return_value = (Mock(), Mock())
-
-        self.processor.process_hyperliquid_order(
-            self.DEFAULT_MINER_HOTKEY, "uuid1", self.DEFAULT_TRADE_PAIR, OrderType.LONG,
-            OrderSize(leverage=1.0), fill_price=50000.0, is_taker=True, now_ms=self.DEFAULT_NOW_MS,
-        )
-
-        call = self.market_order_client.execute_order.call_args
-        self.assertEqual(call.kwargs["order_src"], OrderSource.HYPERLIQUID)
-        self.assertTrue(call.kwargs["is_hl"])
-        self.assertTrue(call.kwargs["is_hl_taker"])
-        self.assertFalse(call.kwargs["enforce_cooldown"])
-        self.assertEqual(call.kwargs["slippage"], 0.0)
-        self.assertEqual(call.kwargs["fill_price"], 50000.0)
-
-    def test_missing_trade_pair_raises(self):
-        from vali_objects.utils.limit_order.order_utils import OrderSize
-        with self.assertRaises(SignalException):
-            self.processor.process_hyperliquid_order(
-                self.DEFAULT_MINER_HOTKEY, "uuid1", None, OrderType.LONG, OrderSize(leverage=1.0)
-            )
-
-    def test_multiple_sizes_raises(self):
-        from vali_objects.utils.limit_order.order_utils import OrderSize
-        with self.assertRaises(SignalException):
-            self.processor.process_hyperliquid_order(
-                self.DEFAULT_MINER_HOTKEY, "uuid1", self.DEFAULT_TRADE_PAIR, OrderType.LONG,
-                OrderSize(leverage=1.0, value=100.0)
-            )
-
-
 class TestProcessUnfilledOrder(OrderProcessorTestBase):
 
     def test_limit_order_created(self):
@@ -943,17 +908,6 @@ class TestReceivedMs(OrderProcessorTestBase):
         sent = [c.args[1] for c in self.limit_order_client.process_limit_order.call_args_list]
         self.assertEqual(len(sent), 2)
         self.assertTrue(all(order.received_ms == self.RECEIVED_MS for order in sent))
-
-    def test_hyperliquid_order_has_no_received_ms(self):
-        from vali_objects.utils.limit_order.order_utils import OrderSize
-        self.market_order_client.execute_order.return_value = (Mock(), Mock())
-
-        self.processor.process_hyperliquid_order(
-            self.DEFAULT_MINER_HOTKEY, "uuid1", self.DEFAULT_TRADE_PAIR, OrderType.LONG,
-            OrderSize(leverage=1.0), fill_price=50000.0, is_taker=True, now_ms=self.DEFAULT_NOW_MS,
-        )
-
-        self.assertIsNone(self.market_order_client.execute_order.call_args.kwargs.get("received_ms"))
 
 
 class TestSpeedBumped(OrderProcessorTestBase):

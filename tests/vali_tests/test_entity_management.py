@@ -169,21 +169,6 @@ class TestEntityManagement(TestBase):
         bucket = self.challenge_period_client.get_miner_bucket(subaccount_info['synthetic_hotkey'])
         self.assertEqual(bucket, MinerBucket.SUBACCOUNT_CHALLENGE)
 
-    def test_create_hl_subaccount_is_always_standard(self):
-        """Hyperliquid subaccounts have no pro tier - they always start on the standard track."""
-        self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-
-        success, subaccount_info, message = self.entity_client.create_hl_subaccount(
-            entity_hotkey=self.ENTITY_HOTKEY_1,
-            account_size=100_000,
-            hl_address="0x" + "a" * 40,
-        )
-
-        self.assertTrue(success, f"Subaccount creation failed: {message}")
-        self.assertEqual(subaccount_info['account_type'], 'standard')
-        bucket = self.challenge_period_client.get_miner_bucket(subaccount_info['synthetic_hotkey'])
-        self.assertEqual(bucket, MinerBucket.SUBACCOUNT_CHALLENGE)
-
     def test_create_subaccount_with_intraday_drawdown_threshold(self):
         """A chosen intraday drawdown threshold is stored as a fraction and applies from the first bucket."""
         self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
@@ -193,22 +178,6 @@ class TestEntityManagement(TestBase):
             account_size=100_000,
             asset_class="crypto",
             drawdown_criteria="static",
-            intraday_drawdown_threshold=0.03,
-        )
-
-        self.assertTrue(success, f"Subaccount creation failed: {message}")
-        self.assertEqual(subaccount_info['intraday_drawdown_threshold'], 0.03)
-        stats = self.challenge_period_client.get_drawdown_stats(subaccount_info['synthetic_hotkey'])
-        self.assertEqual(stats['intraday_drawdown_threshold'], 0.03)
-
-    def test_create_hl_subaccount_with_intraday_drawdown_threshold(self):
-        """Hyperliquid subaccounts may choose an intraday drawdown threshold too."""
-        self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-
-        success, subaccount_info, message = self.entity_client.create_hl_subaccount(
-            entity_hotkey=self.ENTITY_HOTKEY_1,
-            account_size=100_000,
-            hl_address="0x" + "b" * 40,
             intraday_drawdown_threshold=0.03,
         )
 
@@ -324,14 +293,6 @@ class TestEntityManagement(TestBase):
         self.assertEqual(stats['intraday_drawdown_threshold'], ValiConfig.PRO_FUNDED_INTRADAY_DRAWDOWN_THRESHOLD)
         self.assertEqual(stats['eod_drawdown_threshold'], ValiConfig.PRO_FUNDED_EOD_DRAWDOWN_THRESHOLD)
 
-    def test_create_hl_subaccount_directly_into_funded(self):
-        self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-        success, subaccount_info, message = self.entity_client.create_hl_subaccount(
-            entity_hotkey=self.ENTITY_HOTKEY_1, account_size=100_000, hl_address="0x" + "d" * 40,
-            bucket=MinerBucket.SUBACCOUNT_FUNDED.value)
-        self.assertTrue(success, message)
-        self.assertEqual(self.challenge_period_client.get_miner_bucket(subaccount_info['synthetic_hotkey']),
-                         MinerBucket.SUBACCOUNT_FUNDED)
 
     def test_registration_fee_by_creation_bucket(self):
         """Standard buckets pay the standard CPT for their daily loss limit; Instant Funded buckets pay the
@@ -374,42 +335,6 @@ class TestEntityManagement(TestBase):
         stats = self.challenge_period_client.get_drawdown_stats(subaccount_info['synthetic_hotkey'])
         self.assertEqual(stats['intraday_drawdown_threshold'], ValiConfig.INSTANT_FUNDED_INTRADAY_DRAWDOWN_THRESHOLD)
         self.assertEqual(stats['eod_drawdown_threshold'], 0.05)
-
-    def test_create_hl_subaccount_is_priced_like_a_standard_subaccount(self):
-        self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-        cases = (
-            ({}, 50.0, None),
-            ({"intraday_drawdown_threshold": 0.03}, 30.0, 0.03),
-            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.05}, 187.5, 0.03),
-        )
-        for i, (kwargs, expected_theta, expected_intraday) in enumerate(cases):
-            with self.subTest(**kwargs):
-                success, subaccount_info, message = self.entity_client.create_hl_subaccount(
-                    entity_hotkey=self.ENTITY_HOTKEY_1, account_size=100_000, hl_address="0x" + f"{i}" * 40,
-                    **kwargs)
-                self.assertTrue(success, message)
-                self.assertAlmostEqual(subaccount_info['reg_fee_theta'], expected_theta)
-                self.assertEqual(subaccount_info['intraday_drawdown_threshold'], expected_intraday)
-
-    def test_create_hl_subaccount_rejects_eod_outside_funded(self):
-        self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-        success, subaccount_info, message = self.entity_client.create_hl_subaccount(
-            entity_hotkey=self.ENTITY_HOTKEY_1, account_size=100_000, hl_address="0x" + "e" * 40,
-            eod_hwm_threshold=0.05)
-        self.assertFalse(success)
-        self.assertIn("eod_hwm_threshold", message)
-        self.assertEqual(len(self.entity_client.get_entity_data(self.ENTITY_HOTKEY_1)['subaccounts']), 0)
-
-    def test_create_hl_subaccount_rejects_pro_buckets(self):
-        self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-        for bucket in (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, MinerBucket.PRO_CHALLENGE_DIRECT):
-            with self.subTest(bucket=bucket):
-                success, subaccount_info, message = self.entity_client.create_hl_subaccount(
-                    entity_hotkey=self.ENTITY_HOTKEY_1, account_size=100_000, hl_address="0x" + "d" * 40,
-                    bucket=bucket.value)
-                self.assertFalse(success)
-                self.assertIn("bucket", message)
-        self.assertEqual(len(self.entity_client.get_entity_data(self.ENTITY_HOTKEY_1)['subaccounts']), 0)
 
     def test_create_subaccount_rejects_invalid_bucket_options(self):
         """Every invalid combination is rejected before anything is created."""

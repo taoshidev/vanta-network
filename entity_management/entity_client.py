@@ -153,72 +153,6 @@ class EntityClient(RPCClientBase):
             retry=False,
         )
 
-    def create_hl_subaccount(
-        self,
-        entity_hotkey: str,
-        account_size: float,
-        hl_address: str,
-        asset_class: str = "hl_all",
-        collateral_exempt: bool = False,
-        payout_address: Optional[str] = None,
-        client_ref: Optional[str] = None,
-        intraday_drawdown_threshold: Optional[float] = None,
-        bucket: Optional[str] = None,
-        eod_hwm_threshold: Optional[float] = None,
-    ) -> Tuple[bool, Optional[dict], str]:
-        """
-        Create a new subaccount linked to a Hyperliquid address.
-
-        Args:
-            entity_hotkey: The VANTA_ENTITY_HOTKEY
-            account_size: Account size in USD
-            hl_address: Hyperliquid address (0x-prefixed, 40 hex chars)
-            asset_class: Asset class selection (default: "hl_all")
-            collateral_exempt: If True, skip collateral slashing
-            payout_address: Optional EVM address (0x + 40 hex) for USDC payouts
-            intraday_drawdown_threshold: Optional, one of ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES; None keeps bucket defaults
-            bucket: Optional, one of ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS; None means SUBACCOUNT_CHALLENGE
-            eod_hwm_threshold: Optional, one of ValiConfig.SUBACCOUNT_EOD_DRAWDOWN_VALUES; SUBACCOUNT_FUNDED only
-
-        Returns:
-            (success: bool, subaccount_info_dict: Optional[dict], message: str)
-        """
-        # Stays on the auto-retrying self._server path: this wrapper already guards against a
-        # retried lost ACK (check-before-slash / write-after-slash-completes), so a re-execution
-        # safely no-ops. Forward client_ref only when present, so an older EntityServer whose
-        # create_hl_subaccount_rpc has no client_ref kwarg still receives a byte-identical call.
-        kwargs = dict(asset_class=asset_class, collateral_exempt=collateral_exempt, payout_address=payout_address)
-        if client_ref is not None:
-            kwargs["client_ref"] = client_ref
-        if intraday_drawdown_threshold is not None:
-            kwargs["intraday_drawdown_threshold"] = intraday_drawdown_threshold
-        if bucket is not None:
-            kwargs["bucket"] = bucket
-        if eod_hwm_threshold is not None:
-            kwargs["eod_hwm_threshold"] = eod_hwm_threshold
-        return self._server.create_hl_subaccount_rpc(entity_hotkey, account_size, hl_address, **kwargs)
-
-    def get_all_active_hl_subaccounts(self) -> List[Tuple[str, dict]]:
-        """
-        Get all active subaccounts with HL addresses.
-
-        Returns:
-            List of (hl_address, subaccount_info_dict) tuples
-        """
-        return self._server.get_all_active_hl_subaccounts_rpc()
-
-    def get_synthetic_hotkey_for_hl_address(self, hl_address: str) -> Optional[str]:
-        """
-        O(1) lookup of synthetic hotkey for a Hyperliquid address.
-
-        Args:
-            hl_address: The Hyperliquid address
-
-        Returns:
-            Synthetic hotkey if found, None otherwise
-        """
-        return self._server.get_synthetic_hotkey_for_hl_address_rpc(hl_address)
-
     def is_instant_funded(self, synthetic_hotkey: str) -> bool:
         """True if the subaccount was created straight into a funded bucket (Instant Funded)."""
         return self._server.is_instant_funded_rpc(synthetic_hotkey)
@@ -274,18 +208,6 @@ class EntityClient(RPCClientBase):
     ) -> bool:
         """Settle this payout week's earnings before an account switch wipes the account."""
         return self._server.settle_wound_down_segment_rpc(synthetic_hotkey, from_bucket, promotion_ms)
-
-    def get_hl_subaccount_limits_data(self, hl_address: str) -> Optional[dict]:
-        """
-        Get lightweight limits data for an HL subaccount.
-
-        Args:
-            hl_address: The Hyperliquid address
-
-        Returns:
-            Dict with {account_size, asset_class, challenge_bucket} or None
-        """
-        return self._server.get_hl_subaccount_limits_data_rpc(hl_address)
 
     def update_subaccount_leverage_tier(
         self, entity_hotkey: str, synthetic_hotkey: str, leverage_tier: int
@@ -415,19 +337,6 @@ class EntityClient(RPCClientBase):
             Dict mapping entity_hotkey -> entity_data_dict
         """
         return self._server.get_all_entities_rpc()
-
-    def get_hl_leaderboard_data(self, entity_hotkey: Optional[str] = None) -> dict:
-        """
-        Get aggregated HL leaderboard data.
-
-        Args:
-            entity_hotkey: Optional entity hotkey filter. If None, returns data
-                across all entities (backwards compatible).
-
-        Returns:
-            Dict with summary, fundedTraders, challengeTraders, timestamp
-        """
-        return self._server.get_hl_leaderboard_data_rpc(entity_hotkey=entity_hotkey)
 
     def validate_hotkey_for_orders(self, hotkey: str) -> dict:
         """
@@ -623,20 +532,18 @@ class EntityClient(RPCClientBase):
 
     def get_endpoint_url_by_address(
         self,
-        hl_address: str = None,
         subaccount: str = None
     ) -> Optional[str]:
         """
-        Resolve an HL address or synthetic hotkey to the entity's endpoint URL.
+        Resolve a synthetic hotkey to the entity's endpoint URL.
 
         Args:
-            hl_address: Hyperliquid address (0x-prefixed)
             subaccount: Synthetic hotkey (entity_hotkey_N)
 
         Returns:
             The entity's endpoint URL, or None if not found
         """
-        return self._server.get_endpoint_url_by_address_rpc(hl_address=hl_address, subaccount=subaccount)
+        return self._server.get_endpoint_url_by_address_rpc(subaccount=subaccount)
 
     def receive_entity_endpoint_update(self, endpoint_data: dict, sender_hotkey: str = None) -> bool:
         """

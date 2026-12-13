@@ -3,15 +3,14 @@ Unit tests for the leverage_tier field plumbing on standard subaccounts.
 
 Covers:
   * create_subaccount: default tier, explicit tier, invalid tiers rejected before any state is
-    written, HL subaccounts get None and reject an explicit tier; the tier lands on both
-    SubaccountInfo and the MinerAccount.
+    written; the tier lands on both SubaccountInfo and the MinerAccount.
   * SubaccountRegistration broadcast receive: tier persisted and pushed to MinerAccount;
     broadcasts from validators without the field leave it None.
   * MinerAccount disk format round trip, including records written before the field existed.
   * update_subaccount_leverage_tier: raise / lower / no-op, the open-position guard when caps may
-    drop, ownership, HL and hl_all guards, and propagation through broadcast receive and checkpoint
-    sync, including the MinerAccount repair when the account lost the field and the rejection of
-    out-of-range tiers arriving from other validators.
+    drop, ownership, and propagation through broadcast receive and checkpoint sync, including the
+    MinerAccount repair when the account lost the field and the rejection of out-of-range tiers
+    arriving from other validators.
   * An order for a standard subaccount through MarketOrderManager: per-pair and class caps at
     tier 1, more room after raising the tier, lowering only with a flat book.
 
@@ -45,8 +44,6 @@ from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig
 from vali_objects.vali_dataclasses.position import Position
 from vali_objects.vali_dataclasses.price_source import PriceSource
-
-HL_ADDRESS = "0x" + "a" * 40
 
 
 class TestLeverageTierPlumbing(TestBase):
@@ -109,24 +106,6 @@ class TestLeverageTierPlumbing(TestBase):
                 self.assertIn("leverage_tier", msg)
         entity_data = self.entity_client.get_entity_data(self.ENTITY_HOTKEY)
         self.assertEqual(len(entity_data['subaccounts']), 0)
-
-    def test_hl_subaccount_has_no_tier(self):
-        success, info, msg = self.entity_client.create_hl_subaccount(
-            entity_hotkey=self.ENTITY_HOTKEY, account_size=100_000, hl_address=HL_ADDRESS,
-        )
-        self.assertTrue(success, msg)
-        self.assertIsNone(info['leverage_tier'])
-        account = self.miner_account_client.get_account(info['synthetic_hotkey'])
-        self.assertIsNone(account.leverage_tier)
-
-    def test_hl_subaccount_rejects_explicit_tier(self):
-        manager = self._standalone_manager("guard_hotkey")
-        success, info, msg = manager.create_subaccount(
-            self.ENTITY_HOTKEY, 100_000, "hl_all", hl_address=HL_ADDRESS, leverage_tier=2,
-        )
-        self.assertFalse(success)
-        self.assertIsNone(info)
-        self.assertIn("leverage_tier", msg)
 
     # ==================== broadcast receive ====================
 
@@ -305,16 +284,6 @@ class TestLeverageTierUpdate(TestBase):
         self.assertIn("does not belong", msg)
         self.assertEqual(self._account_tier(), ValiConfig.STANDARD_LEVERAGE_TIER_DEFAULT)
 
-    def test_hl_subaccount_is_rejected(self):
-        success, info, msg = self.entity_client.create_hl_subaccount(
-            entity_hotkey=self.ENTITY_HOTKEY, account_size=100_000, hl_address=HL_ADDRESS,
-        )
-        self.assertTrue(success, msg)
-        success, msg = self._update(2, synthetic=info['synthetic_hotkey'])
-        self.assertFalse(success)
-        self.assertIn("Hyperliquid", msg)
-        self.assertIsNone(self._account_tier(info['synthetic_hotkey']))
-
     # ==================== subaccounts without a stored tier ====================
 
     @staticmethod
@@ -423,7 +392,7 @@ class TestLeverageTierUpdate(TestBase):
     # ==================== guards on what other validators send ====================
 
     def test_hl_all_legacy_subaccount_is_rejected(self):
-        # A pre-migration standard subaccount with asset_class hl_all stays on the legacy curve, so a
+        # A pre-migration standard subaccount with hl_address set stays on the legacy curve, so a
         # stored tier would never be applied; refuse to store one
         receiver, synthetic, _ = self._receiver_with_legacy_subaccount(0, asset_class="hl_all")
         success, msg = receiver.update_subaccount_leverage_tier(self.BROADCAST_ENTITY_HOTKEY, synthetic, 2)

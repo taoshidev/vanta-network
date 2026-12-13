@@ -122,13 +122,11 @@ class EntityServer(RPCServerBase):
         all_entities = self._manager.get_all_entities()
         total_subaccounts = sum(len(entity.subaccounts) for entity in all_entities.values())
         active_subaccounts = sum(len(entity.get_active_subaccounts()) for entity in all_entities.values())
-        hl_subaccounts = len(self._manager.get_all_active_hl_subaccounts())
 
         return {
             "total_entities": len(all_entities),
             "total_subaccounts": total_subaccounts,
             "active_subaccounts": active_subaccounts,
-            "hl_subaccounts": hl_subaccounts
         }
 
     # ==================== Entity Registration RPC Methods ====================
@@ -202,68 +200,6 @@ class EntityServer(RPCServerBase):
 
         return success, subaccount_dict, message
 
-    def create_hl_subaccount_rpc(
-        self,
-        entity_hotkey: str,
-        account_size: float,
-        hl_address: str,
-        asset_class: str = "hl_all",
-        collateral_exempt: bool = False,
-        payout_address: Optional[str] = None,
-        client_ref: Optional[str] = None,
-        intraday_drawdown_threshold: Optional[float] = None,
-        bucket: Optional[str] = None,
-        eod_hwm_threshold: Optional[float] = None,
-    ) -> Tuple[bool, Optional[dict], str]:
-        """
-        Create a new subaccount linked to a Hyperliquid address.
-
-        Args:
-            entity_hotkey: The VANTA_ENTITY_HOTKEY
-            account_size: Account size in USD
-            hl_address: Hyperliquid address (0x-prefixed, 40 hex chars)
-            asset_class: Asset class selection (default: "hl_all")
-            collateral_exempt: If True, skip collateral slashing
-            payout_address: Optional EVM address (0x + 40 hex) for USDC payouts
-            intraday_drawdown_threshold: Optional, one of ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES; None keeps bucket defaults
-            bucket: Optional, one of ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS; None means SUBACCOUNT_CHALLENGE
-            eod_hwm_threshold: Optional, one of ValiConfig.SUBACCOUNT_EOD_DRAWDOWN_VALUES; SUBACCOUNT_FUNDED only
-
-        Returns:
-            (success: bool, subaccount_info_dict: Optional[dict], message: str)
-        """
-        success, subaccount_info, message, duplicate = self._manager.create_hl_subaccount_ex(
-            entity_hotkey, account_size, hl_address, asset_class=asset_class, collateral_exempt=collateral_exempt,
-            payout_address=payout_address, client_ref=client_ref,
-            intraday_drawdown_threshold=intraday_drawdown_threshold, bucket=bucket,
-            eod_hwm_threshold=eod_hwm_threshold,
-        )
-        subaccount_dict = subaccount_info.model_dump() if subaccount_info else None
-        if subaccount_dict is not None and duplicate:
-            subaccount_dict["duplicate"] = True
-        return success, subaccount_dict, message
-
-    def get_all_active_hl_subaccounts_rpc(self) -> List[Tuple[str, dict]]:
-        """
-        Get all active subaccounts with HL addresses.
-
-        Returns:
-            List of (hl_address, subaccount_info_dict) tuples
-        """
-        return self._manager.get_all_active_hl_subaccounts()
-
-    def get_synthetic_hotkey_for_hl_address_rpc(self, hl_address: str) -> Optional[str]:
-        """
-        O(1) lookup of synthetic hotkey for a Hyperliquid address.
-
-        Args:
-            hl_address: The Hyperliquid address
-
-        Returns:
-            Synthetic hotkey if found, None otherwise
-        """
-        return self._manager.get_synthetic_hotkey_for_hl_address(hl_address)
-
     def is_instant_funded_rpc(self, synthetic_hotkey: str) -> bool:
         return self._manager.is_instant_funded(synthetic_hotkey)
 
@@ -318,18 +254,6 @@ class EntityServer(RPCServerBase):
     ) -> bool:
         """Settle this payout week's earnings before an account switch wipes the account."""
         return self._manager.settle_wound_down_segment(synthetic_hotkey, from_bucket, promotion_ms)
-
-    def get_hl_subaccount_limits_data_rpc(self, hl_address: str) -> Optional[dict]:
-        """
-        Get lightweight limits data for an HL subaccount.
-
-        Args:
-            hl_address: The Hyperliquid address
-
-        Returns:
-            Dict with {account_size, asset_class, challenge_bucket} or None
-        """
-        return self._manager.get_hl_subaccount_limits_data(hl_address)
 
     def update_subaccount_leverage_tier_rpc(
         self, entity_hotkey: str, synthetic_hotkey: str, leverage_tier: int
@@ -444,19 +368,6 @@ class EntityServer(RPCServerBase):
         """
         all_entities = self._manager.get_all_entities()
         return {hotkey: entity.model_dump() for hotkey, entity in all_entities.items()}
-
-    def get_hl_leaderboard_data_rpc(self, entity_hotkey: Optional[str] = None) -> dict:
-        """
-        Get aggregated HL leaderboard data (summary, funded traders, challenge traders).
-
-        Args:
-            entity_hotkey: Optional entity hotkey filter. If None, returns data
-                across all entities (backwards compatible).
-
-        Returns:
-            Dict with summary, fundedTraders, challengeTraders, timestamp
-        """
-        return self._manager.get_hl_leaderboard_data(entity_hotkey=entity_hotkey)
 
     def validate_hotkey_for_orders_rpc(self, hotkey: str) -> dict:
         """
@@ -659,20 +570,18 @@ class EntityServer(RPCServerBase):
 
     def get_endpoint_url_by_address_rpc(
         self,
-        hl_address: str = None,
         subaccount: str = None
     ) -> Optional[str]:
         """
-        Resolve an HL address or synthetic hotkey to the entity's endpoint URL (RPC method).
+        Resolve a synthetic hotkey to the entity's endpoint URL (RPC method).
 
         Args:
-            hl_address: Hyperliquid address (0x-prefixed)
             subaccount: Synthetic hotkey (entity_hotkey_N)
 
         Returns:
             The entity's endpoint URL, or None if not found
         """
-        return self._manager.get_endpoint_url_by_address(hl_address=hl_address, subaccount=subaccount)
+        return self._manager.get_endpoint_url_by_address(subaccount=subaccount)
 
     def receive_entity_endpoint_update_rpc(self, endpoint_data: dict, sender_hotkey: str = None) -> bool:
         """

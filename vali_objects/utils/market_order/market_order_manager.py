@@ -83,7 +83,6 @@ class MarketOrderManager():
         price_sources: list[PriceSource] | None = None,
         slippage: float | None = None,
         order_src: OrderSource = OrderSource.ORGANIC,
-        is_hl: bool = False,
         is_hl_taker: bool | None = None,
         now_ms: int | None = None,
         enforce_cooldown: bool = True,
@@ -181,7 +180,6 @@ class MarketOrderManager():
                     trade_pair=trade_pair,
                     position_type=order_type,
                     account_size=miner_account.account_size,
-                    is_hl=is_hl,
                     is_pro=bool(miner_account.miner_bucket and miner_account.miner_bucket.is_pro),
                 )
 

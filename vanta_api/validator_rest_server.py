@@ -57,7 +57,6 @@ from vali_objects.utils.leverage_utils import (
     get_grandfathered_portfolio_leverage,
     get_grandfathered_positional_leverage,
     get_grandfathered_tier_key,
-    get_legacy_leverage_tier,
     get_legacy_tier_positional_leverage,
     get_max_position_leverage,
     get_per_class_leverage_cap,
@@ -442,7 +441,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/entity/register", methods=["POST"])(self.register_entity)
         self.app.route("/request-api-key", methods=["POST"])(self.request_entity_api_key)
         self.app.route("/entity/create-subaccount", methods=["POST"])(self.create_subaccount)
-        self.app.route("/entity/create-hl-subaccount", methods=["POST"])(self.create_subaccount)
         self.app.route("/entity/<entity_hotkey>", methods=["GET"])(self.get_entity)
         self.app.route("/entity/<entity_hotkey>/traders", methods=["GET"])(self.get_pem_traders)
         self.app.route("/entity/<entity_hotkey>/splits", methods=["GET"])(self.get_pem_splits)
@@ -457,13 +455,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/entity/close", methods=["POST"])(self.close_permissionless_entity_miner)
         self.app.route("/entity/endpoint", methods=["GET"])(self.get_entity_endpoint)
 
-        # Public HL trader lookup (no auth required)
-        self.app.route("/hl-traders/<hl_address>", methods=["GET"])(self.get_hl_trader)
-        self.app.route("/hl-traders/<hl_address>/limits", methods=["GET"])(self.get_hl_trader_limits)
         self.app.route("/subaccounts/<synthetic_hotkey>/limits", methods=["GET"])(self.get_subaccount_limits)
-
-        # Public HL leaderboard (no auth required)
-        self.app.route("/hl-leaderboard", methods=["GET"])(self.get_hl_leaderboard)
 
         print("[REST-INIT] Validator endpoints registered ✓")
 
@@ -2332,13 +2324,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             # Validate asset_selection
             asset_selection = data.get('asset_selection')
-            if asset_selection == "hl_all":
-                asset_selection = "all_markets"
 
             if not asset_selection or not isinstance(asset_selection, str):
                 return jsonify({'error': 'Missing or invalid required field: asset_selection (string)'}), 400
 
-            if not MinerAssetClass.is_valid(asset_selection):
+            if asset_selection.lower() == MinerAssetClass.HL_ALL.value or not MinerAssetClass.is_valid(asset_selection):
                 return jsonify({'error': f'Invalid asset class: {asset_selection}'}), 400
 
             # Accept a single hotkey or a list of hotkeys (also accept singular miner_hotkey)
@@ -3557,11 +3547,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         """
         Create a new subaccount for an entity.
 
-        When hl_address is provided, creates an HL-linked subaccount whose trades are
-        automatically forwarded from the HyperliquidTracker as Vanta signals.
-        asset_class is required for standard subaccounts; HL subaccounts always use 'hl_all'.
-
-        Example (standard):
+        Example:
         curl -X POST http://localhost:48888/entity/create-subaccount \\
           -H "Content-Type: application/json" \\
           -d '{
@@ -3583,21 +3569,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           eod_hwm_threshold: one of ValiConfig.SUBACCOUNT_EOD_DRAWDOWN_VALUES, Instant Funded only
         intraday_drawdown_threshold and the bucket options are each signed only when sent, so a request
         without them verifies against the legacy field set.
-        Hyperliquid subaccounts accept bucket, limited to ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS, and
-        eod_hwm_threshold when created into SUBACCOUNT_FUNDED; they have no pro options.
-
-        Example (HL-linked):
-        curl -X POST http://localhost:48888/entity/create-subaccount \\
-          -H "Content-Type: application/json" \\
-          -d '{
-            "entity_hotkey": "5GhDr...",
-            "entity_coldkey": "5FxY...",
-            "account_size": 25000,
-            "asset_class": "hl_all",
-            "hl_address": "0x1234...abcd",
-            "payout_address": "0xAbCd...1234",
-            "signature": "0x..."
-          }'
         """
         import time
         t_start = time.time()
@@ -3626,12 +3597,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if vanta_cli_error:
                 return jsonify({'error': vanta_cli_error}), 400
 
-            is_hl = 'hl_address' in data
+            if 'hl_address' in data:
+                return jsonify({'error': 'Hyperliquid-linked subaccount creation is no longer supported'}), 400
 
             # Validate required fields
             required_fields = ['entity_coldkey', 'entity_hotkey', 'account_size', 'asset_class', 'nonce', 'timestamp', 'signature']
-            if is_hl:
-                required_fields.append('hl_address')
             missing_fields = [field for field in required_fields if field not in data]
             if missing_fields:
                 return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)} '
@@ -3644,8 +3614,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             drawdown_criteria = data.get('drawdown_criteria', 'trailing')
             # Standard leverage tier 1 to 3; EntityManager applies the default when omitted
             leverage_tier = data.get('leverage_tier')
-            # Intraday drawdown threshold, one of SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES, for standard and HL
-            # subaccounts alike. Omitted keeps each bucket's default.
+            # Intraday drawdown threshold, one of SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES.
+            # Omitted keeps each bucket's default.
             intraday_drawdown_threshold = data.get('intraday_drawdown_threshold')
             bucket = data.get('bucket')
             pro_account_size = data.get('pro_account_size')
@@ -3661,11 +3631,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if data.get('collateral_exempt', False) is not False:
                 return jsonify({'error': 'collateral_exempt is not accepted'}), 400
 
-            if leverage_tier is not None:
-                if is_hl:
-                    return jsonify({'error': 'leverage_tier is not supported for Hyperliquid subaccounts'}), 400
-                if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
-                    return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
+            if leverage_tier is not None and not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
+                return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
 
             if (intraday_drawdown_threshold is not None
                     and intraday_drawdown_threshold not in ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES):
@@ -3679,14 +3646,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             except (TypeError, ValueError):
                 return jsonify({'error': 'account_size must be a valid number'}), 400
 
-            if is_hl and (bucket not in (None, *ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS)
-                          or pro_account_size is not None):
-                return jsonify({'error': f'Hyperliquid subaccounts only accept bucket '
-                                         f'{ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS} and have no pro options'}), 400
-            # HL-linked subaccounts are always trailing, whatever drawdown_criteria was sent
             creation_error = subaccount_creation_error(bucket, account_size, pro_account_size,
                                                        eod_hwm_threshold, intraday_drawdown_threshold,
-                                                       "trailing" if is_hl else drawdown_criteria)
+                                                       drawdown_criteria)
             if creation_error:
                 return jsonify({'error': creation_error}), 400
 
@@ -3694,22 +3656,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not isinstance(asset_class, str) or not asset_class.strip():
                 return jsonify({'error': 'asset_class must be a non-empty string'}), 400
             asset_class = asset_class.strip()
-
-            if is_hl:
-                hl_address = data['hl_address']
-                payout_address = data.get('payout_address')
-
-                # Validate hl_address format
-                if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
-                    return jsonify({'error': 'hl_address must be a valid Hyperliquid address (0x followed by 40 hex characters)'}), 400
-
-                # Validate payout_address format if provided
-                if payout_address is not None:
-                    if not isinstance(payout_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, payout_address):
-                        return jsonify({'error': 'payout_address must be a valid EVM address (0x followed by 40 hex characters)'}), 400
-            else:
-                hl_address = None
-                payout_address = None
 
             # Verify signature
             t0 = time.time()
@@ -3730,10 +3676,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp'],
             }
-            if is_hl:
-                sig_dict["hl_address"] = hl_address
-                if payout_address is not None:
-                    sig_dict["payout_address"] = payout_address
             # Each optional field that is sent is part of the signed message
             for name, value in (("intraday_drawdown_threshold", intraday_drawdown_threshold), ("bucket", bucket),
                                 ("pro_account_size", pro_account_size), ("eod_hwm_threshold", eod_hwm_threshold),
@@ -3768,20 +3710,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             # Create subaccount via RPC
             t0 = time.time()
-            if is_hl:
-                success, subaccount_info, message = self._entity_client.create_hl_subaccount(
-                    entity_hotkey, account_size, hl_address, asset_class=asset_class,
-                    payout_address=payout_address, client_ref=client_ref,
-                    intraday_drawdown_threshold=intraday_drawdown_threshold, bucket=bucket,
-                    eod_hwm_threshold=eod_hwm_threshold,
-                )
-            else:
-                success, subaccount_info, message = self._entity_client.create_subaccount(
-                    entity_hotkey, account_size, asset_class,
-                    drawdown_criteria=drawdown_criteria, leverage_tier=leverage_tier,
-                    client_ref=client_ref, intraday_drawdown_threshold=intraday_drawdown_threshold,
-                    bucket=bucket, pro_account_size=pro_account_size, eod_hwm_threshold=eod_hwm_threshold,
-                )
+            success, subaccount_info, message = self._entity_client.create_subaccount(
+                entity_hotkey, account_size, asset_class,
+                drawdown_criteria=drawdown_criteria, leverage_tier=leverage_tier,
+                client_ref=client_ref, intraday_drawdown_threshold=intraday_drawdown_threshold,
+                bucket=bucket, pro_account_size=pro_account_size, eod_hwm_threshold=eod_hwm_threshold,
+            )
             timings['create_subaccount_rpc'] = int((time.time() - t0) * 1000)
 
             if success:
@@ -4873,66 +4807,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             logger.error(f"Error retrieving dashboard for {synthetic_hotkey}: {e}")
             return jsonify({'error': 'Internal server error retrieving dashboard'}), 500
 
-    def get_hl_trader(self, hl_address: str):
-        """
-        Public endpoint — no authentication required.
-        Resolves a Hyperliquid address to its synthetic hotkey and returns the
-        full subaccount dashboard. subaccount_info includes hl_address and
-        payout_address for HL subaccounts.
-
-        Example:
-        curl http://localhost:48888/hl-traders/0xabcd1234...
-        """
-        if not self._entity_client:
-            return jsonify({'error': 'Entity management not available'}), 503
-
-        # Resolve hl_address -> synthetic_hotkey
-        try:
-            synthetic_hotkey = self._entity_client.get_synthetic_hotkey_for_hl_address(hl_address)
-        except Exception as e:
-            logger.error(f"get_hl_trader: lookup failed for {hl_address}: {e}")
-            return jsonify({'status': 'error', 'message': 'Internal error'}), 500
-
-        if not synthetic_hotkey:
-            return jsonify({'status': 'error', 'message': 'HL address not found'}), 404
-
-        try:
-            subaccount_info = self._entity_client.get_subaccount_dashboard(synthetic_hotkey)
-            if subaccount_info is None:
-                return jsonify({'status': 'error', 'message': 'Trader data not available'}), 404
-        except Exception as e:
-            logger.error(f"get_hl_trader: subaccount lookup failed for {synthetic_hotkey}: {e}")
-            return jsonify({'status': 'error', 'message': 'Internal error'}), 500
-
-        ## TODO: update below when merging websocket v2
-        dashboard = {"subaccount_info": subaccount_info}
-
-        def add_to_dashboard(section, function, *args, **kwargs):
-            try:
-                section_data = function(synthetic_hotkey, *args, **kwargs)
-                if section_data is not None:
-                    dashboard[section] = section_data
-            except Exception as ex:
-                logger.error(f"get_hl_trader: error retrieving {section} for {synthetic_hotkey}: {ex}")
-
-        query_args = request.args
-        positions_time_ms = int(query_args.get("positions_time_ms", 0))
-        limit_orders_time_ms = int(query_args.get("limit_orders_time_ms", 0))
-
-        add_to_dashboard("challenge_period", self._challenge_period_client.get_dashboard)
-        add_to_dashboard("drawdown", self._challenge_period_client.get_drawdown_stats)
-        add_to_dashboard("pro_stats", self._challenge_period_client.get_pro_stats)
-        add_to_dashboard("elimination", self._elimination_client.get_dashboard)
-        add_to_dashboard("account_size_data", self._miner_account_client.get_dashboard)
-        add_to_dashboard("positions", self._position_client.get_dashboard, positions_time_ms)
-        add_to_dashboard("limit_orders", self._limit_order_client.get_dashboard, limit_orders_time_ms)
-
-        return jsonify({
-            'status': 'success',
-            'dashboard': dashboard,
-            'timestamp': TimeUtil.now_in_millis(),
-        })
-
     def v2_get_subaccount_dashboard(self, synthetic_hotkey: str):
         access_error, _ = self._authorize_hotkey_read(synthetic_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
         if access_error is not None:
@@ -4979,91 +4853,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         return jsonify(response)
 
-
-    # Per-category positional leverage stand-in for the /hl-traders limits endpoint.
-    # The endpoint only knows a subaccount's asset class, not a specific pair, so it
-    # cannot use the per-pair source of truth (leverage_utils.get_legacy_tier_positional_leverage,
-    # which is pair.subaccount_tier_base_leverage × tier). This table mirrors that result
-    # for one canonical pair per class. Keep in sync with the order-entry path; once
-    # per-pair bases diverge inside a class, switch this endpoint to per-pair reporting.
-    _ENDPOINT_TIER_POSITIONAL_LEVERAGE = {
-        1: {MinerAssetClass.HL_ALL: 0.5},
-        2: {MinerAssetClass.HL_ALL: 1.0},
-        3: {MinerAssetClass.HL_ALL: 1.5},
-        4: {MinerAssetClass.HL_ALL: 2.0},
-    }
-
-    def get_hl_trader_limits(self, hl_address: str):
-        """
-        Public endpoint — no authentication required.
-        Returns trading limits for a Hyperliquid subaccount: account size,
-        leverage tier, asset class, per-class caps, overall portfolio cap,
-        and challenge period status.
-
-        DEPRECATED: max_position_per_pair_usd is a class-level stand-in that
-        misreports pairs whose subaccount_tier_base_leverage diverges from the
-        canonical base (e.g. GOLDUSDC at 1.0 vs 0.5). Clients should resolve
-        per-pair caps from /trade-pairs instead:
-        subaccount_positional_leverage_by_tier[tier] × account_size, using the
-        `tier` field returned here.
-
-        Note: all USD figures here are multiplier × static account_size. The
-        order path applies the same multipliers to the live balance
-        (account_size + realized PnL − fees), so USD amounts drift apart once
-        the account has realized PnL; clients tracking live caps should
-        re-apply the multipliers to their own balance figure.
-
-        Example:
-        curl http://localhost:48888/hl-traders/0xabcd1234.../limits
-        """
-        if not self._entity_client:
-            return jsonify({'error': 'Entity management not available'}), 503
-
-        try:
-            limits_data = self._entity_client.get_hl_subaccount_limits_data(hl_address)
-        except Exception as e:
-            logger.error(f"get_hl_trader_limits: lookup failed for {hl_address}: {e}")
-            return jsonify({'status': 'error', 'message': 'Internal error'}), 500
-
-        if limits_data is None:
-            return jsonify({'status': 'error', 'message': 'HL address not found'}), 404
-
-        account_size = limits_data['account_size']
-        challenge_bucket = limits_data['challenge_bucket']
-
-        asset_class = MinerAssetClass.HL_ALL
-        in_challenge = challenge_bucket is None or challenge_bucket == MinerBucket.SUBACCOUNT_CHALLENGE.value
-        _bucket = MinerBucket.SUBACCOUNT_CHALLENGE if in_challenge else MinerBucket.SUBACCOUNT_FUNDED
-        tier = get_legacy_leverage_tier(_bucket, account_size)
-
-        ###### DEPRECATED TIER POSITIONAL LEVERAGE
-        max_position_per_pair_usd = account_size * self._ENDPOINT_TIER_POSITIONAL_LEVERAGE[tier][asset_class]
-
-        response_payload = {
-            'status': 'success',
-            'hl_address': hl_address,
-            'account_size': account_size,
-            'tier': tier,
-            'asset_class': asset_class.value,
-            'max_position_per_pair_usd': max_position_per_pair_usd,
-            'in_challenge_period': in_challenge,
-            'timestamp': TimeUtil.now_in_millis(),
-        }
-
-        response_payload['max_portfolio_usd'] = account_size * ValiConfig.LEGACY_TIER_PORTFOLIO_LEVERAGE_BY_ASSET_CLASS[tier][asset_class]
-        response_payload['max_asset_class_usd'] = {
-            c.value: account_size * ValiConfig.LEGACY_TIER_PORTFOLIO_LEVERAGE_BY_CATEGORY[tier][c]
-            for c in (
-                TradePairCategory.CRYPTO,
-                TradePairCategory.FOREX,
-                TradePairCategory.EQUITIES,
-                TradePairCategory.COMMODITIES,
-                TradePairCategory.INDICES,
-            )
-        }
-
-        response_body = json.dumps(response_payload, cls=CustomEncoder)
-        return Response(response_body, content_type='application/json'), 200
 
     def get_subaccount_limits(self, synthetic_hotkey: str):
         """
@@ -5162,30 +4951,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         payload['entity_collateral'] = collateral
 
         return Response(json.dumps(payload, cls=CustomEncoder), content_type='application/json'), 200
-
-    def get_hl_leaderboard(self):
-        """
-        Public endpoint — no authentication required.
-        Returns aggregated leaderboard data for all Hyperliquid traders:
-        summary metrics, funded traders table, and in-challenge traders table.
-
-        Example:
-        curl http://localhost:48888/hl-leaderboard
-        curl http://localhost:48888/hl-leaderboard?entity_hotkey=xxxx
-        """
-        if not self._entity_client:
-            return jsonify({'error': 'Entity management not available'}), 503
-
-        entity_hotkey = request.args.get('entity_hotkey') or None
-
-        try:
-            leaderboard = self._entity_client.get_hl_leaderboard_data(entity_hotkey=entity_hotkey)
-        except Exception as e:
-            logger.error(f"get_hl_leaderboard: failed: {e}")
-            return jsonify({'status': 'error', 'message': 'Internal error'}), 500
-
-        response_body = json.dumps(leaderboard, cls=CustomEncoder)
-        return Response(response_body, content_type='application/json'), 200
 
     def calculate_subaccount_payout(self):
         """
@@ -5408,39 +5173,32 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def get_entity_endpoint(self):
         """
-        Look up the public endpoint URL for an entity miner by HL address or subaccount.
+        Look up the public endpoint URL for an entity miner by subaccount.
 
         No authentication required.
 
         Example:
-        curl http://localhost:48888/entity/endpoint?hl_address=0x1234...
         curl http://localhost:48888/entity/endpoint?subaccount=entity_hotkey_0
         """
         if not self._entity_client:
             return jsonify({'error': 'Entity management not available'}), 503
 
         try:
-            hl_address = request.args.get('hl_address')
             subaccount = request.args.get('subaccount')
 
-            if not hl_address and not subaccount:
-                return jsonify({'error': 'Must provide hl_address or subaccount query parameter'}), 400
+            if not subaccount:
+                return jsonify({'error': 'Must provide subaccount query parameter'}), 400
 
-            endpoint_url = self._entity_client.get_endpoint_url_by_address(
-                hl_address=hl_address,
-                subaccount=subaccount
-            )
+            endpoint_url = self._entity_client.get_endpoint_url_by_address(subaccount=subaccount)
 
             if endpoint_url:
                 return jsonify({
                     'endpoint_url': endpoint_url,
-                    'hl_address': hl_address,
                     'subaccount': subaccount
                 }), 200
             else:
                 return jsonify({
                     'error': 'No endpoint URL found for the given address',
-                    'hl_address': hl_address,
                     'subaccount': subaccount
                 }), 404
 

@@ -578,9 +578,8 @@ The API key is obtained via `vanta entity apikey` and stored as `validator_api_k
 
 On successful authentication, the validator immediately sends a JSON message containing:
 - `subscribed_subaccounts`: list of synthetic hotkeys the gateway has been auto-subscribed to
-- `hl_mappings`: mapping of `synthetic_hotkey → hl_address` for all HL-linked subaccounts
 
-Connection is automatic and includes exponential backoff reconnection (1s → 60s max). The validator sends the full HL address mapping on every successful connection, which the gateway uses to keep its local `hl_address ↔ synthetic_hotkey` mapping up to date.
+Connection is automatic and includes exponential backoff reconnection (1s → 60s max).
 
 ## USDC Payment Daemon
 

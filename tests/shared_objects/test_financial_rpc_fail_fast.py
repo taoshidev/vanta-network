@@ -54,16 +54,14 @@ class TestFinancialRpcFailFast(unittest.TestCase):
         self._assert_fail_fast(c._invoke_rpc, "create_subaccount_rpc")
 
     def test_entity_already_guarded_methods_still_auto_retry(self):
-        # register_entity and create_hl_subaccount already guard against a retried lost-ACK
-        # (check-before-slash, write-after-slash-completes), so a re-execution safely no-ops.
-        # They must NOT have been swept into the fail-fast change.
+        # register_entity already guards against a retried lost-ACK (check-before-slash,
+        # write-after-slash-completes), so a re-execution safely no-ops.
+        # It must NOT have been swept into the fail-fast change.
         c = self._client(EntityClient)
         with patch.object(EntityClient, "_server", new_callable=PropertyMock) as server_prop:
             server_mock = MagicMock()
             server_prop.return_value = server_mock
             c.register_entity("eh")
-            c.create_hl_subaccount("eh", 1000.0, "0xabc")
-        server_mock.create_hl_subaccount_rpc.assert_called_once()
         # register_entity goes through _invoke_rpc for the chain timeout, but keeps the auto-retry.
         c._invoke_rpc.assert_called_once()
         call = c._invoke_rpc.call_args

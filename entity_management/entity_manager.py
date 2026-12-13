@@ -214,9 +214,6 @@ class EntityManager(ValidatorBroadcastBase):
         # Reverse index: UUID -> synthetic hotkey for O(1) lookups
         self._uuid_to_hotkey: Dict[str, str] = {}
 
-        # Reverse index: HL address -> synthetic hotkey for O(1) lookups
-        self._hl_address_to_synthetic: Dict[str, str] = {}
-
         # Per-entity locking strategy for better concurrency
         # Master lock protects the entities dict structure and the entity_locks dict
         # Use RLock (reentrant) to allow methods to call each other within locked contexts
@@ -326,7 +323,7 @@ class EntityManager(ValidatorBroadcastBase):
             disk_data = ValiUtils.get_vali_json_file_dict(self.ENTITY_FILE)
             self.entities = self.parse_checkpoint_dict(disk_data)
 
-            # Build UUID -> hotkey and HL address -> synthetic reverse indices
+            # Build UUID -> hotkey reverse index
             for entity_data in self.entities.values():
                 for subaccount in entity_data.subaccounts.values():
                     self._uuid_to_hotkey[subaccount.subaccount_uuid] = subaccount.synthetic_hotkey
@@ -336,10 +333,6 @@ class EntityManager(ValidatorBroadcastBase):
                         subaccount.reg_fee_theta = 0.0
                         if subaccount.reg_fee_slashed_ms is None:
                             subaccount.reg_fee_slashed_ms = float(subaccount.created_at_ms)
-                    if subaccount.hl_address and subaccount.status in ('active', 'pending'):
-                        normalized_hl = self._normalize_hl_address(subaccount.hl_address)
-                        if normalized_hl:
-                            self._hl_address_to_synthetic[normalized_hl] = subaccount.synthetic_hotkey
 
             # Recreate locks for all loaded entities
             for entity_hotkey in self.entities.keys():
@@ -351,13 +344,6 @@ class EntityManager(ValidatorBroadcastBase):
         logger.info("[ENTITY_MANAGER] EntityManager initialized")
 
     # ==================== Lock Management ====================
-
-    @staticmethod
-    def _normalize_hl_address(hl_address: Optional[str]) -> Optional[str]:
-        """Canonical key form for HL address lookups/indexing."""
-        if not isinstance(hl_address, str):
-            return None
-        return hl_address.lower()
 
     @staticmethod
     def _normalize_client_ref(client_ref: Optional[str]) -> Optional[str]:
@@ -758,8 +744,6 @@ class EntityManager(ValidatorBroadcastBase):
         account_size: float,
         asset_class: str,
         collateral_exempt: bool = False,
-        hl_address: Optional[str] = None,
-        payout_address: Optional[str] = None,
         drawdown_criteria: str = "trailing",
         client_ref: Optional[str] = None,
         leverage_tier: Optional[int] = None,
@@ -770,13 +754,12 @@ class EntityManager(ValidatorBroadcastBase):
     ) -> Tuple[bool, Optional[SubaccountInfo], str]:
         """Backward-compatible 3-tuple wrapper around create_subaccount_ex.
 
-        Preserves the (success, info, message) contract that 25+ call sites and
-        create_hl_subaccount already unpack. New callers that need the
-        idempotency-duplicate flag should call create_subaccount_ex directly.
+        Preserves the (success, info, message) contract that 25+ call sites
+        unpack. New callers that need the idempotency-duplicate flag should
+        call create_subaccount_ex directly.
         """
         success, info, message, _duplicate = self.create_subaccount_ex(
             entity_hotkey, account_size, asset_class, collateral_exempt=collateral_exempt,
-            hl_address=hl_address, payout_address=payout_address,
             drawdown_criteria=drawdown_criteria, client_ref=client_ref,
             leverage_tier=leverage_tier, intraday_drawdown_threshold=intraday_drawdown_threshold,
             bucket=bucket, pro_account_size=pro_account_size, eod_hwm_threshold=eod_hwm_threshold,
@@ -789,8 +772,6 @@ class EntityManager(ValidatorBroadcastBase):
         account_size: float,
         asset_class: str,
         collateral_exempt: bool = False,
-        hl_address: Optional[str] = None,
-        payout_address: Optional[str] = None,
         drawdown_criteria: str = "trailing",
         client_ref: Optional[str] = None,
         leverage_tier: Optional[int] = None,
@@ -816,7 +797,7 @@ class EntityManager(ValidatorBroadcastBase):
             collateral_exempt: If True, skip collateral slashing.
                    Exempt subaccounts are excluded from entity aggregation and payouts.
             leverage_tier: Standard leverage tier 1 to 3. Defaults to
-                   ValiConfig.STANDARD_LEVERAGE_TIER_DEFAULT; not accepted for HL subaccounts.
+                   ValiConfig.STANDARD_LEVERAGE_TIER_DEFAULT.
             intraday_drawdown_threshold: One of ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES (e.g. 0.03).
                    None keeps each bucket's default. Instant Funded (SUBACCOUNT_FUNDED, PRO_CHALLENGE_FROM_STANDARD)
                    only accepts (and defaults to) ValiConfig.INSTANT_FUNDED_INTRADAY_DRAWDOWN_THRESHOLD.
@@ -843,14 +824,10 @@ class EntityManager(ValidatorBroadcastBase):
             return False, None, creation_error, False
         initial_bucket = MinerBucket(bucket) if bucket else MinerBucket.SUBACCOUNT_CHALLENGE
 
-        if hl_address:
-            if leverage_tier is not None:
-                return False, None, "leverage_tier is not supported for Hyperliquid subaccounts", False
-        else:
-            if leverage_tier is None:
-                leverage_tier = ValiConfig.STANDARD_LEVERAGE_TIER_DEFAULT
-            if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
-                return False, None, f"Invalid leverage_tier: {leverage_tier}. Must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}", False
+        if leverage_tier is None:
+            leverage_tier = ValiConfig.STANDARD_LEVERAGE_TIER_DEFAULT
+        if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
+            return False, None, f"Invalid leverage_tier: {leverage_tier}. Must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}", False
 
         if intraday_drawdown_threshold is not None:
             if intraday_drawdown_threshold not in ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES:
@@ -878,8 +855,8 @@ class EntityManager(ValidatorBroadcastBase):
         current_balance = self._entity_collateral_client.get_cached_collateral(entity_hotkey)
         required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(entity_hotkey)
 
-        # Map hl_all to all markets for non-hyperliquid TODO remove after migration
-        if asset_class == "hl_all" and not hl_address:
+        # Hyperliquid-linked subaccounts are no longer created; hl_all now always maps to all_markets.
+        if asset_class == "hl_all":
             asset_class = "all_markets"
 
         normalized_client_ref = self._normalize_client_ref(client_ref)
@@ -1030,8 +1007,6 @@ class EntityManager(ValidatorBroadcastBase):
                 payout_scale=payout_scale,
                 initial_bucket=initial_bucket.value,
                 leverage_tier=leverage_tier,
-                hl_address=hl_address,
-                payout_address=payout_address,
                 client_ref=normalized_client_ref,
             )
 
@@ -1118,200 +1093,6 @@ class EntityManager(ValidatorBroadcastBase):
         if refund_theta > 0:
             self._entity_collateral_client.offset_collateral_cache(entity_hotkey, refund_theta)
         self._write_entities_from_memory_to_disk()
-
-    def _get_hl_max_addresses(self) -> int:
-        """
-        Return the max number of HL addresses we can track.
-
-        If proxy ports are configured in secrets.json, returns PER_IP * num_ports.
-        Otherwise returns PER_IP (10).
-        """
-        try:
-            secrets = ValiUtils.get_secrets(running_unit_tests=self.running_unit_tests)
-        except Exception:
-            return ValiConfig.HL_MAX_TRACKED_ADDRESSES_PER_IP
-
-        proxy_url = secrets.get(ValiConfig.HL_PROXY_SECRET_KEY)
-        ports_str = secrets.get(ValiConfig.HL_PROXY_PORTS_SECRET_KEY)
-
-        if not proxy_url or not ports_str:
-            return ValiConfig.HL_MAX_TRACKED_ADDRESSES_PER_IP
-
-        # Parse ports to count them
-        from entity_management.hyperliquid_tracker import HyperliquidTracker
-        ports = HyperliquidTracker._parse_ports(ports_str)
-        num_ports = min(len(ports), ValiConfig.HL_MAX_PROXY_SHARDS)
-        return num_ports * ValiConfig.HL_MAX_TRACKED_ADDRESSES_PER_IP
-
-    def create_hl_subaccount(
-        self,
-        entity_hotkey: str,
-        account_size: float,
-        hl_address: str,
-        asset_class: str = "hl_all",
-        collateral_exempt: bool = False,
-        payout_address: Optional[str] = None,
-        client_ref: Optional[str] = None,
-        intraday_drawdown_threshold: Optional[float] = None,
-        bucket: Optional[str] = None,
-        eod_hwm_threshold: Optional[float] = None,
-    ) -> Tuple[bool, Optional[SubaccountInfo], str]:
-        """Backward-compatible 3-tuple wrapper around create_hl_subaccount_ex."""
-        success, info, message, _duplicate = self.create_hl_subaccount_ex(
-            entity_hotkey, account_size, hl_address, asset_class=asset_class,
-            collateral_exempt=collateral_exempt, payout_address=payout_address, client_ref=client_ref,
-            intraday_drawdown_threshold=intraday_drawdown_threshold, bucket=bucket,
-            eod_hwm_threshold=eod_hwm_threshold,
-        )
-        return success, info, message
-
-    def create_hl_subaccount_ex(
-        self,
-        entity_hotkey: str,
-        account_size: float,
-        hl_address: str,
-        asset_class: str = "hl_all",
-        collateral_exempt: bool = False,
-        payout_address: Optional[str] = None,
-        client_ref: Optional[str] = None,
-        intraday_drawdown_threshold: Optional[float] = None,
-        bucket: Optional[str] = None,
-        eod_hwm_threshold: Optional[float] = None,
-    ) -> Tuple[bool, Optional[SubaccountInfo], str, bool]:
-        """
-        Create a new subaccount linked to a Hyperliquid address.
-
-        Validates the HL address format, checks for duplicates and the max tracked
-        addresses limit, then delegates to create_subaccount_ex() for standard
-        validation.
-
-        Args:
-            entity_hotkey: The VANTA_ENTITY_HOTKEY
-            account_size: Account size in USD
-            hl_address: Hyperliquid address (0x-prefixed, 40 hex chars)
-            asset_class: Asset class selection (default: "hl_all")
-            collateral_exempt: If True, skip collateral slashing
-            payout_address: Optional EVM address for payouts (0x-prefixed, 40 hex chars)
-            client_ref: Optional idempotency key (see NOTE below).
-            intraday_drawdown_threshold: Optional, one of ValiConfig.SUBACCOUNT_INTRADAY_DRAWDOWN_VALUES (see create_subaccount_ex).
-            bucket: One of ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS; None means SUBACCOUNT_CHALLENGE.
-            eod_hwm_threshold: Optional, one of ValiConfig.SUBACCOUNT_EOD_DRAWDOWN_VALUES, SUBACCOUNT_FUNDED (Instant
-                   Funded) only. Priced like a standard subaccount (see create_subaccount_ex).
-
-        NOTE on idempotency: without a client_ref, a repeat with the SAME hl_address
-        is rejected by the duplicate-address guard below. With a client_ref that
-        matches a prior subaccount, we return that subaccount (checked before the
-        HL guards, so a retry isn't rejected as a duplicate address) and DO NOT
-        rebind the HL reverse index — otherwise a reused ref with a new address
-        would silently repoint an existing subaccount at a second address.
-
-        Returns:
-            (success, subaccount_info, message, duplicate) — duplicate is True when
-            client_ref matched a prior creation.
-        """
-        if isinstance(bucket, MinerBucket):
-            bucket = bucket.value
-        if bucket is not None and bucket not in ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS:
-            return False, None, f"bucket must be one of {ValiConfig.HL_SUBACCOUNT_CREATION_BUCKETS} for Hyperliquid subaccounts", False
-
-        # Validate HL address format
-        if not isinstance(hl_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, hl_address):
-            return False, None, f"Invalid Hyperliquid address format: {hl_address}. Must be 0x followed by 40 hex characters.", False
-        normalized_hl_address = self._normalize_hl_address(hl_address)
-
-        # Validate payout_address format if provided
-        if payout_address is not None:
-            if not isinstance(payout_address, str) or not re.match(ValiConfig.HL_ADDRESS_REGEX, payout_address):
-                return False, None, f"Invalid payout_address format: {payout_address}. Must be a valid EVM address (0x followed by 40 hex characters).", False
-
-        # Idempotency first: a retry of a create that already succeeded carries the same client_ref
-        # AND the same hl_address, so the duplicate-address / capacity guards below would reject it
-        # instead of returning the existing subaccount. create_subaccount_ex re-checks under the
-        # same lock, so this early return only short-circuits the HL guards.
-        normalized_client_ref = self._normalize_client_ref(client_ref)
-        if normalized_client_ref is not None:
-            with self._get_entity_lock(entity_hotkey):
-                entity_data = self.entities.get(entity_hotkey)
-                existing_sub = self._find_by_client_ref(entity_data, normalized_client_ref) if entity_data else None
-            if existing_sub is not None:
-                return True, existing_sub, (
-                    f"Duplicate client_ref {normalized_client_ref}: returning existing "
-                    f"subaccount {existing_sub.subaccount_id} ({existing_sub.synthetic_hotkey})"
-                ), True
-
-        # Check for duplicate HL address across all entities
-        with self._entities_lock:
-            if normalized_hl_address in self._hl_address_to_synthetic:
-                existing = self._hl_address_to_synthetic[normalized_hl_address]
-                return False, None, f"Hyperliquid address {hl_address} is already registered to subaccount {existing}", False
-
-            # Check total active HL subaccounts < max limit
-            active_hl_count = len(self._hl_address_to_synthetic)
-            max_addresses = self._get_hl_max_addresses()
-            if active_hl_count >= max_addresses:
-                return False, None, (
-                    f"Maximum number of tracked Hyperliquid addresses ({max_addresses}) reached. "
-                    f"Cannot register more HL subaccounts."
-                ), False
-
-        # Delegate to standard create_subaccount_ex for all existing validation.
-        success, subaccount_info, message, duplicate = self.create_subaccount_ex(
-            entity_hotkey, account_size, asset_class, collateral_exempt=collateral_exempt,
-            hl_address=hl_address, payout_address=payout_address,
-            drawdown_criteria="trailing", client_ref=client_ref,
-            intraday_drawdown_threshold=intraday_drawdown_threshold, bucket=bucket,
-            eod_hwm_threshold=eod_hwm_threshold,
-        )
-
-        if not success:
-            return False, None, message, False
-
-        if duplicate:
-            # client_ref matched a pre-existing subaccount. Do NOT touch the HL
-            # reverse index or MinerAccount.hl_address — rebinding would repoint
-            # that existing subaccount at this new address (leaving the old
-            # mapping dangling and diverging MinerAccount.hl_address from
-            # SubaccountInfo.hl_address). Return the existing subaccount as-is.
-            return True, subaccount_info, message, True
-
-        # Fresh create: update HL reverse index and persist hl_address on MinerAccount
-        with self._entities_lock:
-            self._hl_address_to_synthetic[normalized_hl_address] = subaccount_info.synthetic_hotkey
-        if self._miner_account_client:
-            self._miner_account_client.set_hl_address(subaccount_info.synthetic_hotkey, hl_address)
-
-        return True, subaccount_info, message, False
-
-    def get_all_active_hl_subaccounts(self) -> List[Tuple[str, dict]]:
-        """
-        Get all active subaccounts with HL addresses.
-
-        Returns:
-            List of (hl_address, subaccount_info_dict) tuples
-        """
-        result = []
-        with self._entities_lock:
-            for entity_data in self.entities.values():
-                for subaccount in entity_data.subaccounts.values():
-                    if subaccount.hl_address and subaccount.status == 'active':
-                        result.append((subaccount.hl_address, subaccount.model_dump()))
-        return result
-
-    def get_synthetic_hotkey_for_hl_address(self, hl_address: str) -> Optional[str]:
-        """
-        O(1) lookup of synthetic hotkey for a Hyperliquid address.
-
-        Args:
-            hl_address: The Hyperliquid address
-
-        Returns:
-            Synthetic hotkey if found, None otherwise
-        """
-        normalized_hl_address = self._normalize_hl_address(hl_address)
-        if not normalized_hl_address:
-            return None
-        with self._entities_lock:
-            return self._hl_address_to_synthetic.get(normalized_hl_address)
 
     def is_instant_funded(self, synthetic_hotkey: str) -> bool:
         info = self.get_subaccount_info_for_synthetic(synthetic_hotkey)
@@ -1750,40 +1531,6 @@ class EntityManager(ValidatorBroadcastBase):
         return pro_payout_scale(subaccount.standard_account_size, subaccount.pro_account_size,
                                 subaccount.payout_scale)
 
-    def get_hl_subaccount_limits_data(self, hl_address: str) -> Optional[dict]:
-        """
-        Get lightweight limits data for an HL subaccount.
-
-        Only fetches subaccount info (O(1) dict lookup) and challenge bucket
-        (1 lightweight RPC call), avoiding the 7+ RPC calls of the full dashboard.
-
-        Args:
-            hl_address: The Hyperliquid address
-
-        Returns:
-            Dict with {account_size, asset_class, challenge_bucket} or None
-        """
-        synthetic_hotkey = self.get_synthetic_hotkey_for_hl_address(hl_address)
-        if not synthetic_hotkey:
-            return None
-
-        subaccount_info = self.get_subaccount_info_for_synthetic(synthetic_hotkey)
-        if not subaccount_info:
-            return None
-
-        # Get challenge bucket (1 lightweight RPC call)
-        challenge_bucket = None
-        if self._challenge_period_client.has_miner(synthetic_hotkey):
-            bucket = self._challenge_period_client.get_miner_bucket(synthetic_hotkey)
-            if bucket:
-                challenge_bucket = bucket.value
-
-        return {
-            'account_size': subaccount_info.account_size,
-            'asset_class': subaccount_info.asset_class,
-            'challenge_bucket': challenge_bucket,
-        }
-
     def eliminate_subaccount(
         self,
         entity_hotkey: str,
@@ -1817,13 +1564,6 @@ class EntityManager(ValidatorBroadcastBase):
 
             subaccount.status = "eliminated"
             subaccount.eliminated_at_ms = TimeUtil.now_in_millis()
-
-            # Remove HL address from reverse index so the wallet can be re-registered
-            if subaccount.hl_address:
-                normalized_hl = self._normalize_hl_address(subaccount.hl_address)
-                if normalized_hl:
-                    with self._entities_lock:
-                        self._hl_address_to_synthetic.pop(normalized_hl, None)
 
             self._write_entities_from_memory_to_disk()
 
@@ -1859,13 +1599,6 @@ class EntityManager(ValidatorBroadcastBase):
 
             subaccount.status = "active"
             subaccount.eliminated_at_ms = None
-
-            # Re-add HL address to reverse index
-            if subaccount.hl_address:
-                normalized_hl = self._normalize_hl_address(subaccount.hl_address)
-                if normalized_hl:
-                    with self._entities_lock:
-                        self._hl_address_to_synthetic[normalized_hl] = subaccount.synthetic_hotkey
 
             self._write_entities_from_memory_to_disk()
 
@@ -2821,211 +2554,6 @@ class EntityManager(ValidatorBroadcastBase):
         with self._entities_lock:
             return dict(self.entities)
 
-    def get_hl_leaderboard_data(self, entity_hotkey: Optional[str] = None) -> dict:
-        """
-        Build leaderboard data for all HL subaccounts using batch queries.
-
-        Args:
-            entity_hotkey: Optional entity hotkey to filter subaccounts. If None,
-                returns data across all entities (backwards compatible).
-
-        Returns a dict with:
-        - summary: global metrics (totalTraders, fundedTraders, inChallenge, eliminated, totalVolume)
-        - fundedTraders: list of funded trader dicts sorted by PnL descending
-        - challengeTraders: list of in-challenge trader dicts sorted by progress descending
-        """
-        time_now_ms = TimeUtil.now_in_millis()
-
-        # 1. Collect all HL subaccounts (active + eliminated) from entities
-        all_hl_subaccounts = []  # (hl_address, subaccount_info, synthetic_hotkey)
-        with self._entities_lock:
-            if entity_hotkey is not None:
-                entity_data = self.entities.get(entity_hotkey)
-                entities_iter = [entity_data] if entity_data is not None else []
-            else:
-                entities_iter = self.entities.values()
-            for entity_data in entities_iter:
-                for subaccount in entity_data.subaccounts.values():
-                    if subaccount.hl_address:
-                        all_hl_subaccounts.append((
-                            subaccount.hl_address,
-                            subaccount,
-                            subaccount.synthetic_hotkey
-                        ))
-
-        active_subaccounts = [
-            (addr, sa, shk) for addr, sa, shk in all_hl_subaccounts
-            if sa.status == 'active'
-        ]
-        eliminated_subaccounts = [
-            (addr, sa, shk) for addr, sa, shk in all_hl_subaccounts
-            if sa.status == 'eliminated'
-        ]
-        active_hotkeys = [shk for _, _, shk in active_subaccounts]
-
-        # 2. Batch fetch from RPC services
-        # Challenge period buckets
-        challenge_buckets = {}  # hotkey -> (bucket_str, start_time_ms)
-        try:
-            testing_miners = self._challenge_period_client.get_testing_miners()
-            success_miners = self._challenge_period_client.get_success_miners()
-            for hk, start_time in testing_miners.items():
-                challenge_buckets[hk] = ('testing', start_time)
-            for hk, start_time in success_miners.items():
-                challenge_buckets[hk] = ('funded', start_time)
-        except Exception as e:
-            logger.error(f"[LEADERBOARD] Challenge period fetch failed: {e}")
-
-        # Batch statistics
-        batch_stats = {}
-        try:
-            batch_stats = self._statistics_client.get_miner_statistics_for_hotkeys(active_hotkeys)
-        except Exception as e:
-            logger.error(f"[LEADERBOARD] Batch statistics fetch failed: {e}")
-
-        # Batch account data
-        batch_accounts = {}
-        try:
-            batch_accounts = self._miner_account_client.get_accounts(active_hotkeys)
-        except Exception as e:
-            logger.error(f"[LEADERBOARD] Batch accounts fetch failed: {e}")
-
-        # 3. Build trader entries
-        funded_traders = []
-        challenge_traders = []
-        total_volume = 0.0
-        total_payouts = 0.0
-
-        for hl_address, subaccount, synthetic_hotkey in active_subaccounts:
-            bucket_info = challenge_buckets.get(synthetic_hotkey)
-            if not bucket_info:
-                # Registered but no trades placed yet — include with null stats at bottom
-                since = datetime.fromtimestamp(
-                    subaccount.created_at_ms / 1000, tz=timezone.utc
-                ).strftime('%b %Y')
-                challenge_traders.append({
-                    'address': hl_address,
-                    'pnl': None,
-                    'progress': None,
-                    'sharpe': None,
-                    'trades': 0,
-                    'winRate': None,
-                    'volume': 0,
-                    'drawdown': None,
-                    'since': since,
-                    'noTrades': True,
-                })
-                continue
-
-            bucket_str, bucket_start_time = bucket_info
-            stats = batch_stats.get(synthetic_hotkey) or {}
-            account = batch_accounts.get(synthetic_hotkey)
-
-            # Extract common fields
-            engagement = stats.get('engagement') or {}
-            n_positions = engagement.get('n_positions') or 0
-            trader_volume = engagement.get('total_volume', 0.0)
-            percentage_profitable = engagement.get('percentage_profitable')
-            win_rate = round(percentage_profitable * 100, 1) if percentage_profitable is not None else None
-            drawdowns = stats.get('drawdowns') or {}
-            pnl_info = stats.get('pnl_info') or {}
-            raw_pnl = pnl_info.get('raw_pnl', 0.0) if isinstance(pnl_info, dict) else 0.0
-
-            # Sharpe: extract from scores
-            sharpe = None
-            scores = stats.get('scores') or {}
-            for asset_class_scores in scores.values():
-                sharpe_data = asset_class_scores.get('sharpe') or {}
-                if 'value' in sharpe_data:
-                    sharpe = round(sharpe_data['value'], 2)
-                    break
-
-            account_size = subaccount.account_size
-            balance = account.balance if account else account_size
-            total_realized_pnl = account.total_realized_pnl if account else 0.0
-
-            total_volume += trader_volume
-
-            # Since date from created_at_ms
-            since = datetime.fromtimestamp(
-                subaccount.created_at_ms / 1000, tz=timezone.utc
-            ).strftime('%b %Y')
-
-            if bucket_str == 'funded':
-                weight_info = stats.get('weight') or {}
-                funded_traders.append({
-                    'address': hl_address,
-                    'pnl': round(total_realized_pnl, 2),
-                    'funding': account_size,
-                    'sharpe': sharpe,
-                    'trades': n_positions,
-                    'winRate': win_rate,
-                    'volume': trader_volume,
-                    'payouts': 0,
-                    'since': since,
-                    'rank': weight_info.get('rank'),
-                })
-            elif bucket_str == 'testing':
-                # Calculate challenge progress
-                asset_class = (subaccount.asset_class or '').lower()
-                target_return = ValiConfig.SUBACCOUNT_CHALLENGE_RETURNS_THRESHOLD.get(
-                    MinerAssetClass(asset_class) if MinerAssetClass.is_valid(asset_class) else None,
-                    ValiConfig.SUBACCOUNT_CHALLENGE_RETURNS_THRESHOLD_DEFAULT
-                )
-                if synthetic_hotkey == "5EPeU7Y8bqokEVf31ZWPZkP3F7Kv1v3ALuhnpp5T5Fvfjp85_87":   # remove once eliminated or promoted
-                    target_return = 0.08
-
-                current_return = None
-                progress = 0.0
-                drawdown_percent = 0.0
-
-                if isinstance(account_size, (int, float)) and account_size > 0 and isinstance(balance, (int, float)):
-                    current_return = balance / account_size
-                    returns_pct = (current_return - 1.0) * 100.0
-                    target_pct = target_return * 100.0
-                    if target_pct > 0:
-                        progress = round(min(max((returns_pct / target_pct) * 100.0, 0.0), 100.0), 1)
-
-                    max_return = account.max_return if account else current_return
-                    if isinstance(max_return, (int, float)) and max_return > 0:
-                        drawdown_percent = round(max((1.0 - (current_return / max_return)) * 100.0, 0.0), 1)
-
-                challenge_traders.append({
-                    'address': hl_address,
-                    'pnl': round(total_realized_pnl, 2),
-                    'progress': progress,
-                    'sharpe': sharpe,
-                    'trades': n_positions,
-                    'winRate': win_rate,
-                    'volume': trader_volume,
-                    'drawdown': drawdown_percent,
-                    'since': since,
-                })
-
-        # 4. Sort
-        funded_traders.sort(key=lambda t: t.get('rank') or float('inf'))
-        for i, trader in enumerate(funded_traders, 1):
-            trader['rank'] = i
-
-        challenge_traders.sort(key=lambda t: (t.get('noTrades', False), -(t.get('pnl') or 0)))
-
-        # 5. Build summary
-        summary = {
-            'totalPaidOut': 0,
-            'totalTraders': len(all_hl_subaccounts),
-            'fundedTraders': len(funded_traders),
-            'inChallenge': len(challenge_traders),
-            'eliminated': len(eliminated_subaccounts),
-            'totalVolume': total_volume,
-        }
-
-        return {
-            'summary': summary,
-            'fundedTraders': funded_traders,
-            'challengeTraders': challenge_traders,
-            'timestamp': time_now_ms,
-        }
-
     # ==================== Challenge Period & Elimination Assessment ====================
 
     def assess_eliminations(self) -> int:
@@ -3149,13 +2677,6 @@ class EntityManager(ValidatorBroadcastBase):
                     # Create lock for new entity
                     self._entity_locks[entity_hotkey] = threading.RLock()
 
-                    # Update HL address reverse index for all subaccounts
-                    for sub in incoming_entity.subaccounts.values():
-                        if sub.hl_address:
-                            normalized_hl = self._normalize_hl_address(sub.hl_address)
-                            if normalized_hl:
-                                self._hl_address_to_synthetic[normalized_hl] = sub.synthetic_hotkey
-
                     stats['entities_added'] += 1
                     stats['subaccounts_added'] += len(incoming_entity.subaccounts)
                     logger.info(f"[ENTITY_MANAGER] Added new entity {entity_hotkey} with {len(incoming_entity.subaccounts)} subaccounts from sync")
@@ -3175,12 +2696,6 @@ class EntityManager(ValidatorBroadcastBase):
                                 with self._entities_lock:
                                     self._uuid_to_hotkey[incoming_sub.subaccount_uuid] = incoming_sub.synthetic_hotkey
 
-                                # Update HL address reverse index
-                                if incoming_sub.hl_address:
-                                    normalized_hl = self._normalize_hl_address(incoming_sub.hl_address)
-                                    if normalized_hl:
-                                        self._hl_address_to_synthetic[normalized_hl] = incoming_sub.synthetic_hotkey
-
                                 stats['subaccounts_added'] += 1
                                 logger.info(f"[ENTITY_MANAGER] Added subaccount {incoming_sub.synthetic_hotkey} from sync")
                             else:
@@ -3195,9 +2710,6 @@ class EntityManager(ValidatorBroadcastBase):
                                 # Update HL address if added
                                 if incoming_sub.hl_address and not local_sub.hl_address:
                                     local_sub.hl_address = incoming_sub.hl_address
-                                    normalized_hl = self._normalize_hl_address(incoming_sub.hl_address)
-                                    if normalized_hl:
-                                        self._hl_address_to_synthetic[normalized_hl] = incoming_sub.synthetic_hotkey
                                     stats['subaccounts_updated'] += 1
 
                                 # Update payout_address if added
@@ -3462,7 +2974,6 @@ class EntityManager(ValidatorBroadcastBase):
                 asset_class = subaccount_info.asset_class
                 status = subaccount_info.status
                 hl_address = subaccount_info.hl_address
-                normalized_hl = self._normalize_hl_address(hl_address)
                 payout_address = subaccount_info.payout_address
 
                 logger.info(
@@ -3509,8 +3020,6 @@ class EntityManager(ValidatorBroadcastBase):
                         # Update hl_address if previously None and now provided
                         if hl_address and not existing_sub.hl_address:
                             existing_sub.hl_address = hl_address
-                            if normalized_hl:
-                                self._hl_address_to_synthetic[normalized_hl] = synthetic_hotkey
                             if self._miner_account_client:
                                 self._miner_account_client.set_hl_address(synthetic_hotkey, hl_address)
                             logger.info(
@@ -3593,8 +3102,6 @@ class EntityManager(ValidatorBroadcastBase):
                 # Update reverse indices
                 with self._entities_lock:
                     self._uuid_to_hotkey[subaccount_uuid] = synthetic_hotkey
-                    if normalized_hl:
-                        self._hl_address_to_synthetic[normalized_hl] = synthetic_hotkey
 
                 # Propagate hl_address to MinerAccount so buying_power uses the correct HS divisor
                 if hl_address and self._miner_account_client:
@@ -3691,12 +3198,11 @@ class EntityManager(ValidatorBroadcastBase):
 
         return True, f"Endpoint URL set successfully: {endpoint_url}"
 
-    def get_endpoint_url_by_address(self, hl_address: str = None, subaccount: str = None) -> Optional[str]:
+    def get_endpoint_url_by_address(self, subaccount: str = None) -> Optional[str]:
         """
-        Resolve an HL address or synthetic hotkey to the entity's endpoint URL.
+        Resolve a synthetic hotkey to the entity's endpoint URL.
 
         Args:
-            hl_address: Hyperliquid address (0x-prefixed)
             subaccount: Synthetic hotkey (entity_hotkey_N)
 
         Returns:
@@ -3704,17 +3210,7 @@ class EntityManager(ValidatorBroadcastBase):
         """
         entity_hotkey = None
 
-        if hl_address:
-            # HL address -> synthetic hotkey -> entity_hotkey
-            normalized_hl = self._normalize_hl_address(hl_address)
-            with self._entities_lock:
-                synthetic = self._hl_address_to_synthetic.get(normalized_hl) if normalized_hl else None
-            if synthetic:
-                parsed = parse_synthetic_hotkey(synthetic)
-                if parsed[0]:
-                    entity_hotkey = parsed[0]
-
-        elif subaccount:
+        if subaccount:
             # Synthetic hotkey -> entity_hotkey
             parsed = parse_synthetic_hotkey(subaccount)
             if parsed[0]:
@@ -3870,7 +3366,6 @@ class EntityManager(ValidatorBroadcastBase):
         with self._entities_lock:
             self.entities.clear()
             self._entity_locks.clear()
-            self._hl_address_to_synthetic.clear()
             self._write_entities_from_memory_to_disk()
         with self._entity_whitelist_lock:
             self.entity_whitelist.clear()

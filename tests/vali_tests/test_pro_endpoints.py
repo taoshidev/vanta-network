@@ -874,7 +874,6 @@ class TestDashboardEndpointsProAccountSize(unittest.TestCase):
         app.config["TESTING"] = True
         app.route("/entity/subaccount/<synthetic_hotkey>", methods=["GET"])(server.get_subaccount_dashboard)
         app.route("/v2/entity/subaccount/<synthetic_hotkey>", methods=["GET"])(server.v2_get_subaccount_dashboard)
-        app.route("/hl-traders/<hl_address>", methods=["GET"])(server.get_hl_trader)
         self.client = app.test_client()
 
     def _get(self, path):
@@ -886,11 +885,6 @@ class TestDashboardEndpointsProAccountSize(unittest.TestCase):
         for hotkey in (self.standard, self.pro):
             with self.subTest(hotkey=hotkey):
                 self.assertNotIn(REMOVED_FIELD, self._get(f"/entity/subaccount/{hotkey}"))
-
-        self.server._entity_client.get_synthetic_hotkey_for_hl_address.return_value = self.standard
-        info = self._get("/hl-traders/0x" + "ab" * 20)
-        self.assertEqual(info["synthetic_hotkey"], self.standard)
-        self.assertNotIn(REMOVED_FIELD, info)
 
     def test_v2_endpoint_keeps_the_granted_size(self):
         for hotkey, granted in ((self.standard, None), (self.pro, GRANTED_SIZE)):
