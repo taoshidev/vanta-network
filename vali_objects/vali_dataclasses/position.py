@@ -1,6 +1,6 @@
 import json
 from typing import Dict, Optional, List
-from pydantic import model_validator, BaseModel, Field
+from pydantic import model_validator, BaseModel, Field, computed_field
 
 from time_util.time_util import TimeUtil, MS_IN_8_HOURS, MS_IN_24_HOURS
 from vali_objects.trade_pair import (TradePair, TradePairSource, DAILY_STOCK_BORROW_RATE, DAILY_MARGIN_INTEREST_RATE,
@@ -53,8 +53,6 @@ class Position(BaseModel):
     account_size: float = 0.0               # USD
     realized_pnl: float = 0.0               # USD
     unrealized_pnl: float = 0.0             # USD
-    # TODO: Replace this with a property that checks if close_ms is None
-    is_closed_position: bool = False
     fee_history: List[FeeEvent] = Field(default_factory=list)
     is_hl: bool = False  # True for Hyperliquid entity miner positions
     is_pro: bool = False  # True for pro account positions; selects the pro fee schedule
@@ -341,6 +339,12 @@ class Position(BaseModel):
             ans['miner_repo_version'] = miner_repo_version
         return ans
 
+    @computed_field
+    @property
+    def is_closed_position(self) -> bool:
+        # close_ms is sometimes 0 (bad data from autosync): treat as open.
+        return bool(self.close_ms)
+
     @property
     def is_open_position(self):
         return not self.is_closed_position
@@ -424,8 +428,6 @@ class Position(BaseModel):
         self.cumulative_entry_value = 0.0
         self.realized_pnl = 0.0
         self.unrealized_pnl = 0.0
-        self.position_type = None
-        self.is_closed_position = False
         self.position_type = None
 
         self._update_position(price_fetcher_client)
@@ -633,12 +635,10 @@ class Position(BaseModel):
         self.add_order(flat_order)
 
     def close_out_position(self, close_ms):
-        self.is_closed_position = True
         self.close_ms = close_ms
 
     def reopen_position(self):
         self.position_type = self.orders[0].order_type
-        self.is_closed_position = False
         self.close_ms = None
 
     def validate_min_position_size(self, order: Order) -> None:
