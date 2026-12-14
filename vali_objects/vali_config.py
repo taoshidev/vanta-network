@@ -1009,6 +1009,8 @@ class ValiConfig:
     # costs it rate limit rather than signature checks and entity-server lookups. The same as the per-sender order
     # limit an entity miner's subaccounts share (ORDER_SENDER_RATE_LIMIT_PER_MINUTE)
     PEM_RELAY_RATE_LIMIT_PER_MINUTE = 1200
+    # Most days one GET /entity/<pem>/splits?by=day read returns
+    PEM_DAILY_SPLITS_MAX_DAYS = 31
     MAX_SUBACCOUNT_ACCOUNT_SIZE = 100_000  # Maximum account size in USD for entity subaccounts
     # Largest pro account size in USD. There is no network default: the entity picks the size when it
     # promotes onto the pro track (POST /entity/subaccount/promote), and the network enforces only that

@@ -2075,6 +2075,47 @@ curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
      "http://localhost:48888/entity/5GhDr3xy...abc/splits?from_week=1764547200000"
 ```
 
+#### By day
+
+`GET /entity/<entity_hotkey>/splits?by=day&from_day=<ms>&to_day=<ms>`
+
+What the PEM received each UTC day against its shares, and whose shares each day paid. A week's shares are owed once it closes and are paid over the weeks after it, so a day's figures are money received that day, not what its traders earned that day. `from_day` is required and `to_day` optional (it defaults to the longest range); both are day starts (00:00 UTC) in ms, inclusive, at most 31 days apart (`ValiConfig.PEM_DAILY_SPLITS_MAX_DAYS`). Days come newest first. A 400 for a bound that is not a day start, a range that is backwards or longer than 31 days, `from_week` or `to_week` with `by=day` (or `from_day` / `to_day` without it), or a `by` other than `week` or `day`.
+
+- `received_usd`: everything the PEM's hotkey received that day, from the emissions ledger.
+- `paid_to_shares_usd`: the part counted against its shares, as the weights count it: all of it, or for a hotkey with its own payouts as well (its entity's subaccounts) the part `own_emission_share` leaves to the shares. Receipts beyond what the shares owe are not counted.
+- `traders`: whose shares that day paid. Each day pays the oldest week still owed first, from the week after that week closed; within a week, each trader is paid in proportion to what it owes the PEM that week (`referral_usd` + `terminal_usd`). The traders' `total_usd` add up to `paid_to_shares_usd`.
+- `final`: true once the emissions ledger has recorded past the day's end. The latest days fill in as the ledger catches up with the chain.
+
+The days are recomputed at every weight setting from the weekly shares, so a day's attribution can move while an unpaid week's figures change. A closed or blacklisted PEM has none, as with the weekly read.
+
+**Response:**
+```json
+{
+  "status": "success",
+  "entity_hotkey": "5GhDr3xy...abc",
+  "computed_ms": 1765000000000,
+  "days": [
+    {
+      "day_start_ms": 1765152000000,
+      "day_end_ms": 1765238400000,
+      "final": true,
+      "received_usd": 30.5,
+      "paid_to_shares_usd": 27.71,
+      "traders": [
+        {"hotkey": "5FTrader...xyz", "week_start_ms": 1764547200000, "referral_usd": 27.14, "terminal_usd": 0.57,
+         "total_usd": 27.71}
+      ]
+    }
+  ]
+}
+```
+
+**Example:**
+```bash
+curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
+     "http://localhost:48888/entity/5GhDr3xy...abc/splits?by=day&from_day=1765152000000&to_day=1765670400000"
+```
+
 ### Get All Entities
 
 `GET /entities`

@@ -3646,12 +3646,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         and terminal shares by week (week start in ms, Monday 00:00 UTC; both bounds optional and inclusive) and
         trader, as the latest weight setting computed them. Read as /entity/<entity_hotkey>.
 
+        GET /entity/<entity_hotkey>/splits?by=day&from_day=<ms>&to_day=<ms> - What it received each UTC day against
+        those shares, and the traders and weeks each day paid. from_day is required, to_day defaults to
+        from_day + PEM_DAILY_SPLITS_MAX_DAYS - 1 days; both are day starts (00:00 UTC), inclusive, at most
+        PEM_DAILY_SPLITS_MAX_DAYS days.
+
         Example:
         curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:48888/entity/5GhDr.../splits?from_week=1764547200000
         """
         try:
+            by = request.args.get('by', 'week')
+            if by not in ('week', 'day'):
+                return jsonify({'error': "by must be 'week' or 'day'"}), HTTPStatus.BAD_REQUEST
+            by_day = by == 'day'
+            names, unit = (('from_day', 'to_day'), 'day') if by_day else (('from_week', 'to_week'), 'week')
+            other = ('from_week', 'to_week') if by_day else ('from_day', 'to_day')
+            if any(name in request.args for name in other):
+                return jsonify({'error': f"by={by} takes {names[0]} and {names[1]}"}), HTTPStatus.BAD_REQUEST
             bounds = {}
-            for name in ('from_week', 'to_week'):
+            for name in names:
                 raw = request.args.get(name)
                 if raw is None:
                     bounds[name] = None
@@ -3659,7 +3672,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 try:
                     bounds[name] = int(raw)
                 except ValueError:
-                    return jsonify({'error': f'{name} must be a week start in ms'}), HTTPStatus.BAD_REQUEST
+                    return jsonify({'error': f'{name} must be a {unit} start in ms'}), HTTPStatus.BAD_REQUEST
+            if by_day:
+                day_ms = 24 * 60 * 60 * 1000
+                max_days = ValiConfig.PEM_DAILY_SPLITS_MAX_DAYS
+                from_day, to_day = bounds['from_day'], bounds['to_day']
+                if from_day is None:
+                    return jsonify({'error': 'from_day is required with by=day'}), HTTPStatus.BAD_REQUEST
+                if to_day is None:
+                    to_day = from_day + (max_days - 1) * day_ms
+                if from_day % day_ms or to_day % day_ms:
+                    return jsonify({'error': 'from_day and to_day must be day starts (00:00 UTC) in ms'}), \
+                        HTTPStatus.BAD_REQUEST
+                if not 0 <= to_day - from_day <= (max_days - 1) * day_ms:
+                    return jsonify({'error': f'to_day must be from from_day to {max_days} days on'}), \
+                        HTTPStatus.BAD_REQUEST
+                bounds = {'from_day': from_day, 'to_day': to_day}
             access_error, _ = self._authorize_hotkey_read(entity_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
             if access_error is not None:
                 return access_error
@@ -3667,7 +3695,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE
             if not self._entity_client.is_permissionless_entity_miner(entity_hotkey):
                 return jsonify({'error': f'{entity_hotkey} is not a permissionless entity miner'}), HTTPStatus.NOT_FOUND
-            splits = self._weight_calculator_client.get_pem_splits(entity_hotkey, bounds['from_week'], bounds['to_week'])
+            splits = self._weight_calculator_client.get_pem_splits(entity_hotkey, bounds[names[0]], bounds[names[1]],
+                                                                   by_day=by_day)
             return jsonify({'status': 'success', 'entity_hotkey': entity_hotkey, **splits}), HTTPStatus.OK
         except Exception as e:
             logger.error(f"Error retrieving the shares of {entity_hotkey}: {e}")

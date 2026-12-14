@@ -155,6 +155,7 @@ class TestPemSharesInTheWeights(TestBase):
         c.is_mainnet = True
         c._last_verbose_ms = 0
         c.pem_splits, c.pem_splits_computed_ms, c._results_lock = {}, None, threading.Lock()
+        c.pem_daily_paid = {}
         for client in ("_debt_ledger_client", "_position_client", "_perf_ledger_client", "_challengeperiod_client",
                        "_miner_account_client", "_metagraph_client", "_entity_client"):
             setattr(c, client, MagicMock())
@@ -176,7 +177,8 @@ class TestPemSharesInTheWeights(TestBase):
             hotkey for hotkey, bucket in buckets.items() if bucket in (b if isinstance(b, list) else [b])]
         self.received = {hotkey: [(WEEK - 2 * MS_IN_WEEK, 0.0)] for hotkey in (TRADER, LEGACY, REFERRAL)}
         c._debt_ledger_client.get_all_emissions_ledgers.side_effect = lambda: {
-            hotkey: SimpleNamespace(checkpoints=[SimpleNamespace(chunk_start_ms=start, chunk_emissions_usd=usd)
+            hotkey: SimpleNamespace(checkpoints=[SimpleNamespace(chunk_start_ms=start, chunk_end_ms=start + DAY_MS // 2,
+                                                                 chunk_emissions_usd=usd)
                                                  for start, usd in chunks]) for hotkey, chunks in self.received.items()}
         self.calculator = c
         self.settlements = {
@@ -239,6 +241,45 @@ class TestPemSharesInTheWeights(TestBase):
         self.active_takes = {}
         self._weights_on(0)
         self.assertEqual(self.calculator.get_pem_splits(REFERRAL)["weeks"], [])
+
+    def test_the_daily_read_is_what_the_pem_received_each_day_against_its_shares(self):
+        self.assertEqual(self.calculator.get_pem_splits(REFERRAL, by_day=True), {"computed_ms": None, "days": []})
+        paid = self._paid_over_the_week()
+        self._weights_on(6)  # a run after the last day's emissions are recorded
+        days = self.calculator.get_pem_splits(REFERRAL, by_day=True)["days"]
+        self.assertEqual([day["day_start_ms"] for day in days], [WEEK + i * DAY_MS for i in range(6, -1, -1)])
+        self.assertAlmostEqual(sum(day["received_usd"] for day in days), paid[REFERRAL], places=6)
+        self.assertAlmostEqual(sum(day["paid_to_shares_usd"] for day in days), self.PEM_OWED, places=6)
+        for day in days:
+            [trader] = day["traders"]
+            self.assertEqual((trader["hotkey"], trader["week_start_ms"]), (TRADER, WEEK - MS_IN_WEEK))
+            self.assertAlmostEqual(trader["total_usd"], day["paid_to_shares_usd"], places=9)
+            self.assertAlmostEqual(trader["referral_usd"] + trader["terminal_usd"], trader["total_usd"], places=9)
+        # The emissions ledger has recorded past every day but the last
+        self.assertEqual([day["final"] for day in days], [False] + [True] * 6)
+        self.assertAlmostEqual(sum(day["traders"][0]["terminal_usd"] for day in days),
+                               TERMINAL_SHARE * 875.0 / 2, places=6)
+        bounded = self.calculator.get_pem_splits(REFERRAL, WEEK + DAY_MS, WEEK + 2 * DAY_MS, by_day=True)["days"]
+        self.assertEqual([day["day_start_ms"] for day in bounded], [WEEK + 2 * DAY_MS, WEEK + DAY_MS])
+
+    def test_the_oldest_week_owed_is_paid_first(self):
+        # Owed for the week before last too, unpaid: the first receipts pay it before the week that just closed
+        self.settlements[TRADER].insert(0, week(875.0, start_ms=WEEK - 2 * MS_IN_WEEK, share=0.8))
+        self._paid_over_the_week()
+        self._weights_on(6)
+        days = sorted(self.calculator.get_pem_splits(REFERRAL, by_day=True)["days"], key=lambda d: d["day_start_ms"])
+        paid_by_week = {}
+        for day in days:
+            for trader in day["traders"]:
+                paid_by_week[trader["week_start_ms"]] = paid_by_week.get(trader["week_start_ms"], 0.0) + trader["total_usd"]
+        self.assertEqual({trader["week_start_ms"] for trader in days[0]["traders"]}, {WEEK - 2 * MS_IN_WEEK})
+        self.assertAlmostEqual(paid_by_week[WEEK - 2 * MS_IN_WEEK], (0.2 - TERMINAL_SHARE) * 875.0, places=6)
+        self.assertAlmostEqual(paid_by_week[WEEK - MS_IN_WEEK], self.PEM_OWED, places=6)
+        last_old = max(i for i, day in enumerate(days)
+                       if any(t["week_start_ms"] == WEEK - 2 * MS_IN_WEEK for t in day["traders"]))
+        first_new = min(i for i, day in enumerate(days)
+                        if any(t["week_start_ms"] == WEEK - MS_IN_WEEK for t in day["traders"]))
+        self.assertLessEqual(last_old, first_new)
 
     def test_an_inactive_pem_is_paid_nothing_and_the_trader_keeps_it(self):
         self.active_takes = {}

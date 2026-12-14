@@ -5,6 +5,7 @@ hotkey holding the role, the traders being the accounts that named it as their r
 the latest weight setting computed.
 """
 import unittest
+from vali_objects.vali_config import ValiConfig
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -73,12 +74,35 @@ class TestPemReads(unittest.TestCase):
         status, reply = self._get(f"/entity/{PEM.ss58_address}/splits?from_week=100&to_week=200", "pem_key")
         self.assertEqual(status, 200, reply)
         self.assertEqual((reply["computed_ms"], reply["weeks"]), (9, []))
-        self.server._weight_calculator_client.get_pem_splits.assert_called_once_with(PEM.ss58_address, 100, 200)
+        self.server._weight_calculator_client.get_pem_splits.assert_called_once_with(PEM.ss58_address, 100, 200,
+                                                                                     by_day=False)
         self._get(f"/entity/{PEM.ss58_address}/splits", "pem_key")
-        self.server._weight_calculator_client.get_pem_splits.assert_called_with(PEM.ss58_address, None, None)
+        self.server._weight_calculator_client.get_pem_splits.assert_called_with(PEM.ss58_address, None, None,
+                                                                                by_day=False)
         status, reply = self._get(f"/entity/{PEM.ss58_address}/splits?from_week=monday", "pem_key")
         self.assertEqual(status, 400)
         self.assertIn("from_week", reply["error"])
+
+    def test_the_daily_read_takes_a_range_of_day_starts(self):
+        day = 24 * 60 * 60 * 1000
+        first = 20_000 * day
+        path = f"/entity/{PEM.ss58_address}/splits?by=day"
+        status, reply = self._get(f"{path}&from_day={first}&to_day={first + 6 * day}", "pem_key")
+        self.assertEqual(status, 200, reply)
+        self.server._weight_calculator_client.get_pem_splits.assert_called_with(
+            PEM.ss58_address, first, first + 6 * day, by_day=True)
+        # to_day defaults to the longest range
+        self.assertEqual(self._get(f"{path}&from_day={first}", "pem_key")[0], 200)
+        max_days = ValiConfig.PEM_DAILY_SPLITS_MAX_DAYS
+        self.server._weight_calculator_client.get_pem_splits.assert_called_with(
+            PEM.ss58_address, first, first + (max_days - 1) * day, by_day=True)
+        for query in ("", f"&from_day={first + 1}", f"&from_day={first}&to_day={first + max_days * day}",
+                      f"&from_day={first}&to_day={first - day}", f"&from_day=today", f"&from_week={first}"):
+            with self.subTest(query=query):
+                self.assertEqual(self._get(f"{path}{query}", "pem_key")[0], 400)
+        for query in (f"?by=month", f"?from_day={first}"):
+            with self.subTest(query=query):
+                self.assertEqual(self._get(f"/entity/{PEM.ss58_address}/splits{query}", "pem_key")[0], 400)
 
     def test_read_as_the_entity_is_another_pems_key_refused_an_admin_and_a_signature_let_in(self):
         for path in (f"/entity/{PEM.ss58_address}/traders", f"/entity/{PEM.ss58_address}/splits"):

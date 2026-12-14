@@ -209,9 +209,10 @@ class WeightCalculatorServer(RPCServerBase, CacheController):
         """Get latest checkpoint results."""
         return self._manager.get_checkpoint_results()
 
-    def get_pem_splits_rpc(self, pem_hotkey: str, from_week_ms: int = None, to_week_ms: int = None) -> dict:
-        """A PEM's shares as the latest weight setting computed them."""
-        return self._manager.get_pem_splits(pem_hotkey, from_week_ms, to_week_ms)
+    def get_pem_splits_rpc(self, pem_hotkey: str, from_week_ms: int = None, to_week_ms: int = None,
+                           by_day: bool = False) -> dict:
+        """A PEM's shares as the latest weight setting computed them (by_day: what it received each day against them)."""
+        return self._manager.get_pem_splits(pem_hotkey, from_week_ms, to_week_ms, by_day=by_day)
 
     def get_transformed_list_rpc(self) -> List[Tuple[int, float]]:
         """Get latest transformed weight list."""

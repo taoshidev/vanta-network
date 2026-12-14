@@ -17,7 +17,7 @@ from typing import List, Tuple
 from shared_objects.cache_controller import CacheController
 from shared_objects.error_utils import ErrorUtils
 from shared_objects.slack_notifier import SlackNotifier
-from time_util.time_util import MS_IN_WEEK, TimeUtil
+from time_util.time_util import MS_IN_24_HOURS, MS_IN_WEEK, TimeUtil
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode
 from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
 from vali_objects.enums.miner_bucket_enum import MinerBucket
@@ -142,6 +142,8 @@ class WeightCalculatorManager(CacheController):
         # The PEM shares of the latest weight setting, by source: {pem: {week_start_ms: {trader: {...}}}}
         self.pem_splits: dict = {}
         self.pem_splits_computed_ms: int | None = None
+        # What each PEM received each day against its shares, and whose: {pem: {day_start_ms: {...}}}
+        self.pem_daily_paid: dict = {}
         self._results_lock = threading.Lock()
 
         logger.info("[WC_MANAGER] WeightCalculatorManager initialized")
@@ -509,6 +511,58 @@ class WeightCalculatorManager(CacheController):
             logger.info(f"[PEM_SPLIT] [{pem}] shares owed ${pem_owed:.2f}, own payouts ${own_owed:.2f}: "
                         f"{1.0 - own_emission_share[pem]:.2%} of its emissions counted against its shares")
 
+        # What each PEM received each day against its shares, as the weights count it (its part of every chunk from the
+        # week after the first week owed), paying the oldest week still owed once that week has closed, and within a
+        # week the traders in proportion to what each owes it that week. A day is final once the emissions ledger has
+        # recorded past its end
+        pem_daily_paid = {}
+        for pem, shares in pem_shares.items():
+            emissions_checkpoints = sorted(all_emissions_ledgers[pem].checkpoints if pem in all_emissions_ledgers else [],
+                                           key=lambda cp: cp.chunk_start_ms)
+            if not emissions_checkpoints:
+                continue
+            owed_since_ms = max(min(shares), TimeUtil.ms_at_start_of_week(emissions_checkpoints[0].chunk_start_ms))
+            remaining = {week_start_ms: usd for week_start_ms, usd in sorted(shares.items())
+                         if week_start_ms >= owed_since_ms and usd > 0}
+            share_of_receipts = 1.0 - own_emission_share.get(pem, 1.0)
+            recorded_through_ms = max(cp.chunk_end_ms for cp in emissions_checkpoints)
+            days = {}
+            for cp in emissions_checkpoints:
+                if cp.chunk_start_ms < owed_since_ms + MS_IN_WEEK:
+                    continue
+                day_start_ms = cp.chunk_start_ms - cp.chunk_start_ms % MS_IN_24_HOURS
+                day = days.setdefault(day_start_ms, {"day_start_ms": day_start_ms,
+                                                     "day_end_ms": day_start_ms + MS_IN_24_HOURS,
+                                                     "final": day_start_ms + MS_IN_24_HOURS <= recorded_through_ms,
+                                                     "received_usd": 0.0, "paid_to_shares_usd": 0.0, "traders": {}})
+                day["received_usd"] += cp.chunk_emissions_usd
+                to_allocate = share_of_receipts * cp.chunk_emissions_usd
+                for week_start_ms, owed_usd in remaining.items():
+                    if to_allocate <= 0 or week_start_ms + MS_IN_WEEK > cp.chunk_start_ms:
+                        break
+                    paid_usd = min(to_allocate, owed_usd)
+                    if paid_usd <= 0:
+                        continue
+                    remaining[week_start_ms] -= paid_usd
+                    to_allocate -= paid_usd
+                    day["paid_to_shares_usd"] += paid_usd
+                    week_traders = pem_splits.get(pem, {}).get(week_start_ms, {})
+                    week_total = sum(f["referral_usd"] + f["terminal_usd"] for f in week_traders.values())
+                    if week_total <= 0:
+                        continue
+                    for trader, figures in week_traders.items():
+                        entry = day["traders"].setdefault((trader, week_start_ms), {
+                            "hotkey": trader, "week_start_ms": week_start_ms,
+                            "referral_usd": 0.0, "terminal_usd": 0.0, "total_usd": 0.0})
+                        entry["referral_usd"] += paid_usd * figures["referral_usd"] / week_total
+                        entry["terminal_usd"] += paid_usd * figures["terminal_usd"] / week_total
+                        entry["total_usd"] += paid_usd * (figures["referral_usd"] + figures["terminal_usd"]) / week_total
+            for day in days.values():
+                day["traders"] = sorted(day["traders"].values(), key=lambda t: (t["week_start_ms"], t["hotkey"]))
+            pem_daily_paid[pem] = days
+        with self._results_lock:
+            self.pem_daily_paid = pem_daily_paid
+
         # Lifetime emissions, kept for logging below.
         all_time_emissions = {
             hotkey: sum(cp.chunk_emissions_usd for cp in ledger.checkpoints)
@@ -800,10 +854,22 @@ class WeightCalculatorManager(CacheController):
 
         return checkpoint_netuid_weights, checkpoint_results
 
-    def get_pem_splits(self, pem_hotkey: str, from_week_ms: int | None = None, to_week_ms: int | None = None) -> dict:
+    def get_pem_splits(self, pem_hotkey: str, from_week_ms: int | None = None, to_week_ms: int | None = None,
+                       by_day: bool = False) -> dict:
         """A PEM's referral and terminal shares as the latest weight setting computed them (recomputed every run, so
         a week's figures change while its payouts do, and are absent while the PEM is closed or blacklisted), for the
-        weeks starting from from_week_ms through to_week_ms, newest first, each with its traders."""
+        weeks starting from from_week_ms through to_week_ms, newest first, each with its traders. by_day: what it
+        received each day against its shares instead, for the days starting from from_week_ms through to_week_ms
+        (day starts), newest first, each with the traders and weeks it paid."""
+        if by_day:
+            with self._results_lock:
+                by_day_start = self.pem_daily_paid.get(pem_hotkey, {})
+                computed_ms = self.pem_splits_computed_ms
+            days = [{**day, "traders": [dict(trader) for trader in day["traders"]]}
+                    for day_start_ms, day in sorted(by_day_start.items(), reverse=True)
+                    if (from_week_ms is None or day_start_ms >= from_week_ms)
+                    and (to_week_ms is None or day_start_ms <= to_week_ms)]
+            return {"computed_ms": computed_ms, "days": days}
         with self._results_lock:
             by_week = self.pem_splits.get(pem_hotkey, {})
             computed_ms = self.pem_splits_computed_ms
