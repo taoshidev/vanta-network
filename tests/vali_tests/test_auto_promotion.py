@@ -949,6 +949,7 @@ def test_through_refresh_the_dashboard_shows_the_candidate_and_only_until_it_is_
         "fast_track_target": 0.10,
         "first_funded_order_ms": first_order_ms,
         "peak_leverage_use": 0.0,
+        "peak_risk_score": 0.0,
         "fast_track_held_since_ms": NOW_MS,
         "fast_track_hold_ms": HOLD_MS,
         "trading_days": 60,

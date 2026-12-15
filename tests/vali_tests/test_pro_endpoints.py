@@ -1015,6 +1015,7 @@ class TestDashboardEndpointsAutoPromotion(unittest.TestCase):
             "fast_track_target": 0.10,
             "first_funded_order_ms": None,
             "peak_leverage_use": 0.0,
+            "peak_risk_score": 0.0,
             "fast_track_held_since_ms": REFRESH_MS,
             "fast_track_hold_ms": 180_000,
             "trading_days": 60,
