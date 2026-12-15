@@ -101,6 +101,7 @@ class MinerAccount:
     standard_account: Optional[StandardMinerAccount] = None
     size_lock: Optional[AccountSizeLock] = None  # a miner on the existing rules, from the lock start on
     peak_leverage_use: float = 0.0  # the highest leverage_use() after a fill or a fee since the account was last reset
+    peak_risk_leverage: float = 0.0  # the highest risk_leverage() after a fill since the account was last reset
     speed_bump: Optional[SpeedBump] = None  # while on, every request is held before it is processed; None = never set
     display_name: Optional[str] = None  # shown on the dashboard in place of the hotkey; None = never set or cleared
 
@@ -177,6 +178,16 @@ class MinerAccount:
             if cap > 0:
                 uses.append(used / (balance * cap))
         return max(uses, default=0.0)
+
+    def risk_leverage(self) -> float:
+        """Its open positions' entry value, each at its asset class's risk weight, as a multiple of the balance.
+        Long and short both count."""
+        balance = self.balance
+        if balance <= 0:
+            return 0.0
+        weighted = sum(used * ValiConfig.RISK_WEIGHTS[ValiConfig.RISK_BUCKET_BY_CATEGORY[category]]
+                       for category, used in self.capital_used_by_class.items())
+        return weighted / balance
 
     def leverage_limits(self) -> dict:
         """Which leverage curve this account trades on, and where it sits on it.
@@ -297,6 +308,7 @@ class MinerAccount:
             'leverage_tier': self.leverage_tier,
             'max_return': self.max_return,
             'peak_leverage_use': self.peak_leverage_use,
+            'peak_risk_leverage': self.peak_risk_leverage,
             'unrealized_pnl': self.unrealized_pnl,
             'equity': self.equity,
             # JSON keys must be str; convert TradePairCategory enum to its .value
@@ -325,6 +337,7 @@ class MinerAccount:
             'buying_power': self.buying_power,
             'max_return': self.max_return,
             'peak_leverage_use': self.peak_leverage_use,
+            'peak_risk_leverage': self.peak_risk_leverage,
             'unrealized_pnl': self.unrealized_pnl,
             'equity': self.equity,
             'capital_used_by_class': {cat.value: amt for cat, amt in self.capital_used_by_class.items()},
@@ -554,6 +567,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     leverage_tier = last_record.get("leverage_tier")
                     max_return = last_record.get("max_return", 1.0)
                     peak_leverage_use = last_record.get("peak_leverage_use", 0.0)
+                    peak_risk_leverage = last_record.get("peak_risk_leverage", 0.0)
                     unrealized_pnl = last_record.get("unrealized_pnl", 0.0)
                     capital_used_by_class_raw = last_record.get("capital_used_by_class", {})
                     correlated_exposure_raw = last_record.get("correlated_exposure_by_group", {})
@@ -573,6 +587,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     leverage_tier = None
                     max_return = 1.0
                     peak_leverage_use = 0.0
+                    peak_risk_leverage = 0.0
                     unrealized_pnl = 0.0
                     capital_used_by_class_raw = {}
                     correlated_exposure_raw = {}
@@ -677,6 +692,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     leverage_tier=leverage_tier,
                     max_return=max_return,
                     peak_leverage_use=peak_leverage_use,
+                    peak_risk_leverage=peak_risk_leverage,
                     unrealized_pnl=unrealized_pnl,
                     capital_used_by_class=capital_used_by_class,
                     correlated_exposure_by_group=correlated_exposure_by_group,
@@ -845,6 +861,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
             self.take_account_snapshot(hotkey=hotkey, reset_snapshot=True)
             account.max_return = 1.0
             account.peak_leverage_use = 0.0
+            account.peak_risk_leverage = 0.0
 
             self._save_accounts_to_disk()
         return True
@@ -1716,6 +1733,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 )
             self._apply_correlated_exposure(account, trade_pair, position_type, order_value_usd, opening=True)
             self._advance_peak_leverage_use(account)
+            self._advance_peak_risk_leverage(account)
 
             self._save_accounts_to_disk()
 
@@ -1731,6 +1749,14 @@ class MinerAccountManager(ValidatorBroadcastBase):
             account.peak_leverage_use = max(account.peak_leverage_use, account.leverage_use())
         except Exception as e:
             logger.error(f"[MINER_ACCOUNT] leverage use of {account.miner_hotkey} not measured: {e}")
+
+    @staticmethod
+    def _advance_peak_risk_leverage(account: MinerAccount) -> None:
+        """Raise the account's peak risk leverage to what it is now, after a fill; never fails the caller."""
+        try:
+            account.peak_risk_leverage = max(account.peak_risk_leverage, account.risk_leverage())
+        except Exception as e:
+            logger.error(f"[MINER_ACCOUNT] risk leverage of {account.miner_hotkey} not measured: {e}")
 
     def process_order_sell(self, hotkey: str, entry_value_usd: float, realized_pnl: float, loan_repaid: float, fee_usd: float = 0, trade_pair_category: Optional[TradePairCategory] = None, unrealized_pnl_released: float = 0.0, trade_pair=None, position_type=None) -> None:
         """
@@ -1773,6 +1799,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 account.total_borrowed_amount -= loan_repaid
             # A realized loss shrinks the balance the remaining positions are measured against
             self._advance_peak_leverage_use(account)
+            self._advance_peak_risk_leverage(account)
 
             self._save_accounts_to_disk()
 

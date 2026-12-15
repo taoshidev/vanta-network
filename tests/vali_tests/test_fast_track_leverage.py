@@ -131,6 +131,64 @@ class TestPeakLeverageUse(_MinerAccountFilesInTempDir):
         self.assertEqual(self._peak(), 0.0)
 
 
+# ── Risk leverage: each asset class's entry value at its risk weight, on the balance ──
+
+def test_risk_leverage_weighs_each_asset_class_on_the_balance():
+    # 0.5x crypto at 10% and 2x forex at 2%
+    by_class = {TradePairCategory.CRYPTO: 50_000.0, TradePairCategory.FOREX: 200_000.0}
+    assert _funded(MinerAssetClass.ALL_MARKETS, 3, by_class).risk_leverage() == pytest.approx(0.09)
+    assert _funded(MinerAssetClass.ALL_MARKETS, 3, by_class,
+                   realized_pnl=-10_000.0).risk_leverage() == pytest.approx(0.1)
+    assert _funded(MinerAssetClass.ALL_MARKETS, 3, by_class, realized_pnl=-SIZE).risk_leverage() == 0.0
+    assert _funded(MinerAssetClass.ALL_MARKETS, 3).risk_leverage() == 0.0
+
+
+class TestPeakRiskLeverage(TestPeakLeverageUse):
+
+    def _peak(self) -> float:
+        return self.accounts.accounts[SUBACCOUNT].peak_risk_leverage
+
+    def test_a_fill_raises_the_peak_and_a_close_never_lowers_it(self):
+        self._buy(60_000.0)  # 0.6x crypto at 10%
+        self.assertAlmostEqual(self._peak(), 0.06)
+        self._sell(60_000.0, 0.0)
+        self.assertAlmostEqual(self._peak(), 0.06)
+        self._buy(30_000.0)
+        self.assertAlmostEqual(self._peak(), 0.06)
+
+    def test_a_realized_loss_raises_the_use_of_what_stays_open(self):
+        self._buy(60_000.0)
+        self._sell(6_000.0, -30_000.0)  # 54K open on a 70K balance
+        self.assertAlmostEqual(self._peak(), 5_400.0 / 70_000.0)
+
+    def test_a_fee_raises_the_use_of_what_is_open(self):
+        # Only a fill moves it
+        self._buy(60_000.0)
+        self.accounts.process_fees({SUBACCOUNT: 200.0})
+        self.assertAlmostEqual(self._peak(), 0.06)
+
+    def test_asset_classes_add_up(self):
+        self._buy(50_000.0)
+        self.accounts.process_order_buy(SUBACCOUNT, 50_000.0, 0.0, 0.0, TradePairCategory.FOREX)
+        self.assertAlmostEqual(self._peak(), 0.06)
+
+    def test_the_peak_survives_saves_reloads_and_rebuilds_and_a_new_account_starts_over(self):
+        self._buy(75_000.0)
+        self.accounts.rebuild_account_state_from_positions(SUBACCOUNT, [])
+        self.assertAlmostEqual(self._peak(), 0.075)
+        reloaded = MinerAccountManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
+        self.assertAlmostEqual(reloaded.accounts[SUBACCOUNT].peak_risk_leverage, 0.075)
+        self.assertAlmostEqual(self.accounts.accounts[SUBACCOUNT].to_dashboard()["peak_risk_leverage"], 0.075)
+        self.accounts.reset_account(SUBACCOUNT, MinerBucket.SUBACCOUNT_FUNDED)
+        self.assertEqual(self._peak(), 0.0)
+
+    def test_a_failure_to_measure_never_fails_the_fill(self):
+        with patch.object(MinerAccount, "risk_leverage", side_effect=RuntimeError("no weights")):
+            self._buy(30_000.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].capital_used, 30_000.0)
+        self.assertEqual(self._peak(), 0.0)
+
+
 # ── The fast track's line ─────────────────────────────────────────────────────
 
 @pytest.fixture
