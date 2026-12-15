@@ -535,6 +535,35 @@ paid instead at the multiplier fixed when its pro size is granted: the one of it
 (`ValiConfig.AUTO_PROMOTION_PAYOUT_MULTIPLIERS`), or 1.3 when the entity grants the pro size itself
 through `POST /api/promote`, whatever the size. It never changes afterwards, and the margin follows it.
 
+##### Risk score
+
+Every fill also measures the account's risk score, which does not depend on whether the trade wins or loses:
+
+```
+risk score = Σ (position leverage × risk weight) / daily loss limit
+```
+
+A position's leverage is its entry value over the account balance, and its risk weight is its asset class's
+(`ValiConfig.RISK_WEIGHTS`, `ValiConfig.RISK_BUCKET_BY_CATEGORY`):
+
+| Risk bucket | Risk weight | Asset classes |
+| --- | --- | --- |
+| Low | 2% | Forex, indices |
+| Medium | 5% | Equities |
+| High | 10% | Crypto, commodities |
+
+Long and short positions both count and never offset each other, and price moves between fills do not change it.
+A $100,000 balance long $50,000 of BTC (0.5x, High) and short $200,000 of EUR/USD (2x, Low) on a 5% daily loss
+limit scores `(0.5 × 10% + 2 × 2%) / 5% = 1.8`. The highest value after any fill is `peak_risk_leverage` in the
+account data (before the division) and `peak_risk_score` in the
+[auto-promotion progress](validator_rest_server.md#auto-promotion-progress); it starts over with every new account.
+
+A subaccount created at or after 2026-11-14 00:00 UTC whose risk score reached
+`ValiConfig.AUTO_PROMOTION_RISK_SCORE_THRESHOLD` at any time as a funded account is granted its pro size as
+usual but paid at a multiplier of 1.0 (`ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER`) in the pro challenge,
+whether it is auto-promoted or promoted through `POST /api/promote`. The threshold is not set yet (`None`): the
+score is measured and shown, and no multiplier changes until it is.
+
 #### Auto-promotion
 
 The network also moves standard funded subaccounts onto the pro track by itself, with no entity
