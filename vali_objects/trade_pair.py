@@ -40,6 +40,13 @@ class StandardLeverageGroup(str, Enum):
     COMMODITIES_OTHER = "commodities_other"      # SILVER, PLATINUM
     EQUITIES = "equities"
 
+class RiskBucket(str, Enum):
+    """Risk weight row of a pair. Resolved by leverage_utils.get_risk_weight."""
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
 class SubaccountTierBaseLeverage(NamedTuple):
     """Tagged wrapper for the per-pair Tier-1 base used by subaccount tier dispatch.
 

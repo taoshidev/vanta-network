@@ -90,6 +90,11 @@ def get_standard_leverage_group(trade_pair: TradePair) -> StandardLeverageGroup:
     raise ValueError(f"No standard leverage group for {trade_pair.trade_pair_id}")
 
 
+def get_risk_weight(trade_pair: TradePair) -> float:
+    """Share of a position's value in this pair that counts in the account's risk score."""
+    return ValiConfig.RISK_WEIGHTS[ValiConfig.RISK_BUCKET_BY_CATEGORY[trade_pair.trade_pair_category]]
+
+
 def get_standard_positional_leverage(tier: int, trade_pair: TradePair) -> float:
     """Per-pair positional leverage for a standard subaccount at `tier` (1 to 3). Tier 0 has no
     row: see get_standard_account_positional_leverage."""

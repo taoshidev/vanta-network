@@ -48,6 +48,7 @@ from vali_objects.trade_pair import (  # noqa: E402,F401
     TradePairCategory,
     TradePairSource,
     InstrumentType,
+    RiskBucket,
     StandardLeverageGroup,
 )
 
@@ -649,6 +650,10 @@ class ValiConfig:
     # PRO_CHALLENGE_FROM_STANDARD payout multiplier by the multiple an auto-promotion grants, fixed with the pro size
     # (any other grant gets the lowest), for standard miners and subaccounts from SUBACCOUNT_PROMOTION_RULES_START_MS on
     AUTO_PROMOTION_PAYOUT_MULTIPLIERS = {3: 1.3, 5: 1.5, 10: 2.0}
+    # An account whose risk score as a funded account reached this is paid AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER
+    # in PRO_CHALLENGE_FROM_STANDARD instead. None = off
+    AUTO_PROMOTION_RISK_SCORE_THRESHOLD = None
+    AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER = 1.0
     # Creation time (ms) from which subaccounts take AUTO_PROMOTION_PAYOUT_MULTIPLIERS and the weekly and leverage fast
     # track returns. None = off; set it after every validator runs the release that reads it, and never move it back
     SUBACCOUNT_PROMOTION_RULES_START_MS = 1794614400000  # 2026-11-14 00:00:00 UTC
@@ -887,6 +892,16 @@ class ValiConfig:
     STANDARD_FX_NZD_CROSS_IDS = {"EURNZD", "GBPNZD", "NZDJPY", "AUDNZD", "NZDCAD", "NZDCHF"}
     STANDARD_INDEX_OTHER_IDS = {"EWYUSDC"}
     STANDARD_COMMODITY_OTHER_IDS = {"SILVERUSDC", "PLATINUMUSDC"}
+
+    # Risk weight of a position, by its pair's asset class: the share of its value counted in the account's risk score
+    RISK_WEIGHTS = {RiskBucket.LOW: 0.02, RiskBucket.MEDIUM: 0.05, RiskBucket.HIGH: 0.10}
+    RISK_BUCKET_BY_CATEGORY = {
+        TradePairCategory.FOREX: RiskBucket.LOW,
+        TradePairCategory.INDICES: RiskBucket.LOW,
+        TradePairCategory.EQUITIES: RiskBucket.MEDIUM,
+        TradePairCategory.CRYPTO: RiskBucket.HIGH,
+        TradePairCategory.COMMODITIES: RiskBucket.HIGH,
+    }
 
     # Per-pair positional leverage, as a multiple of balance.
     STANDARD_POSITIONAL_LEVERAGE_BY_TIER = {
