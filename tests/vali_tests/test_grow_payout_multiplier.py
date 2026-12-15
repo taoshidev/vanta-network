@@ -286,6 +286,45 @@ def test_an_entitys_own_promotion_fixes_the_lowest_multiplier_whatever_the_size(
     assert _info(entity_manager, hotkey).payout_scale == expected
 
 
+# ── A risk score that reached the threshold as a funded account ───────────────
+
+def _peak_risk_leverage(hop_manager, peak):
+    hop_manager._miner_account_client.get_account.return_value = MagicMock(peak_risk_leverage=peak)
+
+
+@pytest.mark.parametrize("threshold,peak,expected", [
+    (1.0, 0.05, ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER),  # 5% on a 5% daily loss limit
+    (1.0, 0.049, ValiConfig.grow_payout_multiplier(10)),
+    (None, 0.5, ValiConfig.grow_payout_multiplier(10)),
+])
+def test_an_auto_promotion_after_the_risk_score_threshold_pays_no_multiplier(hop_manager, threshold, peak, expected):
+    entity_manager, hotkey = _real_entity(hop_manager)
+    _candidate(hop_manager, hotkey, stats=_stats(calmar=2.0), equity=1.035, balance=1.035, held_since_ms=None)
+    _peak_risk_leverage(hop_manager, peak)
+    with _starting(CREATED_MS), patch.object(ValiConfig, "AUTO_PROMOTION_RISK_SCORE_THRESHOLD", threshold):
+        assert _auto_promote(hop_manager, hotkeys=(hotkey,)) == [hotkey]
+    info = _info(entity_manager, hotkey)
+    assert (info.pro_account_size, info.payout_scale) == (10 * STANDARD_SIZE, expected)
+
+
+def test_an_entitys_own_promotion_after_the_risk_score_threshold_pays_no_multiplier(hop_manager):
+    entity_manager, hotkey = _real_entity(hop_manager)
+    hop_manager.set_miner_bucket(hotkey, MinerBucket.SUBACCOUNT_FUNDED, NOW_MS - DAILY_MS)
+    _peak_risk_leverage(hop_manager, 0.2)
+    with _starting(CREATED_MS), patch.object(ValiConfig, "AUTO_PROMOTION_RISK_SCORE_THRESHOLD", 2.0):
+        assert hop_manager.promote_subaccount(hotkey, NOW_MS, 3 * STANDARD_SIZE)[0]
+    assert _info(entity_manager, hotkey).payout_scale == ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER
+
+
+def test_an_older_subaccount_keeps_the_old_multiplier_whatever_its_risk_score(hop_manager):
+    entity_manager, hotkey = _real_entity(hop_manager)
+    hop_manager.set_miner_bucket(hotkey, MinerBucket.SUBACCOUNT_FUNDED, NOW_MS - DAILY_MS)
+    _peak_risk_leverage(hop_manager, 0.2)
+    with _starting(CREATED_MS + 1), patch.object(ValiConfig, "AUTO_PROMOTION_RISK_SCORE_THRESHOLD", 1.0):
+        assert hop_manager.promote_subaccount(hotkey, NOW_MS, 3 * STANDARD_SIZE)[0]
+    assert _info(entity_manager, hotkey).payout_scale is None
+
+
 # ── A standard miner's record ─────────────────────────────────────────────────
 
 def test_a_standard_miners_first_pro_size_fixes_its_multiplier():

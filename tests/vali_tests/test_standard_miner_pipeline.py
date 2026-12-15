@@ -200,6 +200,18 @@ class TestPipelineOnARealHotkey(TestBase):
                 self.assertEqual((self.records[hotkey].pro_account_size, self.records[hotkey].payout_scale),
                                  (multiple * SIZE, ValiConfig.grow_payout_multiplier(multiple)))
 
+    def test_a_risk_score_at_the_threshold_as_a_funded_account_fixes_no_multiplier(self):
+        stats = AutoPromotionStats(calmar=2.0, daily_consistency=0.3, max_drawdown=0.97, trading_days=60)
+        state = self._in(HOTKEY, MinerBucket.SUBACCOUNT_FUNDED)
+        risky = account(standard_account=record())
+        risky.peak_risk_leverage = 1.5 * state.intraday_drawdown_threshold
+        self.accounts.get_account.return_value = risky
+        with patch.object(ValiConfig, "AUTO_PROMOTION_RISK_SCORE_THRESHOLD", 1.5):
+            self.assertTrue(self.manager._move_to_auto_promotion(HOTKEY, risky, stats, ("steady_track", 10), NOW_MS))
+        self.assertEqual(self.records[HOTKEY], record(
+            pro_account_size=10 * SIZE, payout_scale=ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER))
+        self.assertAlmostEqual(state.auto_promotion.peak_risk_score, 1.5)
+
     def test_leaving_the_transition_trades_the_pro_size_on_all_markets(self):
         self.records[HOTKEY] = record(pro_account_size=PRO_SIZE)
         self._in(HOTKEY, MinerBucket.PRO_CHALLENGE_TRANSITION, NOW_MS - 10 * ValiConfig.DAILY_MS)

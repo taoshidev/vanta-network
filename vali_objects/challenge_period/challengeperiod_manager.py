@@ -1114,8 +1114,10 @@ class ChallengePeriodManager(CacheController):
 
         # Record the granted pro size first: the account switch reads it back to size the new account.
         # Every pro bucket past TRANSITION trades the pro size
-        payout_scale = (ValiConfig.grow_payout_multiplier(auto_promotion_multiple)
-                        if pro_account_size is not None else None)
+        payout_scale = None
+        if pro_account_size is not None:
+            payout_scale = (ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER if self._risk_score_tripped(hotkey, state)
+                            else ValiConfig.grow_payout_multiplier(auto_promotion_multiple))
         record = self._standard_account(hotkey)
         if record is not None:
             sizing_snapshot = {"record": record.to_dict()}
@@ -1770,6 +1772,14 @@ class ChallengePeriodManager(CacheController):
         """The account's highest risk leverage after any fill (MinerAccount.peak_risk_leverage) over its
         daily loss limit."""
         return account.peak_risk_leverage / state.intraday_drawdown_threshold
+
+    def _risk_score_tripped(self, hotkey: str, state: MinerBucketState) -> bool:
+        """Whether a funded account's risk score has reached AUTO_PROMOTION_RISK_SCORE_THRESHOLD at any fill."""
+        threshold = ValiConfig.AUTO_PROMOTION_RISK_SCORE_THRESHOLD
+        if threshold is None or state.current_bucket != MinerBucket.SUBACCOUNT_FUNDED:
+            return False
+        account = self._miner_account_client.get_account(hotkey)
+        return account is not None and self._risk_score(state, account) >= threshold
 
     def _log_move_failure(self, hotkey: str, current_time_ms: int, message: str) -> None:
         """A failed move is retried every refresh but logged once a payout week."""
