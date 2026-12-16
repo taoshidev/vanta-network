@@ -1114,11 +1114,12 @@ class ChallengePeriodManager(CacheController):
 
         # Record the granted pro size first: the account switch reads it back to size the new account.
         # Every pro bucket past TRANSITION trades the pro size
+        record = self._standard_account(hotkey)
         payout_scale = None
         if pro_account_size is not None:
-            payout_scale = (ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER if self._risk_score_tripped(hotkey, state)
+            tripped = record is not None and self._risk_score_tripped(hotkey, state)
+            payout_scale = (ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER if tripped
                             else ValiConfig.grow_payout_multiplier(auto_promotion_multiple))
-        record = self._standard_account(hotkey)
         if record is not None:
             sizing_snapshot = {"record": record.to_dict()}
             success, message = self._size_standard_account(hotkey, record, target_bucket, pro_account_size,
@@ -1774,7 +1775,8 @@ class ChallengePeriodManager(CacheController):
         return account.peak_risk_leverage / state.intraday_drawdown_threshold
 
     def _risk_score_tripped(self, hotkey: str, state: MinerBucketState) -> bool:
-        """Whether a funded account's risk score has reached AUTO_PROMOTION_RISK_SCORE_THRESHOLD at any fill."""
+        """Whether a funded standard miner's risk score has reached AUTO_PROMOTION_RISK_SCORE_THRESHOLD at any
+        fill. Subaccounts are measured but never read here."""
         threshold = ValiConfig.AUTO_PROMOTION_RISK_SCORE_THRESHOLD
         if threshold is None or state.current_bucket != MinerBucket.SUBACCOUNT_FUNDED:
             return False
