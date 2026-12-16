@@ -13,7 +13,7 @@ class CoreOutputsClient(RPCClientBase):
 
     Example:
         client = CoreOutputsClient()
-        checkpoint = client.generate_request_core()
+        checkpoint = client.get_checkpoint_dict()
     """
 
     def __init__(
@@ -43,34 +43,9 @@ class CoreOutputsClient(RPCClientBase):
             connection_mode=connection_mode
         )
 
-    def generate_request_core(
-        self,
-        get_dash_data_hotkey: str | None = None,
-        write_and_upload_production_files: bool = False,
-        create_production_files: bool = True,
-        save_production_files: bool = False,
-        upload_production_files: bool = False
-    ) -> dict:
-        """
-        Generate request core data and optionally create/save/upload production files.
-
-        Args:
-            get_dash_data_hotkey: Optional specific hotkey to query (for dashboard)
-            write_and_upload_production_files: Legacy parameter - if True, creates/saves/uploads files
-            create_production_files: If False, skips creating production file dicts
-            save_production_files: If False, skips writing files to disk
-            upload_production_files: If False, skips uploading to gcloud
-
-        Returns:
-            dict: Checkpoint data containing positions, challengeperiod, etc.
-        """
-        return self._server.generate_request_core_rpc(
-            get_dash_data_hotkey=get_dash_data_hotkey,
-            write_and_upload_production_files=write_and_upload_production_files,
-            create_production_files=create_production_files,
-            save_production_files=save_production_files,
-            upload_production_files=upload_production_files
-        )
+    def get_checkpoint_dict(self) -> dict:
+        """Positions, archived positions, challenge period and miner accounts, as in the checkpoint."""
+        return self._server.get_checkpoint_dict_rpc()
 
     def health_check(self) -> bool:
         """Check server health."""

@@ -82,11 +82,7 @@ class DebtLedgerClient(RPCClientBase):
         Returns:
             Dict mapping hotkey to DebtLedger instance
         """
-        try:
-            return self._server.get_all_ledgers_rpc()
-        except Exception as e:
-            logger.debug(f"DebtLedgerClient: Get all ledgers failed: {e}")
-            return {}
+        return self._server.get_all_ledgers_rpc()
 
     def get_all_debt_ledgers(self):
         """
@@ -310,17 +306,10 @@ class DebtLedgerClient(RPCClientBase):
         """
         Every sealed week and settled segment, JSON-ready, for the validator checkpoint.
 
-        An empty dict on failure means the checkpoint ships without seal records, which peers
-        treat as "nothing to merge" - the pre-autosync behavior.
-
         Returns:
-            Dict with 'sealed' and 'settled' maps keyed by hotkey, empty on error
+            Dict with 'sealed' and 'settled' maps keyed by hotkey
         """
-        try:
-            return self._server.get_weekly_seals_checkpoint_dict_rpc()
-        except Exception as e:
-            logger.warning(f"DebtLedgerClient: Get weekly seals checkpoint dict failed: {e}")
-            return {}
+        return self._server.get_weekly_seals_checkpoint_dict_rpc()
 
     def sync_weekly_seals(self, weekly_seals_dict: dict) -> dict:
         """
@@ -428,11 +417,7 @@ class DebtLedgerClient(RPCClientBase):
         Returns:
             Dict mapping hotkey to EmissionsLedger instance
         """
-        try:
-            return self._server.get_all_emissions_ledgers_rpc()
-        except Exception as e:
-            logger.debug(f"DebtLedgerClient: Get all emissions ledgers failed: {e}")
-            return {}
+        return self._server.get_all_emissions_ledgers_rpc()
 
     def set_emissions_ledger(self, hotkey: str, emissions_ledger):
         """
@@ -494,11 +479,7 @@ class DebtLedgerClient(RPCClientBase):
         Returns:
             Dict mapping hotkey to PenaltyLedger instance
         """
-        try:
-            return self._server.get_all_penalty_ledgers_rpc()
-        except Exception as e:
-            logger.debug(f"DebtLedgerClient: Get all penalty ledgers failed: {e}")
-            return {}
+        return self._server.get_all_penalty_ledgers_rpc()
 
     def build_penalty_ledgers(self, verbose: bool = False, delta_update: bool = True):
         """
