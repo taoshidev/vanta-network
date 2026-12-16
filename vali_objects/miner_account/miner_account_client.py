@@ -311,6 +311,10 @@ class MinerAccountClient(RPCClientBase):
         held), the record a SpeedBump or None."""
         return self._server.set_speed_bump(hotkey, on, source)
 
+    def set_display_name(self, hotkey: str, display_name: Optional[str]) -> tuple:
+        """Set (or, with None, clear) an account's display name, on the mothership; returns (done, message)."""
+        return self._server.set_display_name(hotkey, display_name)
+
     def receive_speed_bumps(self, synapse: template.protocol.SpeedBumps) -> template.protocol.SpeedBumps:
         """Receive a SpeedBumps synapse (for axon attachment)."""
         return self._server.receive_speed_bumps_rpc(synapse)

@@ -102,6 +102,7 @@ class MinerAccount:
     size_lock: Optional[AccountSizeLock] = None  # a miner on the existing rules, from the lock start on
     peak_leverage_use: float = 0.0  # the highest leverage_use() after a fill or a fee since the account was last reset
     speed_bump: Optional[SpeedBump] = None  # while on, every request is held before it is processed; None = never set
+    display_name: Optional[str] = None  # shown on the dashboard in place of the hotkey; None = never set or cleared
 
     def __post_init__(self):
         """Initialize collateral_records to empty list if None."""
@@ -305,6 +306,7 @@ class MinerAccount:
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
             'speed_bump': self.speed_bump.to_dict() if self.speed_bump else None,
+            'display_name': self.display_name,
         }
 
         if include_collateral_records:
@@ -331,6 +333,7 @@ class MinerAccount:
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
             'speed_bump': self.speed_bump_on,
+            'display_name': self.display_name,
             **self.leverage_limits(),
         }
 
@@ -558,6 +561,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     standard_account_raw = last_record.get("standard_account")
                     size_lock_raw = last_record.get("size_lock")
                     speed_bump_raw = last_record.get("speed_bump")
+                    display_name = last_record.get("display_name")
                 else:
                     total_realized_pnl = None
                     capital_used = None
@@ -576,6 +580,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     standard_account_raw = None
                     size_lock_raw = None
                     speed_bump_raw = None
+                    display_name = None
 
                 # Deserialize capital_used_by_class: string keys → TradePairCategory enum.
                 # Missing field (older checkpoint) → empty dict; will be lazy-backfilled by
@@ -679,6 +684,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     standard_account=standard_account,
                     size_lock=size_lock,
                     speed_bump=speed_bump,
+                    display_name=display_name,
                 )
 
             except Exception as e:
@@ -996,6 +1002,31 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
         return self._handle_incoming_broadcast(synapse_data=bumps_data, sender_hotkey=sender_hotkey,
                                                broadcast_name="SpeedBumps", update_callback=adopt)
+
+    # ==================== Display Name ====================
+
+    def set_display_name(self, hotkey: str, display_name: Optional[str]) -> Tuple[bool, str]:
+        """Set (or, with None, clear) the name an account shows on the dashboard, as the mothership alone does; the
+        others take it from its checkpoint. The caller has checked that the signing coldkey owns the account and
+        normalized the name (normalize_display_name). A name another account holds, in any case, is refused; the check is not
+        under the lock, so two accounts taking one name at the same moment may both get it."""
+        if not self.is_mothership:
+            return False, "Display names are set on the mothership"
+        if display_name is not None:
+            taken = display_name.casefold()
+            for other in list(self.accounts.values()):
+                if other.miner_hotkey != hotkey and other.display_name and other.display_name.casefold() == taken:
+                    return False, f"The display name {display_name} is taken"
+        with self._accounts_lock:
+            account = self.accounts.get(hotkey)
+            if account is None:
+                return False, f"No account for {hotkey}"
+            account.display_name = display_name
+            self._save_accounts_to_disk()
+        message = f"Set the display name of {hotkey} to {display_name}" if display_name is not None \
+            else f"Cleared the display name of {hotkey}"
+        logger.info(message)
+        return True, message
 
     def get_speed_bumped_hotkeys(self) -> List[str]:
         """The accounts whose speed bump is on, whose requests the validator holds (ValiConfig.SPEED_BUMP_MS)."""

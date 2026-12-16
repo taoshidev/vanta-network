@@ -313,6 +313,39 @@ Changes a standard subaccount's `leverage_tier` (see [entity_miner.md](entity_mi
 **Notes:**
 - A change that would lower any of the subaccount's current limits requires every position on that subaccount to be closed first; any other change is allowed at any time. Raising the tier never lowers a limit and lowering it always does. A subaccount created before tiers existed trades a grandfathered floor (each limit is the higher of its old limit and Base, reported as a negative `tier`), which is compared limit by limit against the new tier.
 
+### Set Display Name
+
+`POST /api/profile`
+
+Sets or clears the name the entity hotkey, or one of its subaccounts, shows on the dashboard in place of its hotkey. The server signs the request with the entity coldkey and forwards it to the validator's [`POST /profile`](validator_rest_server.md#set-display-name), processed by the mothership.
+
+**Authentication:** API key required.
+
+**Request Body:**
+```json
+{
+  "display_name": "Alpha Desk",
+  "subaccount_id": 0
+}
+```
+
+**Parameters:**
+- `display_name` (string or null, required): 1 to 32 printable characters, stored NFKC normalized without surrounding whitespace; `null` clears the name
+- `subaccount_id` (int, optional): The subaccount to name (`{entity_hotkey}_{subaccount_id}`); omitted names the entity hotkey itself
+
+**Success Response (200):** the validator response, with `successfully_processed: true` and the stored `display_name`.
+
+**Error Responses:**
+
+| Code | Cause |
+|------|-------|
+| 400 | `display_name` missing or not a string or null, `subaccount_id` not a non-negative integer, or the validator rejected it: a name outside the rules or held by another account, a hotkey with no account, or a validator other than the mothership |
+| 401 | Invalid or missing API key |
+| 403 | The entity coldkey does not own the entity hotkey |
+| 404 | The subaccount does not exist |
+| 500 | Wallet or network not configured, or signing error |
+| 502 | Validator unreachable |
+
 ### Promote Subaccount to the Pro Track
 
 `POST /api/promote`

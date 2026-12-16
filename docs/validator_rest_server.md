@@ -115,7 +115,7 @@ print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=h
 
 ### Signed Coldkey Requests
 
-`POST /entity/register`, `POST /request-api-key`, `POST /entity/create-subaccount`, `POST /entity/set-endpoint`, `POST /asset-selection` and `POST /account/open` are signed by the coldkey instead of an API key. The body carries the request's fields plus `nonce` (string, new for every request), `timestamp` (integer, ms) and `signature` (hex sr25519 signature by the coldkey, without a `0x` prefix). The signed message is `json.dumps(payload, sort_keys=True)` of the endpoint's listed fields plus an `action` string; the `action` is signed but not sent in the body.
+`POST /entity/register`, `POST /request-api-key`, `POST /entity/create-subaccount`, `POST /entity/set-endpoint`, `POST /asset-selection`, `POST /account/open` and `POST /profile` are signed by the coldkey instead of an API key. The body carries the request's fields plus `nonce` (string, new for every request), `timestamp` (integer, ms) and `signature` (hex sr25519 signature by the coldkey, without a `0x` prefix). The signed message is `json.dumps(payload, sort_keys=True)` of the endpoint's listed fields plus an `action` string; the `action` is signed but not sent in the body.
 
 | Endpoint | `action` | Signed fields besides `action` |
 |---|---|---|
@@ -125,6 +125,7 @@ print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=h
 | `POST /entity/set-endpoint` | `set_endpoint` | `endpoint_url`, `entity_coldkey`, `entity_hotkey`, `nonce`, `timestamp` |
 | `POST /asset-selection` | `asset_selection` | `asset_selection`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` |
 | `POST /account/open` | `account_open` | `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp`, plus `drawdown_tier`, `account_size`, `confirmed_collateral_pct`, `burn_collateral`, `netuid` and `referral_hotkey` when sent (see [Open Account](#open-account); a request without them may still be signed without the `action`, as vanta-cli before 3.4.0 signs it) |
+| `POST /profile` | `set_display_name` | `display_name`, `miner_coldkey`, `miner_hotkey`, `network`, `nonce`, `timestamp` (see [Set Display Name](#set-display-name)) |
 
 ```python
 import json, secrets, time
@@ -1174,6 +1175,46 @@ Closes for good an account opened under the [burn rules](miner.md#accounts-opene
 - `signature` (string): The coldkey's signature, hex, over the sorted JSON of `close_account` (`true`), `miner_coldkey`, `miner_hotkey`, `netuid`, `nonce` and `timestamp`. `close_account` is signed but not sent, so no other request's signature closes an account
 
 Validation errors are answered as for [Open Account](#open-account) (a hotkey with no account that closes this way is a 400 before ownership is checked). A rejection is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership or was signed for another subnet; the hotkey has no account; the account locks its collateral (it closes by withdrawing into the locked theta); a position is still open; the account is at or past a loss limit or under plagiarism review; or it already ended another way (an elimination, which forfeits the refund, or inactivity, whose refund is decided as for a close). Sending the request again for a closed account returns its refund. An admin cannot reopen an account whose refund was granted. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
+
+## Profile
+
+### Set Display Name
+
+`POST /profile`
+
+Sets or clears the name an account shows on the dashboard in place of its hotkey (`vanta profile set-name`, or an entity miner's [`POST /api/profile`](entity_miner_rest_server.md#set-display-name) for its hotkey and subaccounts). Any account can have one: a regular miner, a standard account (a permissionless entity miner's trader included), an entity or permissionless entity miner hotkey, and an entity subaccount, standard or HL-linked. It has no effect on trading. Processed by the mothership; the other validators take it from its checkpoint.
+
+**Request Body:**
+```json
+{
+  "miner_coldkey": "5HEo565WAy4Dbq3Sv271SAi7syBSofyfhhwRNjFNSM2gP9M2",
+  "miner_hotkey": "5FrLxJsyJ5x9n2rmxFwosFraxFCKcXZDngEP9H7qjkKgHLcK",
+  "display_name": "Alpha Desk",
+  "network": "finney",
+  "nonce": "a-single-use-string",
+  "timestamp": 1751409821967,
+  "signature": "1234567890abcdef...",
+  "version": "3.5.0"
+}
+```
+
+**Response:**
+```json
+{
+  "successfully_processed": true,
+  "success_message": "Set the display name of 5FrLxJsyJ5x9n2rmxFwosFraxFCKcXZDngEP9H7qjkKgHLcK to Alpha Desk",
+  "display_name": "Alpha Desk"
+}
+```
+
+**Parameters:**
+- `miner_hotkey` (string): The account's hotkey; for a subaccount, its synthetic hotkey (`{entity_hotkey}_{subaccount_id}`)
+- `miner_coldkey` (string): The coldkey that owns `miner_hotkey` on chain; for a subaccount, the coldkey that owns the entity hotkey
+- `display_name` (string or null): 1 to 32 printable characters (no control or zero-width characters), stored NFKC normalized without surrounding whitespace, and not held by another account in any letter case; `null` clears the name
+- `network` (string): `finney` or `test`, this validator's network
+- `nonce`, `timestamp`, `signature`, `version`: as for the other [signed coldkey requests](#signed-coldkey-requests); the signature covers the action `set_display_name`
+
+The stored name is the account's `display_name`, in the checkpoint's miner accounts and in the [miner dashboard](#miner-dashboard) account. A 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership, the hotkey has no account, or another account holds the name. A 403 is a coldkey that does not own the hotkey (or the subaccount's entity), a 404 a subaccount that does not exist; other validation errors are answered as for the other signed coldkey requests.
 
 ## Limit Orders
 

@@ -424,7 +424,8 @@ class EntityMinerRestServer(MinerRestServer):
         self.app.route("/api/update-subaccount-leverage-tier", methods=["POST"])(self.update_subaccount_leverage_tier_endpoint)
         self.app.route("/api/promote", methods=["POST"])(self.promote_endpoint)
         self.app.route("/api/pem/submit-order", methods=["POST"])(self.pem_submit_order_endpoint)
-        print("[ENTITY-GW-INIT] 11 endpoints registered (3 inherited + 8 entity-specific)")
+        self.app.route("/api/profile", methods=["POST"])(self.update_profile_endpoint)
+        print("[ENTITY-GW-INIT] 12 endpoints registered (3 inherited + 9 entity-specific)")
 
     def pem_submit_order_endpoint(self):
         """
@@ -1543,6 +1544,87 @@ class EntityMinerRestServer(MinerRestServer):
             return jsonify(response_data), 200
         error_message = response_data.get('error', response_data.get('message', 'Unknown error from validator'))
         return jsonify({'status': 'error', 'message': error_message}), resp.status_code
+
+    def update_profile_endpoint(self):
+        """
+        POST /api/profile - Set or clear the display name of this entity's hotkey or one of its subaccounts.
+
+        Request body (JSON):
+        {
+            "display_name": str | null,  // Required; 1 to 32 printable characters, or null to clear it
+            "subaccount_id": int         // Optional; omitted names the entity hotkey itself
+        }
+
+        The gateway signs the request with the entity coldkey and forwards it to the validator's POST /profile,
+        processed by the mothership, which checks that the coldkey owns the entity hotkey and, for a subaccount, that
+        the subaccount exists, and refuses a name another account holds.
+        """
+        import requests as http_requests
+
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+
+        request_data = request.get_json(silent=True)
+        if not isinstance(request_data, dict) or 'display_name' not in request_data:
+            return jsonify({'status': 'error', 'message': 'Missing required field: display_name'}), 400
+        display_name = request_data['display_name']
+        if display_name is not None and not isinstance(display_name, str):
+            return jsonify({'status': 'error', 'message': 'display_name must be a string or null'}), 400
+        subaccount_id = request_data.get('subaccount_id')
+        if subaccount_id is not None and (not isinstance(subaccount_id, int) or isinstance(subaccount_id, bool)
+                                          or subaccount_id < 0):
+            return jsonify({'status': 'error', 'message': 'subaccount_id must be a non-negative integer'}), 400
+
+        if not self._coldkey or not self._hotkey or not self._validator_url:
+            return jsonify({'status': 'error', 'message': 'Wallet not configured'}), 500
+        order_placer = getattr(self, 'order_placer', None)
+        if order_placer is None:
+            return jsonify({'status': 'error', 'message': 'Network not configured'}), 500
+        # The validator's network: it refuses a request signed for the other one
+        network = "finney" if order_placer.config.netuid == 8 else "test"
+
+        entity_hotkey = self._hotkey.ss58_address
+        target = entity_hotkey if subaccount_id is None else f"{entity_hotkey}_{subaccount_id}"
+        try:
+            # The validator rebuilds these fields plus the unsent action to verify; nonce + timestamp make it single use
+            signed_fields = {
+                "display_name": display_name,
+                "miner_coldkey": self._coldkey.ss58_address,
+                "miner_hotkey": target,
+                "network": network,
+                "nonce": secrets.token_urlsafe(),
+                "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+            }
+            message = json.dumps({**signed_fields, "action": "set_display_name"}, sort_keys=True).encode('utf-8')
+            signature = self._coldkey.sign(message).hex()
+        except Exception as e:
+            logger.error(f"Error signing message: {e}")
+            return jsonify({'status': 'error', 'message': f'Wallet error: {str(e)}'}), 500
+
+        payload = {**signed_fields, "signature": signature, "version": VANTA_CLI_VERSION}
+        try:
+            resp = http_requests.post(
+                f"{self._validator_url}/profile",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=60,
+            )
+        except Exception as e:
+            logger.error(f"Error reaching validator for profile update: {e}")
+            return jsonify({'status': 'error', 'message': f'Validator unreachable: {str(e)}'}), 502
+
+        try:
+            response_data = resp.json()
+        except json.JSONDecodeError:
+            return jsonify({'status': 'error', 'message': 'Invalid JSON response from validator'}), 500
+
+        if resp.status_code == 200 and response_data.get('successfully_processed'):
+            logger.info(f"[ENTITY-GW] display name of {target} set to {response_data.get('display_name')!r}")
+            return jsonify(response_data), 200
+        error_message = (response_data.get('error_message') or response_data.get('error')
+                         or response_data.get('message') or 'Unknown error from validator')
+        return jsonify({'status': 'error', 'message': error_message}), resp.status_code if resp.status_code != 200 else 400
 
     def promote_endpoint(self):
         """

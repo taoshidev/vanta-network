@@ -22,6 +22,7 @@ from entity_management.entity_client import EntityClient
 from time_util.time_util import MS_IN_24_HOURS, TimeUtil
 from entity_management.entity_utils import create_subaccount_dashboard
 from entity_management.entity_utils import is_synthetic_hotkey, parse_synthetic_hotkey, pro_account_size_error, subaccount_creation_error
+from vali_objects.miner_account.display_name import normalize_display_name
 from shared_objects.rpc.common_data_client import CommonDataClient
 from shared_objects.rpc.metagraph_client import MetagraphClient
 from shared_objects.rpc.rpc_server_base import RPCServerBase
@@ -373,6 +374,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/account/open", methods=["POST"])(self.open_account)
         self.app.route("/account/quote/<hotkey>", methods=["GET"])(self.quote_account_opening)
         self.app.route("/account/close", methods=["POST"])(self.close_account)
+        self.app.route("/profile", methods=["POST"])(self.update_profile)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
 
         # Account management endpoints
@@ -1950,6 +1952,120 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if not opened:
             return jsonify({'successfully_processed': False, 'error_message': message}), 400
         return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
+
+    def update_profile(self):
+        """
+        Set or clear the display name an account shows on the dashboard, any kind of account: a regular miner, a
+        standard account (a permissionless entity miner's trader included), an entity or permissionless entity miner
+        hotkey, or an entity subaccount. Processed by the mothership; the other validators take it from its checkpoint.
+
+        Example:
+        curl -X POST http://localhost:48888/profile \\
+          -H "Content-Type: application/json" \\
+          -d '{
+            "miner_coldkey": "5FxY...",
+            "miner_hotkey": "5GhDr...",
+            "display_name": "Alpha Desk",
+            "network": "finney",
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature, hex without 0x>"
+          }'
+
+        miner_hotkey is the account's hotkey; for a subaccount its synthetic hotkey (<entity_hotkey>_<subaccount_id>),
+        signed by the entity's coldkey. Otherwise miner_coldkey must own miner_hotkey on chain. display_name is 1 to
+        DISPLAY_NAME_MAX_LENGTH printable characters (stored NFKC normalized without surrounding whitespace) and not
+        held by another account in any case, or null to clear it. network must be this validator's. The signature is
+        the coldkey's over the sorted JSON of an action, "set_display_name", which is not sent, and display_name,
+        miner_coldkey, miner_hotkey, network, nonce and timestamp, as sent; nonce and timestamp are single use within
+        the NonceManager window.
+        """
+        try:
+            if not request.is_json:
+                return jsonify({'error': 'Content-Type must be application/json'}), 400
+
+            data = request.get_json(silent=True)
+            if not data or not isinstance(data, dict):
+                return jsonify({'error': 'Invalid JSON body'}), 400
+
+            vanta_cli_error = self.check_vanta_cli_version(data.get('version') or '0.0.0')
+            if vanta_cli_error:
+                return jsonify({'error': vanta_cli_error}), 400
+
+            required_fields = ['miner_coldkey', 'miner_hotkey', 'display_name', 'network', 'nonce', 'timestamp',
+                               'signature']
+            for field in required_fields:
+                if field not in data:
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
+
+            # network binds the signed request to one network
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
+
+            display_name = None
+            if data['display_name'] is not None:
+                display_name, name_error = normalize_display_name(data['display_name'])
+                if name_error:
+                    return jsonify({'error': name_error}), 400
+
+            hotkey = data['miner_hotkey']
+            try:
+                keypair = Keypair(ss58_address=data['miner_coldkey'])
+                if not isinstance(hotkey, str):
+                    raise ValueError("miner_hotkey must be a string")
+                # A subaccount is signed for by its entity's coldkey
+                owner_hotkey = parse_synthetic_hotkey(hotkey)[0] if is_synthetic_hotkey(hotkey) else hotkey
+                Keypair(ss58_address=owner_hotkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'miner_coldkey must be an SS58 address, miner_hotkey an SS58 address or a '
+                                         'subaccount hotkey, signature a hex string and timestamp an integer'}), 400
+
+            message = json.dumps({
+                "action": "set_display_name",
+                "display_name": data['display_name'],
+                "miner_coldkey": data['miner_coldkey'],
+                "miner_hotkey": hotkey,
+                "network": data['network'],
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp'],
+            }, sort_keys=True).encode('utf-8')
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
+            if not is_valid:
+                return jsonify({'error': 'Invalid signature. Profile update request unauthorized'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{data['miner_coldkey']}::{hotkey}::set_display_name",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
+
+            if owner_hotkey != hotkey:
+                if not self._entity_client:
+                    return jsonify({'error': 'Entity management not available'}), 503
+                if self._entity_client.get_subaccount_info_for_synthetic(hotkey) is None:
+                    return jsonify({'error': f'Subaccount {hotkey} not found'}), 404
+            if not self._verify_coldkey_owns_hotkey(data['miner_coldkey'], owner_hotkey):
+                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+        except Exception as e:
+            logger.error(f"Error validating profile update request: {e}")
+            return jsonify({'error': 'Internal server error processing profile update'}), 500
+
+        try:
+            done, result = self._miner_account_client.set_display_name(hotkey, display_name)
+        except Exception as e:
+            logger.error(f"Profile update for {hotkey} could not be processed: {e}")
+            return jsonify({'successfully_processed': False,
+                            'error_message': 'A validator service did not answer; try again shortly'}), 503
+        if not done:
+            return jsonify({'successfully_processed': False, 'error_message': result}), 400
+        return jsonify({'successfully_processed': True, 'success_message': result, 'display_name': display_name})
 
     def close_account(self):
         """

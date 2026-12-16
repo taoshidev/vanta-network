@@ -382,6 +382,10 @@ class MinerAccountServer(RPCServerBase):
         """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record)."""
         return self._manager.set_speed_bump(hotkey, on, source)
 
+    def set_display_name(self, hotkey: str, display_name) -> tuple:
+        """Set or clear an account's display name, on the mothership; returns (done, message)."""
+        return self._manager.set_display_name(hotkey, display_name)
+
     def get_speed_bumped_hotkeys(self) -> list:
         """The accounts whose speed bump is on."""
         return self._manager.get_speed_bumped_hotkeys()

@@ -166,6 +166,24 @@ Your miner's live positions, open and closed (`GET /miner-positions/<hotkey>`).
 - `--network` - Network to connect to (default: `finney`)
 - `--subaccount` - For an entity: read subaccount `N` (`{entity_hotkey}_{N}`) instead of the entity hotkey
 
+### Profile
+
+#### Set Display Name
+```bash
+vanta profile set-name [OPTIONS]
+```
+Set the name your account shows on the dashboard in place of its hotkey ([`POST /profile`](validator_rest_server.md#set-display-name)), for any account: a miner, a standard account, an entity, or one of your entity's subaccounts with `--subaccount`. The request is signed by your coldkey: the hotkey's, or for a subaccount the entity's. A name is 1 to 32 printable characters and cannot be one another account holds, in any letter case.
+
+**Options:**
+- `--wallet-name, --name` - Name of the wallet (required)
+- `--wallet-path` - Path to the wallet directory (default: `~/.bittensor/wallets`)
+- `--hotkey, --wallet_hotkey` - Hotkey name
+- `--network` - Network to connect to (default: `finney`)
+- `--display-name` - The name to set (asked for when omitted)
+- `--clear` - Clear the name instead, so the dashboard shows the hotkey
+- `--subaccount` - For an entity: name subaccount `N` (`{entity_hotkey}_{N}`) instead of the entity hotkey
+- `--prompt/--no-prompt` - Whether to prompt for confirmation
+
 ### Entity Management
 
 These commands are for entity miners. See the [entity miner guide](entity_miner.md) for the full workflow.
