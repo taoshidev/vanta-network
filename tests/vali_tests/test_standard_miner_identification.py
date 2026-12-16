@@ -132,7 +132,6 @@ class TestStandardMinerIdentification(TestBase):
             self.assertIs(manager.is_registered_after_cutoff(VALIDATOR), True)
             self.assertIs(manager.is_registered_after_cutoff(AT_CUTOFF), False)
             self.assertIsNone(manager.is_registered_after_cutoff("unregistered_hotkey"))
-            self.assertIs(manager.is_registered_after_cutoff(ValiConfig.DEVELOPMENT_HOTKEY), False)
             self.assertIs(manager.is_registered_after_cutoff(f"{NEW}_1"), False)
             # The copy is kept on disk, so a restarted account server answers until core's next push
             restarted = account_manager()

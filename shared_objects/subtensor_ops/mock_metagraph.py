@@ -79,7 +79,3 @@ class MockMetagraph():
     def has_hotkey(self, hotkey: str) -> bool:
         """Check if hotkey exists in metagraph."""
         return hotkey in self.hotkeys
-
-    def is_development_hotkey(self, hotkey: str) -> bool:
-        """Check if hotkey is the synthetic DEVELOPMENT hotkey."""
-        return hotkey == "DEVELOPMENT"

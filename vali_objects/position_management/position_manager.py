@@ -714,16 +714,13 @@ class PositionManager:
 
     def filtered_positions_for_scoring(
         self,
-        hotkeys: List[str] = None,
-        include_development_positions: bool = False
+        hotkeys: List[str] = None
     ) -> tuple:
         """
         Filter the positions for a set of hotkeys for scoring purposes.
-        Excludes development positions by default.
 
         Args:
             hotkeys: Optional list of hotkeys to filter. If None, uses all hotkeys with positions.
-            include_development_positions: If True, include development hotkey positions.
 
         Returns:
             Tuple of (filtered_positions dict, hk_to_first_order_time dict)
@@ -731,12 +728,6 @@ class PositionManager:
         if hotkeys is None:
             # Get all hotkeys that have positions
             hotkeys = list(self.hotkey_to_positions.keys())
-            if not include_development_positions:
-                hotkeys = [hk for hk in hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
-        else:
-            # Hotkeys were provided explicitly - filter them if needed
-            if not include_development_positions:
-                hotkeys = [hk for hk in hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
 
         hk_to_first_order_time = {}
         filtered_positions = {}
@@ -761,12 +752,10 @@ class PositionManager:
     def get_first_order_times(self, hotkeys: List[str] = None) -> Dict[str, int]:
         """
         First order time per hotkey with live positions, without shipping the positions themselves.
-        Same values as the hk_to_first_order_time half of filtered_positions_for_scoring, which
-        also excludes the development hotkey.
+        Same values as the hk_to_first_order_time half of filtered_positions_for_scoring.
         """
         if hotkeys is None:
             hotkeys = list(self.hotkey_to_positions.keys())
-        hotkeys = [hk for hk in hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
 
         hk_to_first_order_time = {}
         for hotkey in hotkeys:

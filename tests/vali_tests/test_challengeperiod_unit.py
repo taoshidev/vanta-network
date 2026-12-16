@@ -530,15 +530,6 @@ def test_prune_removes_missing_regular(manager):
     assert hk not in manager.miner_states
 
 
-def test_prune_removes_development_hotkey(manager):
-    """The development hotkey has positions but is never a miner, so any state it picked up is pruned."""
-    hk = ValiConfig.DEVELOPMENT_HOTKEY
-    manager.miner_states[hk] = _state(MinerBucket.CHALLENGE)
-    manager._position_client.get_all_hotkeys.return_value = [hk]
-    assert manager._prune_hotkeys_no_positions() is True
-    assert hk not in manager.miner_states
-
-
 # ═══════════════════════════════════════════════════════════════════════════════
 # Section 7 — set_miner_drawdown_stats
 # ═══════════════════════════════════════════════════════════════════════════════

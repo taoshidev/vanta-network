@@ -128,7 +128,6 @@ class ValiConfig:
     DAYS_IN_YEAR_EQUITIES = 252
 
     # Development hotkey for testing
-    DEVELOPMENT_HOTKEY = "DEVELOPMENT"
 
     # RPC Service Configuration
     # Centralized port and service name definitions to avoid conflicts and inconsistencies

@@ -245,11 +245,10 @@ class PositionManagerServer(RPCServerBase):
 
     def filtered_positions_for_scoring_rpc(
         self,
-        hotkeys: List[str] = None,
-        include_development_positions: bool = False
+        hotkeys: List[str] = None
     ) -> tuple:
         """Filter positions for scoring - delegates to manager."""
-        return self._manager.filtered_positions_for_scoring(hotkeys, include_development_positions)
+        return self._manager.filtered_positions_for_scoring(hotkeys)
 
     def get_first_order_times_rpc(self, hotkeys: List[str] = None) -> Dict[str, int]:
         """First order time per hotkey with live positions - delegates to manager."""
