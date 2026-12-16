@@ -5,6 +5,8 @@
 # model parameters
 !vali_objects/utils/model_parameters/all_model_parameters.json
 !vali_objects/utils/model_parameters/slippage_estimates.json
+# risk parameters
+!vali_objects/utils/risk_parameters/risk_weights.json
 # secrets
 !secrets_example.json
 !mining/miner_secrets_example.json

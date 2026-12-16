@@ -22,7 +22,6 @@ from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount
 from vali_objects.trade_pair import (
     BLOCKED_TRADE_PAIR_IDS,
-    RiskBucket,
     StandardLeverageGroup,
     TradePair,
     TradePairCategory,
@@ -38,6 +37,7 @@ from vali_objects.utils.leverage_utils import (
     get_max_order_size,
     get_max_position_leverage,
     get_per_class_leverage_cap,
+    _risk_weights,
     get_risk_weight,
     get_standard_account_tier_key,
     get_standard_class_leverage,
@@ -193,22 +193,18 @@ class TestGroupResolution(unittest.TestCase):
 
 class TestRiskWeights(unittest.TestCase):
 
-    def test_every_bucket_has_a_weight_and_every_category_a_bucket(self):
-        self.assertEqual(set(ValiConfig.RISK_WEIGHTS), set(RiskBucket))
-        self.assertEqual(set(ValiConfig.RISK_BUCKET_BY_CATEGORY), set(CATEGORIES))
-        self.assertEqual(set(ValiConfig.RISK_BUCKET_BY_CATEGORY.values()), set(RiskBucket))
+    def test_pairs_take_their_weight_from_the_file(self):
+        self.assertEqual(get_risk_weight(TradePair.EURUSD), 0.02)
+        self.assertEqual(get_risk_weight(TradePair.SPY), 0.05)
+        self.assertEqual(get_risk_weight(TradePair.BTCUSDC), 0.1)
+        self.assertEqual(get_risk_weight(TradePair.XRPUSDC), 0.13)
+        self.assertEqual(get_risk_weight(TradePair.HYPEUSDC), 0.2)
 
-    def test_every_tradable_pair_has_its_asset_classs_weight(self):
-        expected = {
-            TradePairCategory.FOREX: 0.02,
-            TradePairCategory.INDICES: 0.02,
-            TradePairCategory.EQUITIES: 0.05,
-            TradePairCategory.CRYPTO: 0.10,
-            TradePairCategory.COMMODITIES: 0.10,
-        }
-        for tp in _tradable_pairs():
-            with self.subTest(pair=tp.trade_pair_id):
-                self.assertEqual(get_risk_weight(tp), expected[tp.trade_pair_category])
+    def test_a_pair_missing_from_the_file_has_no_weight(self):
+        self.assertEqual(get_risk_weight(TradePair.ROKU), 0.0)
+
+    def test_the_tradable_pairs_are_the_pairs_in_the_file(self):
+        self.assertEqual(set(_risk_weights()), {tp.trade_pair_id for tp in _tradable_pairs()})
 
 
 class TestValuesMatchSpec(unittest.TestCase):

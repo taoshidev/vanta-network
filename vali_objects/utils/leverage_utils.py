@@ -1,3 +1,5 @@
+import functools
+import json
 
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
@@ -90,9 +92,15 @@ def get_standard_leverage_group(trade_pair: TradePair) -> StandardLeverageGroup:
     raise ValueError(f"No standard leverage group for {trade_pair.trade_pair_id}")
 
 
+@functools.lru_cache(maxsize=1)
+def _risk_weights() -> dict[str, float]:
+    with open(ValiConfig.RISK_WEIGHTS_FILE) as f:
+        return {pair_id: float(weight) for pair_id, weight in json.load(f).items()}
+
+
 def get_risk_weight(trade_pair: TradePair) -> float:
     """Share of a position's value in this pair that counts in the account's risk score."""
-    return ValiConfig.RISK_WEIGHTS[ValiConfig.RISK_BUCKET_BY_CATEGORY[trade_pair.trade_pair_category]]
+    return _risk_weights().get(trade_pair.trade_pair_id, 0.0)
 
 
 def get_standard_positional_leverage(tier: int, trade_pair: TradePair) -> float:

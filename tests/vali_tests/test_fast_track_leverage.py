@@ -27,6 +27,8 @@ from vali_objects.challenge_period.challengeperiod_manager import AutoPromotionS
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount, MinerAccountManager
+from vali_objects.enums.order_type_enum import OrderType
+from vali_objects.trade_pair import TradePair
 from vali_objects.vali_config import RPCConnectionMode, TradePairCategory, ValiConfig
 
 SUBACCOUNT = "entity_hotkey_0"
@@ -131,16 +133,19 @@ class TestPeakLeverageUse(_MinerAccountFilesInTempDir):
         self.assertEqual(self._peak(), 0.0)
 
 
-# ── Risk leverage: each asset class's entry value at its risk weight, on the balance ──
+# ── Risk leverage: each pair's entry value at its risk weight, on the balance ──
 
-def test_risk_leverage_weighs_each_asset_class_on_the_balance():
-    # 0.5x crypto at 10% and 2x forex at 2%
-    by_class = {TradePairCategory.CRYPTO: 50_000.0, TradePairCategory.FOREX: 200_000.0}
-    assert _funded(MinerAssetClass.ALL_MARKETS, 3, by_class).risk_leverage() == pytest.approx(0.09)
-    assert _funded(MinerAssetClass.ALL_MARKETS, 3, by_class,
-                   realized_pnl=-10_000.0).risk_leverage() == pytest.approx(0.1)
-    assert _funded(MinerAssetClass.ALL_MARKETS, 3, by_class, realized_pnl=-SIZE).risk_leverage() == 0.0
-    assert _funded(MinerAssetClass.ALL_MARKETS, 3).risk_leverage() == 0.0
+def _risky(risk_capital_used: float, realized_pnl: float = 0.0) -> MinerAccount:
+    account = _funded(MinerAssetClass.ALL_MARKETS, 3, realized_pnl=realized_pnl)
+    account.risk_capital_used = risk_capital_used
+    return account
+
+
+def test_risk_leverage_is_the_weighted_entry_value_on_the_balance():
+    assert _risky(9_000.0).risk_leverage() == pytest.approx(0.09)
+    assert _risky(9_000.0, realized_pnl=-10_000.0).risk_leverage() == pytest.approx(0.1)
+    assert _risky(9_000.0, realized_pnl=-SIZE).risk_leverage() == 0.0
+    assert _risky(0.0).risk_leverage() == 0.0
 
 
 class TestPeakRiskLeverage(TestPeakLeverageUse):
@@ -148,8 +153,16 @@ class TestPeakRiskLeverage(TestPeakLeverageUse):
     def _peak(self) -> float:
         return self.accounts.accounts[SUBACCOUNT].peak_risk_leverage
 
+    def _buy(self, value: float, trade_pair: TradePair = TradePair.BTCUSDC):
+        self.accounts.process_order_buy(SUBACCOUNT, value, 0.0, 0.0, trade_pair.trade_pair_category,
+                                        trade_pair, OrderType.LONG)
+
+    def _sell(self, entry_value: float, realized_pnl: float):
+        self.accounts.process_order_sell(SUBACCOUNT, entry_value, realized_pnl, 0.0, 0.0, TradePairCategory.CRYPTO,
+                                         0.0, TradePair.BTCUSDC, OrderType.LONG)
+
     def test_a_fill_raises_the_peak_and_a_close_never_lowers_it(self):
-        self._buy(60_000.0)  # 0.6x crypto at 10%
+        self._buy(60_000.0)  # 0.6x BTC at 10%
         self.assertAlmostEqual(self._peak(), 0.06)
         self._sell(60_000.0, 0.0)
         self.assertAlmostEqual(self._peak(), 0.06)
@@ -157,9 +170,10 @@ class TestPeakRiskLeverage(TestPeakLeverageUse):
         self.assertAlmostEqual(self._peak(), 0.06)
 
     def test_a_realized_loss_raises_the_use_of_what_stays_open(self):
+        # Unlike leverage use, a close is not measured
         self._buy(60_000.0)
-        self._sell(6_000.0, -30_000.0)  # 54K open on a 70K balance
-        self.assertAlmostEqual(self._peak(), 5_400.0 / 70_000.0)
+        self._sell(6_000.0, -30_000.0)
+        self.assertAlmostEqual(self._peak(), 0.06)
 
     def test_a_fee_raises_the_use_of_what_is_open(self):
         # Only a fill moves it
@@ -167,10 +181,16 @@ class TestPeakRiskLeverage(TestPeakLeverageUse):
         self.accounts.process_fees({SUBACCOUNT: 200.0})
         self.assertAlmostEqual(self._peak(), 0.06)
 
-    def test_asset_classes_add_up(self):
-        self._buy(50_000.0)
-        self.accounts.process_order_buy(SUBACCOUNT, 50_000.0, 0.0, 0.0, TradePairCategory.FOREX)
-        self.assertAlmostEqual(self._peak(), 0.06)
+    def test_each_pair_has_its_own_weight(self):
+        self._buy(50_000.0)                     # BTC at 10%
+        self._buy(50_000.0, TradePair.EURUSD)   # 2%
+        self._buy(50_000.0, TradePair.HYPEUSDC)  # 20%
+        self.assertAlmostEqual(self._peak(), 0.16)
+
+    def test_a_close_frees_its_weighted_value(self):
+        self._buy(60_000.0)
+        self._sell(60_000.0, 0.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].risk_capital_used, 0.0)
 
     def test_the_peak_survives_saves_reloads_and_rebuilds_and_a_new_account_starts_over(self):
         self._buy(75_000.0)
