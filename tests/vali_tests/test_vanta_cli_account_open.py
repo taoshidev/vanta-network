@@ -46,8 +46,10 @@ def _quote(collateral_usd):
 QUOTE = _quote(1_000.0)  # every tier opens; Medium's and High's $100K are not covered
 LOW_QUOTE = _quote(400.0)  # Standard and Medium at $25K only, High at no size
 SLOTS_TAKEN = "All 2,300 standard account slots are taken; try again once an account closes"
-# The quote for a coldkey's first account while discounted openings are left: every percentage 20% off
-PROMO_QUOTE = {**QUOTE, "promo_discount": 0.2, "promo_openings_left": 137, "promo_coldkey_used": False,
+# The quote for a coldkey's first account while the launch promotion runs, until 2026-12-25 00:00 UTC: every
+# percentage 20% off. The free slots go as the openings left, which vanta-cli before 3.4.1 shows.
+PROMO_QUOTE = {**QUOTE, "promo_discount": 0.2, "promo_ends_ms": 1_798_156_800_000, "promo_openings_left": 460,
+               "promo_coldkey_used": False,
                "tiers": {"standard": _tier(0.03, 0.05, 0.008, 1_000.0), "medium": _tier(0.04, 0.07, 0.0112, 1_000.0),
                          "high": _tier(0.05, 0.08, 0.0152, 1_000.0)}}
 FULL_QUOTE = {**QUOTE, "can_open": False, "open_accounts": 2300, "over_cap": True,
@@ -142,16 +144,23 @@ class TestAccountOpenCommand(unittest.TestCase):
         text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt",
                                quote=PROMO_QUOTE, opened=discounted))
         self.assertIn("Launch promotion: the collateral above is 20% off. Each coldkey gets this discount once, on "
-                      "one account (137 discounted openings left)", text)
+                      "one account opened before 2026-12-25 00:00 UTC.", text)
+        self.assertNotIn("openings left", text)
         for deposit in ("$200", "$400", "$800", "$280", "$560", "$1,120", "$380", "$760", "$1,520"):
             self.assertIn(deposit, text)
         self.assertEqual(self._opening()["confirmed_collateral_pct"], 0.0112)
         self.assertIn("│ Launch discount │ 20% off the collateral │", text)
+        # A mothership that does not send the end yet: the line goes without it
+        self.requests.clear()
+        no_end = {key: value for key, value in PROMO_QUOTE.items() if key != "promo_ends_ms"}
+        text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt", quote=no_end,
+                               opened=discounted))
+        self.assertIn("Each coldkey gets this discount once, on one account.", text)
         # A coldkey that had its discount is told the prices are the full ones
         self.requests.clear()
         text = _text(self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt",
-                               quote={**QUOTE, "promo_discount": 0.0, "promo_openings_left": 137,
-                                      "promo_coldkey_used": True}))
+                               quote={**QUOTE, "promo_discount": 0.0, "promo_ends_ms": 1_798_156_800_000,
+                                      "promo_openings_left": 460, "promo_coldkey_used": True}))
         self.assertIn("Each coldkey gets the launch discount once, and this coldkey has had it: the collateral above "
                       "is the full price", text)
         self.assertNotIn("Launch promotion", text)

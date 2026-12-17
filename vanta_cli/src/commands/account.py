@@ -207,9 +207,11 @@ def open_account(
             console.print(f"You are paid {quote['miner_share']:.0%} of every payout; the other "
                           f"{1 - quote['miner_share']:.0%} goes to the other miners.")
         if quote.get("promo_discount"):
+            ends_ms = quote.get("promo_ends_ms")  # missing from a mothership that does not send it yet
+            until = (f" opened before {datetime.fromtimestamp(ends_ms / 1000, timezone.utc):%Y-%m-%d %H:%M} UTC"
+                     if ends_ms else "")
             console.print(f"[green]Launch promotion: the collateral above is {quote['promo_discount']:.0%} off. Each "
-                          f"coldkey gets this discount once, on one account "
-                          f"({quote.get('promo_openings_left') or 0:,} discounted openings left).[/green]")
+                          f"coldkey gets this discount once, on one account{until}.[/green]")
         elif quote.get("promo_coldkey_used"):
             console.print("[dim]Each coldkey gets the launch discount once, and this coldkey has had it: the "
                           "collateral above is the full price.[/dim]")
