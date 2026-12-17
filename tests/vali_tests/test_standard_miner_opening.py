@@ -409,7 +409,7 @@ class TestOrdersBeforeAndAfterTheOpening(TestBase):
         ok, message, _ = self._validate("unregistered_hotkey")
         self.assertFalse(ok)
         self.assertIn("not known yet", message)
-        for hotkey in (LEGACY, ValiConfig.DEVELOPMENT_HOTKEY, f"{ENTITY}_1"):
+        for hotkey in (LEGACY, f"{ENTITY}_1"):
             ok, message, _ = self._validate(hotkey)
             self.assertFalse(ok)
             self.assertIn("not yet initialized", message)  # the existing path: no account yet, not the gate

@@ -258,19 +258,12 @@ class PositionManagerClient(RPCClientBase):
         """
         return self._server.get_extreme_position_order_processed_on_disk_ms_rpc()
 
-    def get_miner_hotkeys_with_at_least_one_position(self, include_development_positions=False) -> set:
+    def get_miner_hotkeys_with_at_least_one_position(self) -> set:
         """Get all hotkeys that have at least one position (returns set for backward compatibility)."""
-        hotkeys = set(self._server.get_all_hotkeys_rpc())
-
-        # Filter out development hotkey unless explicitly requested
-        if not include_development_positions and ValiConfig.DEVELOPMENT_HOTKEY in hotkeys:
-            hotkeys = hotkeys - {ValiConfig.DEVELOPMENT_HOTKEY}
-
-        return hotkeys
+        return set(self._server.get_all_hotkeys_rpc())
 
     def get_positions_for_all_miners(
         self,
-        include_development_positions: bool = False,
         sort_positions: bool = False,
         filter_eliminations: bool = False,
         archived_positions: bool = False
@@ -279,7 +272,6 @@ class PositionManagerClient(RPCClientBase):
         Get positions for all miners from the RPC server.
 
         Args:
-            include_development_positions: If True, include development hotkey positions
             sort_positions: If True, sort positions by close_ms
             filter_eliminations: If True, filter out eliminated miners
             archived_positions: If True, include archived positions alongside live positions
@@ -288,10 +280,6 @@ class PositionManagerClient(RPCClientBase):
             Dict mapping hotkey to list of Position objects
         """
         all_hotkeys = self.get_all_hotkeys()
-
-        # Filter out development hotkey unless explicitly requested
-        if not include_development_positions:
-            all_hotkeys = [hk for hk in all_hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
 
         return self.get_positions_for_hotkeys(
             all_hotkeys,
@@ -363,23 +351,19 @@ class PositionManagerClient(RPCClientBase):
 
     def filtered_positions_for_scoring(
         self,
-        hotkeys: List[str] = None,
-        include_development_positions: bool = False
+        hotkeys: List[str] = None
     ) -> tuple:
         """
         Filter the positions for a set of hotkeys for scoring purposes.
-        Excludes development positions by default.
 
         Args:
             hotkeys: Optional list of hotkeys to filter. If None, uses all hotkeys with positions.
-            include_development_positions: If True, include development hotkey positions.
 
         Returns:
             Tuple of (filtered_positions dict, hk_to_first_order_time dict)
         """
         return self._server.filtered_positions_for_scoring_rpc(
-            hotkeys=hotkeys,
-            include_development_positions=include_development_positions
+            hotkeys=hotkeys
         )
 
     def get_price_correction_candidates(

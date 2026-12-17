@@ -46,8 +46,6 @@ class MetagraphServer(RPCServerBase):
     service_name = ValiConfig.RPC_METAGRAPH_SERVICE_NAME
     service_port = ValiConfig.RPC_METAGRAPH_PORT
 
-    DEVELOPMENT_HOTKEY = "DEVELOPMENT"
-
     def __init__(
         self,
         slack_notifier=None,
@@ -118,8 +116,7 @@ class MetagraphServer(RPCServerBase):
         )
 
         logger.info(
-            f"MetagraphServer initialized on port {ValiConfig.RPC_METAGRAPH_PORT if connection_mode == RPCConnectionMode.RPC else 'LOCAL'} - "
-            f"'{self.DEVELOPMENT_HOTKEY}' hotkey will be available for development orders"
+            f"MetagraphServer initialized on port {ValiConfig.RPC_METAGRAPH_PORT if connection_mode == RPCConnectionMode.RPC else 'LOCAL'}"
         )
 
     # ==================== RPCServerBase Abstract Methods (no daemon work) ====================
@@ -155,12 +152,8 @@ class MetagraphServer(RPCServerBase):
             hotkey: The hotkey to check (can be regular or synthetic)
 
         Returns:
-            bool: True if hotkey exists or is DEVELOPMENT or is valid synthetic hotkey, False otherwise
+            bool: True if hotkey exists or is a valid synthetic hotkey, False otherwise
         """
-        # Check for DEVELOPMENT_HOTKEY
-        if hotkey == self.DEVELOPMENT_HOTKEY:
-            return True
-
         # Check if regular hotkey exists in metagraph (lock-free, atomic)
         if hotkey in self._hotkeys_set:
             return True

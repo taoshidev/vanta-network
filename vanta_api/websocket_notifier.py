@@ -117,10 +117,6 @@ class WebSocketNotifierClient(RPCClientBase):
             position: Position object to broadcast
             miner_repo_version: Optional miner repository version for the websocket dict
         """
-        # Skip broadcast for development hotkey
-        if position.miner_hotkey == ValiConfig.DEVELOPMENT_HOTKEY:
-            return
-
         try:
             self._call_with_reconnect("broadcast_position_update_rpc", position, miner_repo_version)
         except Exception as e:

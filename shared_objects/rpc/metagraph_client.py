@@ -15,8 +15,6 @@ class MetagraphClient(RPCClientBase):
     instead of being passed a metagraph instance.
     """
 
-    DEVELOPMENT_HOTKEY = "DEVELOPMENT"
-
     def __init__(
         self,
         connect_immediately: bool = False,
@@ -49,7 +47,7 @@ class MetagraphClient(RPCClientBase):
             hotkey: The hotkey to check
 
         Returns:
-            bool: True if hotkey exists or is DEVELOPMENT, False otherwise
+            bool: True if hotkey exists, False otherwise
         """
         return self._server.has_hotkey_rpc(hotkey)
 
@@ -170,10 +168,6 @@ class MetagraphClient(RPCClientBase):
             stake_weight=stake_weight,
             standard_miner_cutoff_block=standard_miner_cutoff_block
         )
-
-    def is_development_hotkey(self, hotkey: str) -> bool:
-        """Check if hotkey is the synthetic DEVELOPMENT hotkey"""
-        return hotkey == self.DEVELOPMENT_HOTKEY
 
     # ==================== Property Accessors (for backward compatibility with attribute access) ====================
 
