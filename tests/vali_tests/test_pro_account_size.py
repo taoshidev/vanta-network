@@ -615,7 +615,7 @@ class TestPromotionFeeCharged(unittest.TestCase):
         return self.manager.get_subaccount_info_for_synthetic(hotkey)
 
     def test_the_fee_follows_the_daily_loss_limit(self):
-        for dll, expected in ((None, 100.0), (0.05, 100.0), (0.03, 60.0)):
+        for dll, expected in ((None, 75.0), (0.05, 75.0), (0.03, 45.0)):
             with self.subTest(intraday_drawdown_threshold=dll):
                 self.setUp()
                 info = self._promote(self._standard(dll), MinerBucket.PRO_CHALLENGE_DIRECT, GRANTED_SIZE)
@@ -627,16 +627,17 @@ class TestPromotionFeeCharged(unittest.TestCase):
     def test_the_transition_defers_the_fee_until_the_pro_account_goes_live(self):
         hotkey = self._standard()
         self.assertEqual(self._promote(hotkey, MinerBucket.PRO_CHALLENGE_TRANSITION, GRANTED_SIZE).pro_fee_theta, 0.0)
-        self.assertAlmostEqual(self._promote(hotkey, MinerBucket.PRO_CHALLENGE_FROM_STANDARD).pro_fee_theta, 100.0)
+        self.assertAlmostEqual(self._promote(hotkey, MinerBucket.PRO_CHALLENGE_FROM_STANDARD).pro_fee_theta, 75.0)
 
     def test_a_larger_size_is_charged_only_the_increase(self):
         hotkey = self._standard()
         self._promote(hotkey, MinerBucket.PRO_CHALLENGE_DIRECT, GRANTED_SIZE)
         info = self._promote(hotkey, MinerBucket.PRO_FUNDED, 1_000_000)
-        self.assertAlmostEqual(info.pro_fee_theta, 1_000_000 / 3000 - STANDARD_SIZE / 1500)
+        self.assertAlmostEqual(info.pro_fee_theta, 1_000_000 / 4000 - STANDARD_SIZE / 2000)
 
-    def _legacy_pro(self, standard_size=50_000.0, pro_size=1_000_000.0, paid=247.14):
-        """A pro account already trading its pro size, which paid the old (lower) promotion fee for it."""
+    def _legacy_pro(self, standard_size=50_000.0, pro_size=1_000_000.0, paid=185.36):
+        """A pro account already trading its pro size, which paid `paid` theta of promotion fee for it under
+        earlier pricing (by default less than today's formula)."""
         hotkey = self._standard()
         info = self.manager.get_subaccount_info_for_synthetic(hotkey)
         info.standard_account_size = standard_size
@@ -648,19 +649,35 @@ class TestPromotionFeeCharged(unittest.TestCase):
 
     def test_re_applying_the_size_already_traded_charges_nothing(self):
         """An admin move within the pro track re-applies the recorded size: nothing goes live, so nothing is
-        billed, even though today's formula (1M / 3,000 - 50K / 1,500 = 300) exceeds the 247.14 paid."""
+        billed, even though today's formula (1M / 4,000 - 50K / 2,000 = 225) exceeds the 185.36 paid."""
         hotkey = self._legacy_pro()
         for bucket in (MinerBucket.PRO_FUNDED, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, MinerBucket.PRO_CHALLENGE_DIRECT):
             with self.subTest(bucket=bucket):
                 info = self._promote(hotkey, bucket)
-                self.assertAlmostEqual(info.pro_fee_theta, 247.14)
+                self.assertAlmostEqual(info.pro_fee_theta, 185.36)
                 self.assertEqual(info.pro_fee_theta_pending, 0.0)
         self.manager._entity_collateral_client.offset_collateral_cache.assert_not_called()
 
     def test_a_new_size_is_billed_at_todays_formula(self):
         hotkey = self._legacy_pro()
         info = self._promote(hotkey, MinerBucket.PRO_FUNDED, 900_000.0)
-        self.assertAlmostEqual(info.pro_fee_theta, 900_000 / 3000 - 50_000 / 1500)
+        self.assertAlmostEqual(info.pro_fee_theta, 900_000 / 4000 - 50_000 / 2000)
+
+    def test_a_fee_paid_at_a_higher_earlier_price_is_kept_and_counted(self):
+        """A pro account that paid more than today's formula for its size (100 theta for 500K on 100K, today
+        75): nothing is refunded, its own size bills nothing, and a larger size is billed only above the 100."""
+        hotkey = self._legacy_pro(standard_size=STANDARD_SIZE, pro_size=GRANTED_SIZE, paid=100.0)
+        info = self._promote(hotkey, MinerBucket.PRO_FUNDED)
+        self.assertAlmostEqual(info.pro_fee_theta, 100.0)
+        self.assertEqual(info.pro_fee_theta_pending, 0.0)
+
+        info = self._promote(hotkey, MinerBucket.PRO_FUNDED, 600_000.0)  # 600K / 4,000 - 100K / 2,000 = 100
+        self.assertAlmostEqual(info.pro_fee_theta, 100.0)
+        self.assertEqual(info.pro_fee_theta_pending, 0.0)
+
+        info = self._promote(hotkey, MinerBucket.PRO_FUNDED, 700_000.0)  # 175 - 50 = 125: billed 25
+        self.assertAlmostEqual(info.pro_fee_theta, 125.0)
+        self.assertAlmostEqual(info.pro_fee_theta_pending, 25.0)
 
     def test_a_recorded_size_below_the_new_floor_still_completes_the_journey(self):
         """A subaccount granted a size under the old floor (pro >= standard) mid-transition is not stranded:

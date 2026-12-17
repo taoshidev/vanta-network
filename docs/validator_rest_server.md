@@ -1482,7 +1482,7 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
 
 Instant Funded subaccounts are always paid at a payout scale of `1.0` (`ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER`); it is not a request field.
 
-The registration fee is `account_size / CPT`: the standard CPT for the chosen daily loss limit (1,500 at 5%, 2,500 at 3%), or for Instant Funded the Instant Funded CPT for the chosen EOD limit (400 at 5%, 300 at 8%), halved for accounts of $10,000 or less. A pro bucket also pays the pro promotion fee. See [entity_miner.md](entity_miner.md#registration-fee).
+The registration fee is `account_size / CPT`: the standard CPT for the chosen daily loss limit (2,000 at 5%, 3,333.33 at 3%), or for Instant Funded the Instant Funded CPT for the chosen EOD limit (533.33 at 5%, 400 at 8%), halved for accounts of $10,000 or less. A pro bucket also pays the pro promotion fee. See [entity_miner.md](entity_miner.md#registration-fee).
 
 **Response:**
 ```json
@@ -1646,8 +1646,8 @@ the requested size as `pro_account_size`. The entity is charged the pro promotio
 collateral once the pro account goes live — the hops into `PRO_CHALLENGE_DIRECT` and
 `PRO_CHALLENGE_FROM_STANDARD` — and the request fails if the entity's collateral cannot cover it.
 The fee is `pro_account_size / PRO_REG_CPT − standard_account_size / STD_REG_CPT` at the subaccount's
-daily loss limit (3,000 and 1,500 at 5%; 5,000 and 2,500 at 3%), floored at zero, less any promotion
-fee already charged — see [entity_miner.md](entity_miner.md#pro-promotion-fee). An Instant Funded
+daily loss limit (4,000 and 2,000 at 5%; 6,666.67 and 3,333.33 at 3%), floored at zero, less any
+promotion fee already charged — see [entity_miner.md](entity_miner.md#pro-promotion-fee). An Instant Funded
 subaccount created into `SUBACCOUNT_FUNDED`, or a Hyperliquid-linked subaccount, cannot be promoted
 onto the pro track; a Hyperliquid-linked one already on it moves on.
 
@@ -1683,8 +1683,8 @@ the pro size off the pro track and let the next size-less attempt reuse that siz
   "pro_account_size": 500000.0,
   "account_size": 500000.0,
   "payout_scale": null,
-  "pro_fee_theta": 100.0,
-  "pro_fee_theta_pending": 100.0
+  "pro_fee_theta": 75.0,
+  "pro_fee_theta_pending": 75.0
 }
 ```
 
@@ -3090,7 +3090,7 @@ All USD figures are against the live `balance`, which is what the order path app
   "entity_collateral": {
     "entity_hotkey": "entity_alpha",
     "headroom_theta": 100.0,
-    "headroom_usd": 3500.0,
+    "headroom_usd": 9333.33,
     "subaccount_margin_usd": 1234.0
   },
   "timestamp": 1702345690000
@@ -3104,7 +3104,7 @@ All USD figures are against the live `balance`, which is what the order path app
 - `max_asset_class_usd`: Per-asset-class exposure cap in USD, from the account's own curve.
 - `correlation_limits`: Present for pro accounts only. Groups with no exposure are omitted — they are at full room, which a client fills from `pro.correlation_limits` in `/trade-pairs`. A pro account with no exposure at all still returns the block with an empty `groups`, so "pro with nothing open" is distinguishable from "not pro".
 - `entity_collateral.headroom_theta`: The parent entity's spare collateral (deposited minus what all its subaccounts require). **`null` means the entity's balance is unknown, not that there is no headroom** — do not render it as zero.
-- `entity_collateral.headroom_usd`: The headroom as margin this subaccount could still open: `headroom_theta` × its margin CPT (70 in `PRO_FUNDED`, else 35), divided by its payout multiplier for a standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD`: 2, or the multiplier fixed with the pro size for a subaccount created at or after the promotion rules start). `null` when `headroom_theta` is.
+- `entity_collateral.headroom_usd`: The headroom as margin this subaccount could still open: `headroom_theta` × its margin CPT (93.33 in `PRO_FUNDED`, else 46.67), divided by its payout multiplier for a standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD`: 2, or the multiplier fixed with the pro size for a subaccount created at or after the promotion rules start). `null` when `headroom_theta` is.
 
 **Example:**
 ```bash

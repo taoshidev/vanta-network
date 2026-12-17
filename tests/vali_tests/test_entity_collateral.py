@@ -219,7 +219,7 @@ class TestEntityCollateral(TestBase):
             account_size=100_000
         )
 
-        # Required delta: min(50K, max_slash)/10 theta (first order, no existing positions).
+        # Required delta: min(50K, max_slash) / 46.67 = 107.14 theta (first order, no existing positions).
         # Set 5000 theta (well above that).
         self._set_collateral_cache(entity_hotkey, 5000.0)
 
@@ -236,7 +236,7 @@ class TestEntityCollateral(TestBase):
             account_size=100_000
         )
 
-        # Required delta: min(50K, max_slash)/10 theta. Set only 10 theta → insufficient.
+        # Required delta: min(50K, max_slash) / 46.67 = 107.14 theta. Set only 10 theta → insufficient.
         self._set_collateral_cache(entity_hotkey, 10.0)
 
         allowed, reason = self.entity_collateral_client.can_open_position(
@@ -273,7 +273,7 @@ class TestEntityCollateral(TestBase):
         synthetic_1 = sa_info_1['synthetic_hotkey']
         synthetic_2 = sa_info_2['synthetic_hotkey']
 
-        # Required delta: min(1K, max_slash)/10 = 100 theta. Set 500 theta (sufficient).
+        # Required delta: min(1K, max_slash) / 46.67 = 21.43 theta. Set 500 theta (sufficient).
         self._set_collateral_cache(self.ENTITY_HOTKEY, 500.0)
 
         # First subaccount with small order should work
@@ -434,7 +434,7 @@ class TestEntityCollateral(TestBase):
         )
         self._set_collateral_cache(entity_hotkey, 5000.0)  # 5000 theta
 
-        # Slash $5,000 → decrement by 5000 / MARGIN_CPT(35) ≈ 142.857 theta
+        # Slash $5,000 → decrement by 5000 / MARGIN_CPT(46.67) ≈ 107.143 theta
         self.entity_collateral_client.slash_on_realized_loss(
             entity_hotkey, synthetic_hotkey, 5_000.0
         )
@@ -556,7 +556,7 @@ class TestEntityCollateral(TestBase):
         )
         self.assertTrue(success, message)
 
-        expected_fee = self._expected_promotion_fee(1_000_000, 100_000)  # 333.33 - 66.67 theta
+        expected_fee = self._expected_promotion_fee(1_000_000, 100_000)  # 250 - 50 theta
         subaccount = self.entity_client.get_subaccount_info_for_synthetic(synthetic_hotkey)
         self.assertAlmostEqual(subaccount["pro_fee_theta"], expected_fee)
         self.assertAlmostEqual(subaccount["pro_fee_theta_pending"], expected_fee)
@@ -570,7 +570,7 @@ class TestEntityCollateral(TestBase):
     def test_pro_promotion_is_rejected_when_the_entity_cannot_cover_the_fee(self):
         """A promotion the entity cannot pay for leaves the account on its standard size."""
         entity_hotkey, synthetic_hotkey, _ = self._register_entity_with_subaccount(account_size=100_000)
-        self._set_collateral_cache(entity_hotkey, 10.0)  # 181.6 theta owed
+        self._set_collateral_cache(entity_hotkey, 10.0)  # 200 theta owed: 1M / 4,000 - 100K / 2,000
 
         success, message = self.entity_client.apply_bucket_account_size(
             synthetic_hotkey, MinerBucket.PRO_FUNDED, 1_000_000
@@ -590,7 +590,7 @@ class TestEntityCollateral(TestBase):
 
         self.assertTrue(self.entity_client.apply_bucket_account_size(
             synthetic_hotkey, MinerBucket.PRO_FUNDED, 500_000)[0])
-        first_fee = self._expected_promotion_fee(500_000, 100_000)  # 166.67 - 66.67 theta
+        first_fee = self._expected_promotion_fee(500_000, 100_000)  # 125 - 50 theta
 
         # Back to standard, then up to a larger pro account
         self.assertTrue(self.entity_client.apply_bucket_account_size(
@@ -598,7 +598,7 @@ class TestEntityCollateral(TestBase):
         self.assertTrue(self.entity_client.apply_bucket_account_size(
             synthetic_hotkey, MinerBucket.PRO_FUNDED, 1_000_000)[0])
 
-        total_fee = self._expected_promotion_fee(1_000_000, 100_000)  # 333.33 - 66.67 theta
+        total_fee = self._expected_promotion_fee(1_000_000, 100_000)  # 250 - 50 theta
         subaccount = self.entity_client.get_subaccount_info_for_synthetic(synthetic_hotkey)
         self.assertAlmostEqual(subaccount["pro_fee_theta"], total_fee)
         self.assertAlmostEqual(subaccount["pro_fee_theta_pending"], total_fee)
@@ -793,7 +793,7 @@ class TestEntityCollateral(TestBase):
             account_size=100_000
         )
 
-        # Entity has 5000 theta. $1K order delta: min(1K, max_slash)/10 = 100 theta. 5000 > 100 → allowed.
+        # Entity has 5000 theta. $1K order delta: min(1K, max_slash) / 46.67 = 21.43 theta. 5000 > 21.43 → allowed.
         self._set_collateral_cache(entity_hotkey, 5000.0)
 
         allowed, _ = self.entity_collateral_client.can_open_position(
@@ -801,7 +801,7 @@ class TestEntityCollateral(TestBase):
         )
         self.assertTrue(allowed)
 
-        # Slash $5K → cache decremented by 5000 / MARGIN_CPT(35) ≈ 142.857 theta
+        # Slash $5K → cache decremented by 5000 / MARGIN_CPT(46.67) ≈ 107.143 theta
         self.entity_collateral_client.slash_on_realized_loss(
             entity_hotkey, synthetic_hotkey, 5_000.0
         )
@@ -1123,7 +1123,8 @@ class TestEntityCollateralBucketThresholds(unittest.TestCase):
 
 class TestMarginCpt(unittest.TestCase):
     """Theta held per USD of margin: PRO_MARGIN_CPT in PRO_FUNDED, MARGIN_CPT elsewhere, and twice the margin for
-    a standard account growing into pro (PRO_CHALLENGE_FROM_STANDARD paid at the 2x payout multiplier)."""
+    a standard account growing into pro (PRO_CHALLENGE_FROM_STANDARD paid at the 2x payout multiplier). The CPTs
+    are 140 / 3 (46.67) and 280 / 3 (93.33) USD per theta."""
 
     ENTITY = "entity"
     HOTKEY = "entity_0"
@@ -1157,11 +1158,11 @@ class TestMarginCpt(unittest.TestCase):
 
     def test_required_collateral_by_state(self):
         cases = (
-            ("standard funded", MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, None, 5_000 / 35),
-            ("pro funded", MinerBucket.PRO_FUNDED, self.PRO_SIZE, None, 25_000 / 70),
-            ("grow", MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE, None, 2 * 5_000 / 35),
+            ("standard funded", MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, None, 5_000 / (140 / 3)),
+            ("pro funded", MinerBucket.PRO_FUNDED, self.PRO_SIZE, None, 25_000 / (280 / 3)),
+            ("grow", MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE, None, 2 * 5_000 / (140 / 3)),
             ("instant funded, eligible", MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE,
-             ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER, 5_000 / 35),
+             ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER, 5_000 / (140 / 3)),
             ("pro challenge", MinerBucket.PRO_CHALLENGE_DIRECT, self.PRO_SIZE, None, 0.0),
         )
         for name, bucket, account_size, payout_scale, expected_theta in cases:
@@ -1172,9 +1173,9 @@ class TestMarginCpt(unittest.TestCase):
     def test_an_order_is_gated_on_the_bucket_margin(self):
         """Opening a position worth more than the slash ceiling adds the full margin of the subaccount's state."""
         cases = (
-            (MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, 5_000 / 35),
-            (MinerBucket.PRO_FUNDED, self.PRO_SIZE, 25_000 / 70),
-            (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE, 2 * 5_000 / 35),
+            (MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, 5_000 / (140 / 3)),
+            (MinerBucket.PRO_FUNDED, self.PRO_SIZE, 25_000 / (280 / 3)),
+            (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE, 2 * 5_000 / (140 / 3)),
         )
         for bucket, account_size, needed_theta in cases:
             with self.subTest(bucket=bucket):
@@ -1210,7 +1211,7 @@ class TestMarginCpt(unittest.TestCase):
             with self.subTest(multiplier=multiplier):
                 self._subaccount(grow, self.PRO_SIZE, payout_scale=multiplier)
                 held = self.manager.compute_entity_required_collateral(self.ENTITY)
-                self.assertAlmostEqual(held, multiplier * 5_000 / 35)
+                self.assertAlmostEqual(held, multiplier * 5_000 / (140 / 3))
 
                 self._subaccount(grow, self.PRO_SIZE, position_value=0.0, payout_scale=multiplier)
                 self.manager._collateral_cache = {self.ENTITY: held - 0.01}
@@ -1220,7 +1221,8 @@ class TestMarginCpt(unittest.TestCase):
 
                 self.manager._collateral_cache = {self.ENTITY: 1_000.0}
                 self.manager.slash_on_realized_loss(self.ENTITY, self.HOTKEY, 700.0)
-                self.assertAlmostEqual(self.manager._collateral_cache[self.ENTITY], 1_000.0 - multiplier * 700 / 35)
+                self.assertAlmostEqual(self.manager._collateral_cache[self.ENTITY],
+                                       1_000.0 - multiplier * 700 / (140 / 3))
 
                 slashed = self._pending_loss_slash(grow, self.PRO_SIZE, 10_000_000.0, multiplier)
                 self.assertAlmostEqual(slashed, held)
@@ -1241,13 +1243,13 @@ class TestMarginCpt(unittest.TestCase):
                 slashed = self._pending_loss_slash(bucket, account_size, 10_000_000.0, payout_scale)
                 self.assertAlmostEqual(slashed, held)
         self.assertAlmostEqual(self._pending_loss_slash(MinerBucket.PRO_FUNDED, self.PRO_SIZE, 10_000_000.0),
-                               357.14, places=2)
+                               267.86, places=2)
 
     def test_a_realized_loss_reserves_theta_at_the_margin_rate(self):
-        for bucket, account_size, expected_theta in ((MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, 7_000 / 35),
-                                                     (MinerBucket.PRO_FUNDED, self.PRO_SIZE, 7_000 / 70),
-                                                     (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE,
-                                                      2 * 7_000 / 35)):
+        for bucket, account_size, expected_theta in (
+                (MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, 7_000 / (140 / 3)),
+                (MinerBucket.PRO_FUNDED, self.PRO_SIZE, 7_000 / (280 / 3)),
+                (MinerBucket.PRO_CHALLENGE_FROM_STANDARD, self.PRO_SIZE, 2 * 7_000 / (140 / 3))):
             with self.subTest(bucket=bucket):
                 self._subaccount(bucket, account_size, position_value=0.0)
                 self.manager._slash_tracking = {}

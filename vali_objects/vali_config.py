@@ -976,17 +976,18 @@ class ValiConfig:
 
     # CPT schedule: USD of account size per theta. Registration CPTs are keyed by the daily loss limit
     # (intraday drawdown threshold) the subaccount registered with; Instant Funded's by its EOD
-    # high-water-mark threshold. A lower CPT costs more theta per dollar.
-    STD_REG_CPT = {0.05: 1500, 0.03: 2500}
-    INSTANT_REG_CPT = {0.05: 400, 0.08: 300}
-    PRO_REG_CPT = {0.05: 3000, 0.03: 5000}  # Charged on the pro account size
+    # high-water-mark threshold. A lower CPT costs more theta per dollar. Thirds are written as fractions,
+    # not rounded, so each pro CPT stays exactly twice the standard one.
+    STD_REG_CPT = {0.05: 2_000, 0.03: 10_000 / 3}  # 3,333.33 at 3%
+    INSTANT_REG_CPT = {0.05: 1_600 / 3, 0.08: 400}  # 533.33 at 5%
+    PRO_REG_CPT = {0.05: 4_000, 0.03: 20_000 / 3}  # Charged on the pro account size; 6,666.67 at 3%
     # Account sizes at or below this register at half the standard and Instant Funded CPT (double the theta)
     REG_CPT_HALVING_THRESHOLD = 10_000
     # Margin held for a subaccount that earns payouts: its slash ceiling (account size * the bucket's 5%
     # intraday threshold, whatever daily loss limit it chose) / CPT. PRO_FUNDED uses PRO_MARGIN_CPT. Realized
     # losses are slashed at the same rate, so the most a subaccount can be slashed is the margin it holds.
-    MARGIN_CPT = 35
-    PRO_MARGIN_CPT = 70
+    MARGIN_CPT = 140 / 3  # 46.67
+    PRO_MARGIN_CPT = 280 / 3  # 93.33
 
     @staticmethod
     def std_reg_cpt(account_size: float, intraday_drawdown_threshold: float | None = None) -> float:
