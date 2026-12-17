@@ -638,6 +638,12 @@ class ValiConfig:
     # as a funded account has reached AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE
     AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE = 0.5
     AUTO_PROMOTION_FAST_TRACK_LEVERAGED_RETURN = 0.03
+    # A standard miner's fast track instead: the lower return once its risk score as a funded account has reached
+    # STANDARD_MINER_FAST_TRACK_RISK_SCORE, the higher otherwise, paid at STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER
+    STANDARD_MINER_FAST_TRACK_RISK_SCORE = 2.0
+    STANDARD_MINER_FAST_TRACK_RISKY_RETURN = 0.03
+    STANDARD_MINER_FAST_TRACK_RETURN = 0.05
+    STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER = 1.0
     # Steady track: every condition below, sized by the highest calmar tier reached. The return is on
     # equity, unrealized PnL included
     AUTO_PROMOTION_STEADY_TRACK_MINIMUM_DAYS = 60
@@ -649,10 +655,6 @@ class ValiConfig:
     # PRO_CHALLENGE_FROM_STANDARD payout multiplier by the multiple an auto-promotion grants, fixed with the pro size
     # (any other grant gets the lowest), for standard miners and subaccounts from SUBACCOUNT_PROMOTION_RULES_START_MS on
     AUTO_PROMOTION_PAYOUT_MULTIPLIERS = {3: 1.3, 5: 1.5, 10: 2.0}
-    # An account whose risk score as a funded account reached this is paid AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER
-    # in PRO_CHALLENGE_FROM_STANDARD instead. None = off
-    AUTO_PROMOTION_RISK_SCORE_THRESHOLD = None
-    AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER = 1.0
     # Creation time (ms) from which subaccounts take AUTO_PROMOTION_PAYOUT_MULTIPLIERS and the weekly and leverage fast
     # track returns. None = off; set it after every validator runs the release that reads it, and never move it back
     SUBACCOUNT_PROMOTION_RULES_START_MS = 1794614400000  # 2026-11-14 00:00:00 UTC

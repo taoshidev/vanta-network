@@ -226,12 +226,18 @@ def _with_peak(account: MinerAccount, peak: float) -> MinerAccount:
     return account
 
 
-@pytest.mark.parametrize("make_account", [_standard_miner, _account], ids=["standard miner", "new subaccount"])
-def test_half_its_leverage_lowers_the_line_to_three_percent_in_any_week(manager, on_the_rules, make_account):
+def test_half_its_leverage_lowers_the_line_to_three_percent_in_any_week(manager, on_the_rules):
     _seed(manager)
-    assert not _holds(manager, _with_peak(make_account(), HALF - 0.0001), 1.0999, WEEK_THREE_MS)
-    assert _holds(manager, _with_peak(make_account(), HALF), 1.03 + 1e-9, WEEK_THREE_MS)
-    assert not _holds(manager, _with_peak(make_account(), 1.0), 1.0299, WEEK_THREE_MS)
+    assert not _holds(manager, _with_peak(_account(), HALF - 0.0001), 1.0999, WEEK_THREE_MS)
+    assert _holds(manager, _with_peak(_account(), HALF), 1.03 + 1e-9, WEEK_THREE_MS)
+    assert not _holds(manager, _with_peak(_account(), 1.0), 1.0299, WEEK_THREE_MS)
+
+
+def test_a_new_subaccounts_line_ignores_its_risk_score(manager, on_the_rules):
+    _seed(manager)
+    account = _account()
+    account.peak_risk_leverage = 1.0
+    assert not _holds(manager, account, 1.0999, WEEK_THREE_MS)
 
 
 @pytest.mark.parametrize("days,line", [(None, 0.10), (0, 0.03), (6.99, 0.03), (7, 0.05), (13.99, 0.05), (14, 0.10)])
@@ -265,7 +271,7 @@ def test_a_standard_miner_is_a_candidate_without_asking_the_network(manager):
     manager._entity_client.is_testnet.side_effect = RuntimeError("entity server not up yet")
     _seed(manager)
     assert manager._is_auto_promotion_candidate(HOTKEY, _standard_miner())
-    assert _holds(manager, _with_peak(_standard_miner(), HALF), 1.04, WEEK_THREE_MS)
+    assert _holds(manager, _standard_miner(), 1.05, WEEK_THREE_MS)
     manager._entity_client.is_testnet.assert_not_called()
 
 
@@ -284,9 +290,9 @@ def test_a_testnet_validator_reads_the_testnet_switch_and_asks_its_network_once(
     manager._entity_client.is_testnet.assert_called_once()
 
 
-def test_a_hold_begun_under_ten_percent_carries_on_once_the_leverage_line_applies(manager):
+def test_a_hold_begun_under_ten_percent_carries_on_once_the_leverage_line_applies(manager, on_the_rules):
     _seed(manager)
-    account = _standard_miner()
+    account = _account()
     assert _holds(manager, account, 1.10, WEEK_THREE_MS)
     assert _holds(manager, _with_peak(account, HALF), 1.04, WEEK_THREE_MS, now_ms=NOW_MS + 60_000)
     assert manager._fast_track_since_ms[HOTKEY] == NOW_MS
@@ -307,12 +313,10 @@ def test_the_dashboard_shows_a_new_subaccounts_weekly_line_and_its_first_order(m
     assert section["as_of_ms"] == NOW_MS
 
 
-@pytest.mark.parametrize("make_account", [_standard_miner, _account], ids=["standard miner", "new subaccount"])
 @pytest.mark.parametrize("peak,line", [(HALF - 0.0001, 0.10), (HALF, 0.03), (1.0, 0.03)])
-def test_the_dashboard_shows_the_leverage_line_and_the_peak_it_was_read_from(manager, on_the_rules, make_account,
-                                                                             peak, line):
+def test_the_dashboard_shows_the_leverage_line_and_the_peak_it_was_read_from(manager, on_the_rules, peak, line):
     _seed(manager)
-    _holds(manager, _with_peak(make_account(), peak), 1.0, WEEK_THREE_MS)
+    _holds(manager, _with_peak(_account(), peak), 1.0, WEEK_THREE_MS)
 
     section = manager.get_auto_promotion(HOTKEY)
     assert section["on_promotion_rules"] is True

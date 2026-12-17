@@ -1117,8 +1117,8 @@ class ChallengePeriodManager(CacheController):
         record = self._standard_account(hotkey)
         payout_scale = None
         if pro_account_size is not None:
-            tripped = record is not None and self._risk_score_tripped(hotkey, state)
-            payout_scale = (ValiConfig.AUTO_PROMOTION_RISK_PAYOUT_MULTIPLIER if tripped
+            fast_track = state.auto_promotion is not None and state.auto_promotion.path == AutoPromotion.FAST_TRACK
+            payout_scale = (ValiConfig.STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER if record is not None and fast_track
                             else ValiConfig.grow_payout_multiplier(auto_promotion_multiple))
         if record is not None:
             sizing_snapshot = {"record": record.to_dict()}
@@ -1774,15 +1774,6 @@ class ChallengePeriodManager(CacheController):
         daily loss limit."""
         return account.peak_risk_leverage / state.intraday_drawdown_threshold
 
-    def _risk_score_tripped(self, hotkey: str, state: MinerBucketState) -> bool:
-        """Whether a funded standard miner's risk score has reached AUTO_PROMOTION_RISK_SCORE_THRESHOLD at any
-        fill. Subaccounts are measured but never read here."""
-        threshold = ValiConfig.AUTO_PROMOTION_RISK_SCORE_THRESHOLD
-        if threshold is None or state.current_bucket != MinerBucket.SUBACCOUNT_FUNDED:
-            return False
-        account = self._miner_account_client.get_account(hotkey)
-        return account is not None and self._risk_score(state, account) >= threshold
-
     def _log_move_failure(self, hotkey: str, current_time_ms: int, message: str) -> None:
         """A failed move is retried every refresh but logged once a payout week."""
         week_start_ms = TimeUtil.ms_at_start_of_week(current_time_ms)
@@ -1793,7 +1784,13 @@ class ChallengePeriodManager(CacheController):
     def _fast_track_return(self, hotkey: str, account: MinerAccount, first_order_ms: int | None,
                            current_time_ms: int) -> float:
         """On the promotion rules the fast track asks less once the account has used enough of its leverage, and in the
-        first weeks from its first order as a funded account (the positions before were archived on becoming funded)."""
+        first weeks from its first order as a funded account (the positions before were archived on becoming funded).
+        A standard miner's is set by its risk score alone."""
+        if self._standard_account(hotkey, account) is not None:
+            state = self.miner_states[hotkey]
+            if self._risk_score(state, account) >= ValiConfig.STANDARD_MINER_FAST_TRACK_RISK_SCORE:
+                return ValiConfig.STANDARD_MINER_FAST_TRACK_RISKY_RETURN
+            return ValiConfig.STANDARD_MINER_FAST_TRACK_RETURN
         if self._on_promotion_rules(hotkey, account):
             if account.peak_leverage_use >= ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE:
                 return ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGED_RETURN
