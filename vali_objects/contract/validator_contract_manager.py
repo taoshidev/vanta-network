@@ -843,9 +843,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         before the tiers' start the one size the collateral covers, from it each fixed size with its deposit and
         whether the collateral covers it, and the share of every payout the miner would be paid. From the start the
         prices take off the launch discount of the coldkey that owns the hotkey in the last metagraph sync, when it
-        has one (see _promo_terms). Writes nothing and takes no lock: the opening counts the open accounts and the
-        discounted openings and prices again under its lock, so a quote that went stale is refused there rather than
-        honored. An opened hotkey gets only its drawdown tier, since the record itself is not public, and
+        has one (see _promo_terms). Writes nothing and takes no lock: the opening counts the open accounts, reads
+        which coldkeys had the discount and prices again under its lock, so a quote that went stale is refused there
+        rather than honored. An opened hotkey gets only its drawdown tier, since the record itself is not public, and
         needs_completion: true when its opening did not finish (no stage yet), which sending the opening again
         finishes."""
         if not self.running_unit_tests and not self.is_mothership:
@@ -924,7 +924,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return frozenset(record.opening_coldkey for record in records if record.promo_discount)
 
     def _cached_promo_usage(self, now_ms: int) -> frozenset:
-        """_promo_usage, counted again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap, and after every
+        """_promo_usage, read again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap, and after every
         opening."""
         generation, cached = self._opening_generation, self._promo_usage_cache
         if cached is None or cached[1] != generation or now_ms - cached[0] >= OPEN_ACCOUNTS_QUOTE_TTL_MS:

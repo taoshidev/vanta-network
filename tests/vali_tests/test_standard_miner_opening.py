@@ -1071,6 +1071,25 @@ class TestTieredOpening(TestBase):
             self.assertEqual((after["promo_discount"], after["promo_ends_ms"], after["promo_openings_left"],
                               after["promo_coldkey_used"]), (0.0, None, 0, True))
 
+    def test_a_coldkey_that_paid_in_full_before_the_promotion_gets_its_discount_in_it(self):
+        promo_pct = TIERED_PCT["medium"] * (1 - ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
+        self.mothership._owner_coldkey = Mock(return_value="coldkey_a")
+        with patch.object(ValiConfig, "STANDARD_MINER_PROMO_START_MS_TESTNET", NOW_MS):
+            # Just before the promotion, coldkey_a opens an account at the full percentage
+            with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS - 1):
+                opened, message, before = self._open(NEW, "medium", TIERED_PCT["medium"], coldkey="coldkey_a")
+            self.assertTrue(opened, message)
+            self.assertEqual((before["promo_discount"], before["opening_coldkey"]), (0.0, "coldkey_a"))
+            # That account used up no discount: in the promotion its next hotkey is quoted and opened at the discount
+            self.assertEqual(self.mothership._promo_usage(), frozenset())
+            with patch.object(TimeUtil, "now_in_millis", return_value=NOW_MS):
+                quote = self.mothership.quote_standard_miner_opening(SECOND, BOOST_II)
+                self.assertEqual((quote["promo_discount"], quote["promo_coldkey_used"]), (0.2, False))
+                opened, message, during = self._open(SECOND, "medium", promo_pct, coldkey="coldkey_a")
+            self.assertTrue(opened, message)
+            self.assertEqual(during["promo_discount"], 0.2)
+            self.assertEqual(self.mothership._promo_usage(), frozenset({"coldkey_a"}))
+
     def test_each_network_reads_its_own_promotion(self):
         with patch.object(ValiConfig, "STANDARD_MINER_PROMO_START_MS", 10), \
                 patch.object(ValiConfig, "STANDARD_MINER_PROMO_END_MS", 20), \
