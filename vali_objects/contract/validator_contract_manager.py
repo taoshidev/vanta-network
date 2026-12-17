@@ -119,7 +119,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         # OPEN_ACCOUNTS_QUOTE_TTL_MS while no opening has landed since
         self._open_account_count_cache: Optional[tuple[int, int, int]] = None
         # (counted at ms, opening generation, _promo_usage()) of the launch promotion, reused the same way
-        self._promo_usage_cache: Optional[tuple[int, int, tuple[int, frozenset]]] = None
+        self._promo_usage_cache: Optional[tuple[int, int, frozenset]] = None
         # Bumped by every opening, so a count a quote took before it, even one stored after it, is never reused
         self._opening_generation = 0
         # hotkey -> (read at ms, collateral theta), reused by quotes for QUOTE_BALANCE_TTL_MS. Only hotkeys in the
@@ -785,8 +785,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         tiers' start the size follows the collateral. From it a request opens on Boost II only, names its drawdown tier,
         one of the fixed account sizes and the collateral percentage the miner confirmed from the quote, and is refused
         if the percentage is now higher or the slot cap is reached; openings are counted and priced one at a time. The
-        coldkey is the one that signed the request, checked to own the hotkey: from the start its first account takes
-        the launch discount while discounted openings are left (see _promo_terms); without one there is no discount.
+        coldkey is the one that signed the request, checked to own the hotkey: an opening while the launch promotion
+        runs takes the discount unless that coldkey had it (see _promo_terms); without one there is no discount.
         Returns (opened, message for the miner, record dict); an opened account comes back, a missing step redone."""
         if not self.running_unit_tests and not self.is_mothership:
             return False, "Account openings are only processed by the mothership validator", None
@@ -799,10 +799,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         active = self._tiers_active(now_ms)
                         if active and None in (drawdown_tier, account_size, confirmed_collateral_pct):
                             raise OpeningRejected(UPGRADE_MESSAGE)
-                        promo_discount = (self._promo_terms(coldkey, self._promo_usage())["promo_discount"] if active
-                                          else 0.0)
-                        terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms,
-                                                    self._open_standard_account_count() if active else 0,
+                        open_accounts = self._open_standard_account_count() if active else 0
+                        promo_discount = (self._promo_terms(coldkey, self._promo_usage(), now_ms, open_accounts)
+                                          ["promo_discount"] if active else 0.0)
+                        terms = self._opening_terms(leverage_tier, drawdown_tier, now_ms, open_accounts,
                                                     promo_discount)
                         self._check_account_size(account_size, terms["account_sizes"])
                         if confirmed_collateral_pct is not None:
@@ -860,8 +860,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         now_ms = TimeUtil.now_in_millis()
         active = self._tiers_active(now_ms)
         open_accounts = self._cached_open_account_count(now_ms)
-        promo = (self._promo_terms(self._owner_coldkey(hotkey), self._cached_promo_usage(now_ms)) if active
-                 else {"promo_discount": 0.0, "promo_openings_left": None, "promo_coldkey_used": False})
+        promo = (self._promo_terms(self._owner_coldkey(hotkey), self._cached_promo_usage(now_ms), now_ms, open_accounts)
+                 if active else {"promo_discount": 0.0, "promo_ends_ms": None, "promo_openings_left": None,
+                                 "promo_coldkey_used": False})
 
         def quoted(drawdown_tier: str, percentage: float, account_size: Optional[int] = None) -> StandardMinerAccount:
             return open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value, now_ms,
@@ -916,14 +917,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             self._open_account_count_cache = cached
         return cached[2]
 
-    def _promo_usage(self) -> tuple[int, frozenset]:
-        """The launch promotion's discounted openings so far and the coldkeys that had them, from every record: a
-        closed account's and an eliminated hotkey's too, so a discount is never handed out again."""
-        discounted = [record for record in self._miner_account_client.get_standard_accounts().values()
-                      if record.promo_discount]
-        return len(discounted), frozenset(record.opening_coldkey for record in discounted)
+    def _promo_usage(self) -> frozenset:
+        """The coldkeys that had the launch discount, from every record: a closed account's and an eliminated hotkey's
+        too, so a coldkey never has it twice."""
+        records = self._miner_account_client.get_standard_accounts().values()
+        return frozenset(record.opening_coldkey for record in records if record.promo_discount)
 
-    def _cached_promo_usage(self, now_ms: int) -> tuple[int, frozenset]:
+    def _cached_promo_usage(self, now_ms: int) -> frozenset:
         """_promo_usage, counted again at most every OPEN_ACCOUNTS_QUOTE_TTL_MS so quotes stay cheap, and after every
         opening."""
         generation, cached = self._opening_generation, self._promo_usage_cache
@@ -932,18 +932,24 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             self._promo_usage_cache = cached
         return cached[2]
 
-    @staticmethod
-    def _promo_terms(coldkey: Optional[str], usage: tuple[int, frozenset]) -> dict:
-        """The launch promotion for an opening by this coldkey, given _promo_usage: the share it takes off the
-        collateral percentage (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT for the coldkey's first account while
-        discounted openings are left, else 0), the discounted openings left, and whether the coldkey had its
-        discount. An unknown coldkey gets none."""
-        used, coldkeys = usage
-        left = max(0, ValiConfig.STANDARD_MINER_PROMO_OPENINGS - used)
+    def _promo_terms(self, coldkey: Optional[str], coldkeys: frozenset, now_ms: int, open_accounts: int) -> dict:
+        """The launch promotion for an opening by this coldkey at now_ms, given the coldkeys that had their discount
+        (_promo_usage) and the open accounts: the share it takes off the collateral percentage
+        (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT while the promotion runs, unless the coldkey had it, else 0), when
+        the promotion ends (None while none runs), the openings it can still discount (every free account slot while
+        it runs, else 0; vanta-cli before 3.4.1 shows this count) and whether the coldkey had its discount. An unknown
+        coldkey gets none."""
+        ends_ms = self._promo_end_ms(now_ms)
         coldkey_used = coldkey is not None and coldkey in coldkeys
-        eligible = coldkey is not None and left > 0 and not coldkey_used
-        discount = ValiConfig.STANDARD_MINER_PROMO_DISCOUNT if eligible else 0.0
-        return {"promo_discount": discount, "promo_openings_left": left, "promo_coldkey_used": coldkey_used}
+        eligible = ends_ms is not None and coldkey is not None and not coldkey_used
+        openings_left = max(0, ValiConfig.STANDARD_MINER_SLOT_CAP - open_accounts) if ends_ms is not None else 0
+        return {"promo_discount": ValiConfig.STANDARD_MINER_PROMO_DISCOUNT if eligible else 0.0,
+                "promo_ends_ms": ends_ms, "promo_openings_left": openings_left, "promo_coldkey_used": coldkey_used}
+
+    def _promo_end_ms(self, now_ms: int) -> Optional[int]:
+        """When the launch promotion running at now_ms ends, or None when none runs then."""
+        start, end = ValiConfig.standard_miner_promo_window_ms(self.is_testnet)
+        return end if start is not None and end is not None and start <= now_ms < end else None
 
     def _owner_coldkey(self, hotkey: str) -> Optional[str]:
         """The coldkey that owns the hotkey in the last metagraph sync, or None."""

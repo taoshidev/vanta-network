@@ -747,11 +747,16 @@ class ValiConfig:
     # From the start, once this many standard accounts are open (record not closed, hotkey not eliminated, those opened
     # before the start included), a new opening is refused until one closes
     STANDARD_MINER_SLOT_CAP = 2_300
-    # From the start, a launch promotion takes this share off the collateral percentage of the first
-    # STANDARD_MINER_PROMO_OPENINGS discounted openings, one per coldkey. A discounted account keeps its place however
-    # it ends, and a coldkey's later accounts open at the full percentage without taking one.
+    # A launch promotion takes this share off the collateral percentage of an opening processed from
+    # STANDARD_MINER_PROMO_START_MS up to (not including) STANDARD_MINER_PROMO_END_MS, once per coldkey: a coldkey that
+    # had the discount, on an account since closed or eliminated too, opens its later accounts at the full percentage.
+    # It applies only once the drawdown tiers have started; None for either time = no promotion. Only the mothership
+    # reads the times, so a new end takes effect once the mothership runs it.
     STANDARD_MINER_PROMO_DISCOUNT = 0.2
-    STANDARD_MINER_PROMO_OPENINGS = 200
+    STANDARD_MINER_PROMO_START_MS = 1797552000000  # 2026-12-18 00:00:00 UTC
+    STANDARD_MINER_PROMO_END_MS = 1798156800000  # 2026-12-25 00:00:00 UTC
+    STANDARD_MINER_PROMO_START_MS_TESTNET = 1797465600000  # 2026-12-17 00:00:00 UTC, a day ahead of mainnet for testing
+    STANDARD_MINER_PROMO_END_MS_TESTNET = 1798156800000  # 2026-12-25 00:00:00 UTC
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.
@@ -773,6 +778,13 @@ class ValiConfig:
         if is_testnet:
             return ValiConfig.STANDARD_MINER_TIERS_START_MS_TESTNET
         return ValiConfig.STANDARD_MINER_TIERS_START_MS
+
+    @staticmethod
+    def standard_miner_promo_window_ms(is_testnet: bool = False) -> tuple[int | None, int | None]:
+        """This network's launch promotion as (start, end) in ms; there is none while either is None."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_PROMO_START_MS_TESTNET, ValiConfig.STANDARD_MINER_PROMO_END_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_PROMO_START_MS, ValiConfig.STANDARD_MINER_PROMO_END_MS
 
     # From this time (ms; the cutoff block's moment) a miner on the existing rules keeps the size in force when first
     # seen trading, and withdrawing the theta behind it closes the account. None = no new locks (written ones stay).
