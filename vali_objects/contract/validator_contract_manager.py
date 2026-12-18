@@ -61,6 +61,10 @@ OPEN_ACCOUNTS_QUOTE_TTL_MS = 10_000
 QUOTE_BALANCE_TTL_MS = 10_000
 
 
+class NotInMetagraph(OpeningRejected):
+    """The hotkey is not in the last metagraph sync (not registered yet, or registered moments ago)."""
+
+
 class CollateralBusyError(RuntimeError):
     """Another collateral transaction held the signing lock for too long; nothing was sent to the chain."""
 
@@ -138,9 +142,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         # own, one read at a time, never the collateral signing connection or its lock
         self._burn_read_lock = threading.Lock()
         self._burn_substrate = None
-        self._burn_substrate_url: Optional[str] = None
-        # Chain reads that keep failing (collateral balances, miners' burns): kind -> (failing since ms, alerted ms)
+        self._burn_evm = None
+        # Chain reads that keep failing (collateral balances, miners' burns): kind -> [failing since ms, alerted ms,
+        # last failure ms, failures], under _chain_read_lock
         self._chain_read_failures: Dict[str, list] = {}
+        self._chain_read_lock = threading.Lock()
 
         # Create RPC clients (forward compatibility - no parameter passing)
         self._position_client = PositionManagerClient(
@@ -914,11 +920,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             # A burn the mothership sent may be pending unseen: the hotkey could open twice, or past the slot cap
             raise OpeningRejected("Openings on a burn are paused while this validator's record of pending burns is "
                                   "being repaired; send the request again later (your burn stays this hotkey's)")
+        # Fails closed: without a configured netuid, the network's own (a burn on another subnet's cheap alpha never
+        # counts)
         own_netuid = getattr(self.config, "netuid", None)
-        own_netuid = own_netuid if isinstance(own_netuid, int) and not isinstance(own_netuid, bool) else None
-        if isinstance(netuid, bool) or not isinstance(netuid, int) or (own_netuid is not None and netuid != own_netuid):
-            raise OpeningRejected(f"An opening on a burn must sign the subnet it is for (netuid "
-                                  f"{own_netuid if own_netuid is not None else '?'})")
+        if not isinstance(own_netuid, int) or isinstance(own_netuid, bool):
+            own_netuid = 116 if self.is_testnet else 8
+        if isinstance(netuid, bool) or not isinstance(netuid, int) or netuid != own_netuid:
+            raise OpeningRejected(f"An opening on a burn must sign the subnet it is for (netuid {own_netuid})")
 
         def hashes(values) -> list:
             found = []
@@ -946,19 +954,20 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if not self._burn_read_lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
             raise OpeningRejected("Other burns are being read; send the request again in a minute (nothing more is "
                                   "burned)")
+        endpoint = ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS[bool(self.is_testnet)][0]
         try:
             burned_rao = miner_burn.read_burns(hotkey, netuid, self._burn_web3() if tx_hashes else None,
                                                self._burn_reader(), tx_hashes=tx_hashes, extrinsics=extrinsics,
                                                min_block=ValiConfig.standard_miner_cutoff_block(self.is_testnet))
-            self._note_chain_read("burn", True)
+            self._note_chain_read("miners' burns", True)
         except miner_burn.BurnRejected as e:
             if e.__cause__ is not None:  # a node error: reconnect on the next read
                 self._burn_substrate = None
-                self._note_chain_read("burn", False, e.__cause__)
+                self._note_chain_read("miners' burns", False, e.__cause__, endpoint)
             raise OpeningRejected(str(e)) from e
         except Exception as e:  # the connection itself failed
             self._burn_substrate = None
-            self._note_chain_read("burn", False, e)
+            self._note_chain_read("miners' burns", False, e, endpoint)
             logger.warning(f"The burns of {hotkey} could not be read: {e}")
             raise OpeningRejected("The burns could not be read from the chain; send the request again shortly "
                                   "(nothing more is burned)") from e
@@ -968,40 +977,50 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                                       "burn_extrinsics": tuple(f"{block}:{extrinsic}"
                                                                for extrinsic, block in extrinsics) or None}
 
-    # A kind of chain read failing this long without a success is alerted, at most every CHAIN_READ_ALERT_EVERY_MS
+    # A kind of chain read failing this long without a success, at least CHAIN_READ_ALERT_MIN_FAILURES times, is
+    # alerted, at most every CHAIN_READ_ALERT_EVERY_MS; failures further apart than CHAIN_READ_STREAK_GAP_MS start a
+    # new count
     CHAIN_READ_ALERT_AFTER_MS = 5 * 60 * 1000
+    CHAIN_READ_ALERT_MIN_FAILURES = 3
+    CHAIN_READ_STREAK_GAP_MS = 30 * 60 * 1000
     CHAIN_READ_ALERT_EVERY_MS = 60 * 60 * 1000
 
-    def _note_chain_read(self, kind: str, ok: bool, error: Optional[BaseException] = None) -> None:
+    def _note_chain_read(self, kind: str, ok: bool, error: Optional[BaseException] = None,
+                         endpoint: Optional[str] = None) -> None:
         """Track one kind of chain read (collateral balances, miners' burns): a success clears it; failures with no
-        success for CHAIN_READ_ALERT_AFTER_MS alert Slack, so a node down for hours does not go unnoticed."""
-        failures = getattr(self, "_chain_read_failures", None)
-        if failures is None:
-            failures = self._chain_read_failures = {}
-        if ok:
-            if failures.pop(kind, None) is not None:
-                logger.info(f"Chain reads of {kind} work again")
-            return
-        now_ms = TimeUtil.now_in_millis()
-        state = failures.setdefault(kind, [now_ms, None])
-        if now_ms - state[0] >= self.CHAIN_READ_ALERT_AFTER_MS and (
-                state[1] is None or now_ms - state[1] >= self.CHAIN_READ_ALERT_EVERY_MS):
+        success for CHAIN_READ_ALERT_AFTER_MS (CHAIN_READ_ALERT_MIN_FAILURES of them at least) alert Slack, so a node
+        down for hours does not go unnoticed, while two stray failures are not an outage."""
+        with self._chain_read_lock:
+            if ok:
+                if self._chain_read_failures.pop(kind, None) is not None:
+                    logger.info(f"Chain reads of {kind} work again")
+                return
+            now_ms = TimeUtil.now_in_millis()
+            state = self._chain_read_failures.get(kind)
+            if state is None or now_ms - state[2] > self.CHAIN_READ_STREAK_GAP_MS:
+                state = self._chain_read_failures[kind] = [now_ms, None, now_ms, 0]
+            state[2], state[3] = now_ms, state[3] + 1
+            if (now_ms - state[0] < self.CHAIN_READ_ALERT_AFTER_MS or state[3] < self.CHAIN_READ_ALERT_MIN_FAILURES
+                    or (state[1] is not None and now_ms - state[1] < self.CHAIN_READ_ALERT_EVERY_MS)):
+                return
             state[1] = now_ms
-            endpoint = getattr(getattr(self, "collateral_manager", None), "subtensor_endpoint", None)
-            self._alert(f"Chain reads of {kind} have failed for {(now_ms - state[0]) // 60_000} minutes on {endpoint} "
-                        f"({error}): openings and collateral requests that read the chain are refused until it "
-                        f"recovers. Check the node, or start the validator with --collateral.chain_endpoint")
+            minutes = (now_ms - state[0]) // 60_000
+        self._alert(f"Chain reads of {kind} have failed for {minutes} minutes on {endpoint} ({error}); the requests "
+                    f"that need them are refused (with a request to retry) until it recovers")
 
     def _burn_web3(self):
-        return miner_burn.connect_web3(self.collateral_manager.evm_endpoint)
+        """The EVM endpoint burns are read on (STANDARD_MINER_BURN_READ_ENDPOINTS). Caller holds _burn_read_lock."""
+        if self._burn_evm is None:
+            self._burn_evm = miner_burn.connect_web3(
+                ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS[bool(self.is_testnet)][1])
+        return self._burn_evm
 
     def _burn_reader(self):
-        """The substrate connection burns are read on: the collateral endpoint in use (the node or the public one), on
-        a websocket of its own. Caller holds _burn_read_lock."""
-        url = self.collateral_manager.subtensor_endpoint
-        if self._burn_substrate is None or self._burn_substrate_url != url:
-            self._burn_substrate = miner_burn.connect_substrate(url)
-            self._burn_substrate_url = url
+        """The substrate connection burns are read on (STANDARD_MINER_BURN_READ_ENDPOINTS, nodes that keep old state),
+        a websocket of its own, never the collateral signing connection. Caller holds _burn_read_lock."""
+        if self._burn_substrate is None:
+            self._burn_substrate = miner_burn.connect_substrate(
+                ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS[bool(self.is_testnet)][0])
         return self._burn_substrate
 
     def _complete_opening(self, hotkey: str, record: StandardMinerAccount,
@@ -1417,7 +1436,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return None
 
 
-    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> dict:
+    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int, for_burn: bool = False,
+                                     coldkey: Optional[str] = None) -> dict:
         """Mothership only: what opening the hotkey's account would give now, by drawdown tier, from its collateral:
         before the tiers' start the one size the collateral covers, from it each fixed size with its deposit and
         whether the collateral covers it, and the share of every payout the miner would be paid. From the start the
@@ -1426,18 +1446,29 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         which coldkeys had the discount and prices again under its lock, so a quote that went stale is refused there
         rather than honored. burns_collateral: whether an opening now burns the collateral it locks (from the burn start on), which
         the request must consent to; miner_burn_accepted: whether the miner may instead burn a size's burn_theta itself
-        from its EVM wallet and send the transactions with the opening (open_standard_miner_account). An opened hotkey
-        gets only its drawdown tier, since the record itself is not public, and needs_completion: true when its opening
-        did not finish (no stage yet), which sending the opening again finishes."""
+        and send the burns with the opening (open_standard_miner_account). An opened hotkey gets only its drawdown
+        tier, since the record itself is not public, and needs_completion: true when its opening did not finish (no
+        stage yet), which sending the opening again finishes.
+
+        for_burn (a terminal or permissionless entity miner sizing a burn; vanta-cli never sends it, so its quote is
+        unchanged): under the burn rules the quote goes on when the deposit balance cannot be read, and for a hotkey not
+        in the metagraph yet (registered with the burn, in one batch) it is given as for a new hotkey
+        (registered: false), with the launch discount of coldkey, the coldkey that will own it and sign the opening."""
         if not self.running_unit_tests and not self.is_mothership:
             return {"error": "Opening quotes are only given by the mothership validator"}
         now_ms = TimeUtil.now_in_millis()
         burns = self._burns_at_opening(now_ms)
+        for_burn = bool(for_burn and burns)
+        registered = True
         try:
-            # Under the burn rules a miner may burn instead of depositing, so an unreadable balance does not stop the
-            # quote: the sizes say the deposit could not be read, and burn_theta is still given
+            # Sizing a burn needs no deposit: an unreadable balance does not stop the quote (the sizes say the deposit
+            # could not be read), and burn_theta is still given
             existing, collateral_theta, price_usd = self._opening_inputs(hotkey, for_quote=True,
-                                                                         allow_unread_balance=burns)
+                                                                         allow_unread_balance=for_burn)
+        except NotInMetagraph as e:
+            if not for_burn:
+                return {"can_open": False, "reason": str(e)}
+            registered, existing, collateral_theta, price_usd = False, None, None, self._theta_price(hotkey)
         except OpeningRejected as e:
             return {"can_open": False, "reason": str(e)}
         if existing is not None:
@@ -1445,9 +1476,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     "needs_completion": not self._challenge_period_client.has_miner(hotkey)}
         active = self._tiers_active(now_ms)
         open_accounts = self._cached_open_account_count(now_ms)
-        promo = (self._promo_terms(self._owner_coldkey(hotkey), self._cached_promo_usage(now_ms), now_ms, open_accounts)
-                 if active else {"promo_discount": 0.0, "promo_ends_ms": None, "promo_openings_left": None,
-                                 "promo_coldkey_used": False})
+        owner = self._owner_coldkey(hotkey) if registered else coldkey
+        promo = (self._promo_terms(owner, self._cached_promo_usage(now_ms), now_ms, open_accounts) if active
+                 else {"promo_discount": 0.0, "promo_ends_ms": None, "promo_openings_left": None,
+                           "promo_coldkey_used": False})
 
         def quoted(drawdown_tier: str, percentage: float, account_size: Optional[int] = None) -> StandardMinerAccount:
             return open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value, now_ms,
@@ -1459,6 +1491,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             size = {"account_size": account_size, "deposit_usd": round(account_size * percentage, 2),
                     "locked_theta": None, "can_open": False, "reason": None,
                     "burn_theta": account_size * percentage / price_usd if price_usd else None}
+            if not registered:
+                size["reason"] = ("This hotkey is not in the metagraph yet: burn burn_theta with its registration, "
+                                  "then open on the burn")
+                return size
             if collateral_theta is None:
                 size["reason"] = ("The collateral balance could not be read; try again shortly, or open on a burn "
                                   "(burn_theta)")
@@ -1497,7 +1533,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return {"can_open": any(tier["can_open"] for tier in tiers.values()), "rules_active": active,
                 "burns_collateral": burns,
                 # Under the burn rules the miner may instead burn a size's burn_theta itself and open with the burn
-                "miner_burn_accepted": burns,
+                "miner_burn_accepted": burns, "registered": registered,
                 "theta_price_usd": price_usd, "collateral_theta": collateral_theta, "open_accounts": open_accounts,
                 "slot_cap": ValiConfig.STANDARD_MINER_SLOT_CAP,
                 "over_cap": active and open_accounts >= ValiConfig.STANDARD_MINER_SLOT_CAP,
@@ -1649,7 +1685,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         hotkey that is not eliminated, a validator, an entity or trading on the existing rules opens."""
         after_cutoff = self._metagraph_client.is_registered_after_cutoff(hotkey)
         if after_cutoff is None:
-            raise OpeningRejected("This hotkey is not in the last metagraph sync; try again shortly")
+            raise NotInMetagraph("This hotkey is not in the last metagraph sync; try again shortly")
         if after_cutoff is False:
             raise OpeningRejected("Only a hotkey registered after the cutoff block opens an account this way; this "
                                   "one trades under the existing rules")
@@ -1703,13 +1739,16 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             collateral_theta = self.get_miner_collateral_balance(hotkey)
         if collateral_theta is None and not allow_unread_balance:
             raise OpeningRejected("The collateral balance could not be read; try again shortly")
+        return None, collateral_theta, self._theta_price(hotkey)
+
+    def _theta_price(self, hotkey: str) -> float:
+        """The theta price in USD an opening is priced at, 0.0 when unavailable (which refuses it)."""
         from vali_objects.scoring.debt_based_scoring import DebtBasedScoring
         try:
-            price_usd = DebtBasedScoring._convert_alpha_to_usd(1.0, self._metagraph_client)
+            return DebtBasedScoring._convert_alpha_to_usd(1.0, self._metagraph_client)
         except Exception as e:
             logger.warning(f"Theta price unavailable for the opening of {hotkey}: {e}")
-            price_usd = 0.0
-        return None, collateral_theta, price_usd
+            return 0.0
 
     def _standard_miner_opening(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
                                 confirmed_collateral_pct: Optional[float] = None, account_size: Optional[int] = None,
@@ -2354,7 +2393,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 if type(e) is ValueError or self.running_unit_tests or attempt >= max_retries - 1:
                     logger.error(f"Failed to get collateral balance for {miner_address}: {e}")
                     if type(e) is not ValueError:
-                        self._note_chain_read("collateral balances", False, e)
+                        self._note_chain_read("collateral balances", False, e,
+                                              getattr(self.collateral_manager, "subtensor_endpoint", None))
                     return None
                 wait_time = 2 ** attempt  # Exponential backoff: 1s, 2s, 4s
                 logger.warning(
@@ -2500,10 +2540,14 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             coldkey_owner = future.result(timeout=self.OWNERSHIP_QUERY_TIMEOUT_S)
             is_owner = coldkey_owner == coldkey_ss58
 
-            # Cache the result (definitive answers only — both True and False)
+            # Only ownership is cached for good. A hotkey not owned yet may be registered a moment later (an opening
+            # posted while its registration lands), so "no" is held only for the failure cooldown, then asked again
             with self._coldkey_hotkey_cache_lock:
-                self._coldkey_hotkey_cache[cache_key] = is_owner
-                self._ownership_failure_ts.pop(cache_key, None)
+                if is_owner:
+                    self._coldkey_hotkey_cache[cache_key] = True
+                    self._ownership_failure_ts.pop(cache_key, None)
+                else:
+                    self._ownership_failure_ts[cache_key] = time.time()
 
             logger.info(f"Verified ownership via subtensor for {coldkey_ss58} and {hotkey_ss58}")
             return is_owner

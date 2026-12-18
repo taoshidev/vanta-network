@@ -430,10 +430,17 @@ class TestBoundedOwnershipQuery(TestBase):
         self.assertTrue(m.verify_coldkey_owns_hotkey("5Owner", "5HK"))
         self.assertEqual(seen, {"name": "Owner", "params": ["5HK"], "block": None})
 
-    def test_definitive_negative_is_cached(self):
-        m = self._make_manager(lambda *a, **k: "5SomeoneElse")
+    def test_a_negative_is_held_for_the_cooldown_only(self):
+        # The hotkey may be registered a moment later (an opening posted while its registration lands)
+        owner = ["5SomeoneElse"]
+        m = self._make_manager(lambda *a, **k: owner[0])
         self.assertFalse(m.verify_coldkey_owns_hotkey("5CK", "5HK"))
-        self.assertEqual(m._coldkey_hotkey_cache[("5CK", "5HK")], False)
+        self.assertNotIn(("5CK", "5HK"), m._coldkey_hotkey_cache)
+        owner[0] = "5CK"
+        self.assertFalse(m.verify_coldkey_owns_hotkey("5CK", "5HK"))  # within the cooldown, not asked again
+        m._ownership_failure_ts[("5CK", "5HK")] -= m.OWNERSHIP_FAILURE_COOLDOWN_S
+        self.assertTrue(m.verify_coldkey_owns_hotkey("5CK", "5HK"))
+        self.assertTrue(m._coldkey_hotkey_cache[("5CK", "5HK")])
 
 
 class TestSlashBurnProportion(TestBase):

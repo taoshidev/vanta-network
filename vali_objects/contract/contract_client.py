@@ -127,9 +127,10 @@ class ContractClient(RPCClientBase):
                                       burn_extrinsics, burn_blocks),
                                 retry=False, timeout_s=ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
 
-    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
+    def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int, for_burn: bool = False,
+                                     coldkey: Optional[str] = None) -> Dict[str, Any]:
         """What opening a standard miner's account would give now, by drawdown tier. Read only."""
-        return self._server.quote_standard_miner_opening_rpc(hotkey, leverage_tier)
+        return self._server.quote_standard_miner_opening_rpc(hotkey, leverage_tier, for_burn, coldkey)
 
     def has_pending_burn(self, hotkey: str) -> bool:
         """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""
