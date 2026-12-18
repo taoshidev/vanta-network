@@ -75,20 +75,12 @@ class PositionLockServer(RPCServerBase):
         self._next_owner_token = 0
         self._lock_lease_ms = ValiConfig.POSITION_LOCK_LEASE_MS
 
-        # Initialize base class
-        # daemon_interval_s: 60s (slow interval since daemon does nothing)
-        # hang_timeout_s: Dynamically set to 2x interval to prevent false alarms
-        daemon_interval_s = 60.0
-        hang_timeout_s = daemon_interval_s * 2.0  # 120s (2x interval)
-
         super().__init__(
             service_name=ValiConfig.RPC_POSITIONLOCK_SERVICE_NAME,
             port=ValiConfig.RPC_POSITIONLOCK_PORT,
             slack_notifier=slack_notifier,
             start_server=start_server,
             start_daemon=start_daemon,
-            daemon_interval_s=daemon_interval_s,
-            hang_timeout_s=hang_timeout_s
         )
 
         logger.info("PositionLockServer initialized")

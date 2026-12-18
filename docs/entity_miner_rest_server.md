@@ -361,13 +361,14 @@ exist (`MinerBucket.promotion_target`):
   "pro_account_size": 500000,
   "account_size": 500000,
   "payout_scale": null,
-  "pro_fee_theta": 100.0,
-  "pro_fee_theta_pending": 100.0
+  "pro_fee_theta": 75.0,
+  "pro_fee_theta_pending": 75.0
 }
 ```
 
-(`100` is `ValiConfig.promotion_fee_theta(500_000, 100_000)` at a 5% daily loss limit:
-`500,000 / 3,000 − 100,000 / 1,500`. At a 3% daily loss limit it is `500,000 / 5,000 − 100,000 / 2,500 = 60`.
+(`75` is `ValiConfig.promotion_fee_theta(500_000, 100_000)` at a 5% daily loss limit:
+`500,000 / 4,000 − 100,000 / 2,000`. At a 3% daily loss limit it is
+`500,000 / 6,666.67 − 100,000 / 3,333.33 = 45`.
 See [entity_miner.md](entity_miner.md#pro-promotion-fee).)
 
 - `payout_scale`: The `PRO_CHALLENGE_FROM_STANDARD` payout multiplier fixed on the subaccount, `null` for the

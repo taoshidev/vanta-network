@@ -191,7 +191,7 @@ Basic liveness check for the REST server process itself. Does not check any down
 
 `GET /api/health/rpc`
 
-Fan-out liveness check across every RPC service the validator depends on (position manager, debt ledger, perf ledger, challenge period, elimination, entity, metagraph, weight calculator, etc.). Each service is checked concurrently with a single short-retry connect attempt, so one down or wedged service can't stall the rest of the check.
+Fan-out liveness + daemon-staleness check across every RPC service the validator depends on (position manager, debt ledger, perf ledger, challenge period, elimination, entity, metagraph, weight calculator, etc.). Each service is checked concurrently with a single short-retry connect attempt, so one down or wedged service can't stall the rest of the check.
 
 **Authentication:** None required. Public endpoint.
 
@@ -201,21 +201,24 @@ Fan-out liveness check across every RPC service the validator depends on (positi
   "status": "healthy",
   "timestamp_ms": 1234567890123,
   "services": {
-    "position_manager": {"status": "ok", "detail": {"...": "..."}},
-    "metagraph": {"status": "unreachable", "error": "Connection refused"}
+    "position_manager": {"rpc_health": "ok", "daemon_health": "ok", "detail": {"...": "..."}},
+    "miner_account": {"rpc_health": "ok", "daemon_health": "stale", "detail": {"...": "..."}},
+    "position_lock": {"rpc_health": "ok", "daemon_health": null, "detail": {"...": "..."}},
+    "metagraph": {"rpc_health": "unreachable", "daemon_health": null, "error": "Connection refused"}
   }
 }
 ```
 
 **Response Fields:**
-- `status`: `"healthy"` if every service reports `"ok"`, otherwise `"degraded"`
-- `services.<name>.status`: `"ok"` or `"unreachable"` per service
-- `services.<name>.detail`: Service-specific health payload (only present when `status` is `"ok"`)
-- `services.<name>.error`: Exception message (only present when `status` is `"unreachable"`)
+- `status`: `"healthy"` if every service's `rpc_health` is `"ok"` and `daemon_health` is `"ok"` or `null`, otherwise `"degraded"`
+- `services.<name>.rpc_health`: `"ok"` or `"unreachable"` — whether the service answered at all
+- `services.<name>.daemon_health`: `"ok"` or `"stale"` when the service's daemon is running and tracked; `"not_started"` if the service has a real daemon loop (`daemon_interval_s != 0`) that isn't running — this also means its watchdog never started, so a hang here produces no Slack alert on its own; `null` if `rpc_health` is `"unreachable"` or the service has no daemon loop by design (`daemon_interval_s == 0`)
+- `services.<name>.detail`: Service-specific health payload (only present when `rpc_health` is `"ok"`)
+- `services.<name>.error`: Exception message (only present when `rpc_health` is `"unreachable"`)
 
 **Status Codes:**
 - `200` — all services healthy
-- `503` — one or more services unreachable
+- `503` — one or more services unreachable or stale
 
 ### All Miners Positions 
 
@@ -1015,7 +1018,7 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `signature` (string): The coldkey's signature, hex, over the sorted JSON of `action` (`"account_open"`, signed but not sent), `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` and, when sent, `drawdown_tier`, `account_size` and `confirmed_collateral_pct`. A request carrying none of those three may be signed without the `action` (vanta-cli before 3.4.0); one carrying any of them must include it
 - `version` (string): The vanta-cli version
 
-From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; the first 200 discounted openings, one per `miner_coldkey`, lock 20% less (`promo_discount` in the record), and a coldkey's later accounts lock the full percentage without using one up. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
+From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; an opening from 2026-12-18 00:00 UTC until 2026-12-25 00:00 UTC locks 20% less (`promo_discount` in the record), once per `miner_coldkey` (one discounted from 2026-12-12 counts), and a coldkey's later accounts lock the full percentage. Openings are refused while 2,300 standard accounts are open, and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
 A request that fails validation is answered with `{"error": "..."}`: 400 for a missing field, an invalid `leverage_tier`, `drawdown_tier`, `account_size` or `confirmed_collateral_pct`, a malformed key, signature or timestamp, or an outdated `version`; 401 for a bad signature, a reused nonce or a timestamp outside the accepted window; 403 when the coldkey does not own the hotkey; 503 when collateral operations are unavailable; 500 for an unexpected error. A rejection of the opening itself is a 400 with `successfully_processed: false` and the reason in `error_message`: the request reached a validator other than the mothership; the hotkey is not in the last metagraph sync (retry shortly); it registered before the cutoff block, so it trades under the existing rules (while the cutoff is unset, every hotkey); it already trades under the existing rules; it is eliminated, a validator or an entity; its collateral could not be read or none is posted; the collateral does not cover the chosen size (before 2026-12-12 00:00 UTC, an account of $5,000); there is no theta price; its miner has closed the account; from 2026-12-12 00:00 UTC, `drawdown_tier`, `account_size` or `confirmed_collateral_pct` is missing (an older vanta-cli), the leverage tier is not 3, the size is not one of the three, or all 2,300 standard account slots are taken; before it, a drawdown tier other than standard or an account size was requested; or the collateral percentage is above `confirmed_collateral_pct` (the price rose since the quote: request a new one). Sending the request again for an open account returns that account, whatever terms it carries; if the opening did not finish (the quote's `needs_completion`), it also finishes it. A 503 with `successfully_processed: false` means a validator service did not answer; resend the request.
 
@@ -1037,6 +1040,7 @@ This shows what opening the hotkey's account would give now, for each drawdown t
   "over_cap": false,
   "miner_share": 0.8,
   "promo_discount": 0.0,
+  "promo_ends_ms": null,
   "promo_openings_left": 0,
   "promo_coldkey_used": false,
   "tiers": {
@@ -1055,10 +1059,10 @@ This shows what opening the hotkey's account would give now, for each drawdown t
 
 `daily_loss_limit` and `drawdown_limit` (from the starting balance) hold until the pro challenge; `grow_daily_loss_limit` and `grow_eod_drawdown_limit` (from the EOD high-water mark) are the pro challenge's, the same for every tier. Each entry of `sizes` is an account size the miner can choose, its deposit in dollars, the theta it locks now, and whether the collateral covers it (else its `reason`). A tier opens if any size does; one that cannot has `can_open: false` and the smallest size's `reason`. The top-level `can_open` is whether any tier can open, and `miner_share` is the share of every payout the account's miner would be paid.
 
-`promo_discount` is the share the launch promotion takes off this opening's collateral percentage: 0.2 while any of the 200 discounted openings are left and the coldkey that owns the hotkey (in the last metagraph sync) has not had its discount, else 0. Every `collateral_pct` and `deposit_usd` already has it taken off. `promo_openings_left` is how many discounted openings are left, and `promo_coldkey_used` whether that coldkey has had its discount. The opening counts again when it is processed: a discount used up in between makes the quoted percentage too low, and the opening is refused until the miner confirms the new one.
+`promo_discount` is the share the launch promotion takes off this opening's collateral percentage: 0.2 while the promotion runs (from 2026-12-18 00:00 UTC until 2026-12-25 00:00 UTC) and the coldkey that owns the hotkey (in the last metagraph sync) has not had its discount, else 0. Every `collateral_pct` and `deposit_usd` already has it taken off. `promo_ends_ms` is when the running promotion ends (ms), `null` while none runs. `promo_openings_left` is the free account slots while it runs, each one an opening it can still discount, else 0; vanta-cli before 3.4.1 shows it as the discounted openings left. `promo_coldkey_used` is whether that coldkey has had its discount. The opening is priced again when it is processed: a discount used up or a promotion ended in between makes the quoted percentage too low, and the opening is refused until the miner confirms the new one.
 
 The other answers:
-- Before 2026-12-12 00:00 UTC, `rules_active` is false, `miner_share` is 1, `promo_discount` is 0, `promo_openings_left` is `null`, and only `standard` is quoted, at the leverage tier's percentage, with the `account_size` the collateral covers and its `locked_theta` in place of `sizes`.
+- Before 2026-12-12 00:00 UTC, `rules_active` is false, `miner_share` is 1, `promo_discount` is 0, `promo_ends_ms` and `promo_openings_left` are `null`, and only `standard` is quoted, at the leverage tier's percentage, with the `account_size` the collateral covers and its `locked_theta` in place of `sizes`.
 - While 2,300 standard accounts are open, `over_cap` is true and every tier has `can_open: false` and that reason.
 - From 2026-12-12 00:00 UTC, a `leverage_tier` other than 3 gets every tier refused with that reason.
 - A hotkey that cannot open at all gets `{"can_open": false, "reason": "..."}`.
@@ -1481,7 +1485,7 @@ Create a new trading subaccount under an entity. The subaccount receives a uniqu
 
 Instant Funded subaccounts are always paid at a payout scale of `1.0` (`ValiConfig.GROW_DIRECT_CREATION_PAYOUT_MULTIPLIER`); it is not a request field.
 
-The registration fee is `account_size / CPT`: the standard CPT for the chosen daily loss limit (1,500 at 5%, 2,500 at 3%), or for Instant Funded the Instant Funded CPT for the chosen EOD limit (400 at 5%, 300 at 8%), halved for accounts of $10,000 or less. A pro bucket also pays the pro promotion fee. See [entity_miner.md](entity_miner.md#registration-fee).
+The registration fee is `account_size / CPT`: the standard CPT for the chosen daily loss limit (2,000 at 5%, 3,333.33 at 3%), or for Instant Funded the Instant Funded CPT for the chosen EOD limit (533.33 at 5%, 400 at 8%), halved for accounts of $10,000 or less. A pro bucket also pays the pro promotion fee. See [entity_miner.md](entity_miner.md#registration-fee).
 
 **Response:**
 ```json
@@ -1645,8 +1649,8 @@ the requested size as `pro_account_size`. The entity is charged the pro promotio
 collateral once the pro account goes live — the hops into `PRO_CHALLENGE_DIRECT` and
 `PRO_CHALLENGE_FROM_STANDARD` — and the request fails if the entity's collateral cannot cover it.
 The fee is `pro_account_size / PRO_REG_CPT − standard_account_size / STD_REG_CPT` at the subaccount's
-daily loss limit (3,000 and 1,500 at 5%; 5,000 and 2,500 at 3%), floored at zero, less any promotion
-fee already charged — see [entity_miner.md](entity_miner.md#pro-promotion-fee). An Instant Funded
+daily loss limit (4,000 and 2,000 at 5%; 6,666.67 and 3,333.33 at 3%), floored at zero, less any
+promotion fee already charged — see [entity_miner.md](entity_miner.md#pro-promotion-fee). An Instant Funded
 subaccount created into `SUBACCOUNT_FUNDED`, or a Hyperliquid-linked subaccount, cannot be promoted
 onto the pro track; a Hyperliquid-linked one already on it moves on.
 
@@ -1682,8 +1686,8 @@ the pro size off the pro track and let the next size-less attempt reuse that siz
   "pro_account_size": 500000.0,
   "account_size": 500000.0,
   "payout_scale": null,
-  "pro_fee_theta": 100.0,
-  "pro_fee_theta_pending": 100.0
+  "pro_fee_theta": 75.0,
+  "pro_fee_theta_pending": 75.0
 }
 ```
 
@@ -2445,7 +2449,8 @@ curl -H "Authorization: Bearer YOUR_TIER_200_API_KEY" \
               "tsl": {"pct": 0.02}, // trailing_stop (if not null) — {"pct": <trailing_percent>} or {"val": <trailing_value>}
               "sp": 80.00, // stop_price (if STOP_LIMIT)
               "cond": "GTE", // stop_condition (if STOP_LIMIT) — "GTE" or "LTE"
-              "s": 0.0001 // slippage (if not null)
+              "s": 0.0001, // slippage (if not null)
+              "rp": 10.315222985026267 // realized_pnl of this fill in USD, before fees (only reducing fills have one; the position-level `rp` above is the sum of these)
             }
           },
           "uo": { // unfilled_orders (if unfilled orders)
@@ -3089,7 +3094,7 @@ All USD figures are against the live `balance`, which is what the order path app
   "entity_collateral": {
     "entity_hotkey": "entity_alpha",
     "headroom_theta": 100.0,
-    "headroom_usd": 3500.0,
+    "headroom_usd": 9333.33,
     "subaccount_margin_usd": 1234.0
   },
   "timestamp": 1702345690000
@@ -3103,7 +3108,7 @@ All USD figures are against the live `balance`, which is what the order path app
 - `max_asset_class_usd`: Per-asset-class exposure cap in USD, from the account's own curve.
 - `correlation_limits`: Present for pro accounts only. Groups with no exposure are omitted — they are at full room, which a client fills from `pro.correlation_limits` in `/trade-pairs`. A pro account with no exposure at all still returns the block with an empty `groups`, so "pro with nothing open" is distinguishable from "not pro".
 - `entity_collateral.headroom_theta`: The parent entity's spare collateral (deposited minus what all its subaccounts require). **`null` means the entity's balance is unknown, not that there is no headroom** — do not render it as zero.
-- `entity_collateral.headroom_usd`: The headroom as margin this subaccount could still open: `headroom_theta` × its margin CPT (70 in `PRO_FUNDED`, else 35), divided by its payout multiplier for a standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD`: 2, or the multiplier fixed with the pro size for a subaccount created at or after the promotion rules start). `null` when `headroom_theta` is.
+- `entity_collateral.headroom_usd`: The headroom as margin this subaccount could still open: `headroom_theta` × its margin CPT (93.33 in `PRO_FUNDED`, else 46.67), divided by its payout multiplier for a standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD`: 2, or the multiplier fixed with the pro size for a subaccount created at or after the promotion rules start). `null` when `headroom_theta` is.
 
 **Example:**
 ```bash

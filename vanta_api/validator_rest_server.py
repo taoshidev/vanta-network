@@ -65,18 +65,15 @@ from vali_objects.utils.market_order.market_order_client import MarketOrderClien
 from vali_objects.utils.mdd_checker.mdd_checker_client import MDDCheckerClient
 from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_sizes
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager, CollateralRecord
-from vali_objects.utils.order_processor import OrderProcessor
 from vali_objects.utils.vali_bkp_utils import CustomEncoder
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode, TradePairCategory, TradePair
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
-from vali_objects.enums.execution_type_enum import ExecutionType
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.order_source_enum import OrderSource
 from vali_objects.enums.drawdown_criteria_enum import DrawdownCriteria
-from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_dataclasses.fee_event import FeeType
 from vali_objects.vali_dataclasses.order import Order
 from vanta_api.base_rest_server import BaseRestServer
@@ -224,11 +221,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             connect_immediately=False,
             running_unit_tests=running_unit_tests
         )
-        self.order_processor = OrderProcessor(
-            limit_order_client=self._limit_order_client,
-            market_order_client=self.market_order_client,
-            miner_account_client=self._miner_account_client,
-        )
 
         # Clients for RPC services this REST server doesn't otherwise call directly.
         # Only used by /api/health/rpc, so they're created lazily (connect_immediately=False)
@@ -369,7 +361,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/account/open", methods=["POST"])(self.open_account)
         self.app.route("/account/quote/<hotkey>", methods=["GET"])(self.quote_account_opening)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
-        self.app.route("/development/order", methods=["POST"])(self.process_development_order)
 
         # Account management endpoints
         self.app.route("/admin/rebuild-account/<hotkey>", methods=["POST"])(self.rebuild_miner_account)
@@ -557,21 +548,29 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def rpc_health_endpoint(self):
         """
-        GET /api/health/rpc - Fan-out liveness check across every RPC service.
+        GET /api/health/rpc - Fan-out liveness + daemon-staleness check across every RPC service.
 
-        Checks all services concurrently so one down/wedged service can't stall
-        the rest. Each check uses a single short-retry connect attempt (not the
-        default 5x/1s retry) to keep the endpoint responsive when a service is
-        down, and disconnects on failure so a dead client reconnects cleanly
-        once that service comes back.
+        Many entries in self._rpc_health_clients are shared with the server's own business
+        logic, so a failed check never calls client.disconnect() - that would tear down a
+        client still in use elsewhere. _invoke_rpc already self-heals a dead connection on
+        the next real call.
+
+        rpc_health and daemon_health are reported separately: daemon_health is only meaningful
+        when rpc_health is "ok". A service with daemon_interval_s == 0 has no real daemon loop
+        by design (RPCServerBase's own default), so daemon_health is reported None for it. Any
+        other service that isn't daemon_running is reported "not_started" rather than skipped:
+        daemon_running=False there means the daemon failed to start (e.g. the orchestrator's
+        start_server_daemons() never reached it), which also means its watchdog never started,
+        so a hang there produces no Slack alert on its own - this must not be silently invisible.
 
         Response:
         {
             "status": "healthy" | "degraded",
             "timestamp_ms": 1234567890123,
             "services": {
-                "position_manager": {"status": "ok", "detail": {...}},
-                "metagraph": {"status": "unreachable", "error": "..."},
+                "position_manager": {"rpc_health": "ok", "daemon_health": "ok", "detail": {...}},
+                "miner_account": {"rpc_health": "ok", "daemon_health": "stale", "detail": {...}},
+                "metagraph": {"rpc_health": "unreachable", "daemon_health": None, "error": "..."},
                 ...
             }
         }
@@ -581,13 +580,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             try:
                 client.connect(max_retries=1, retry_delay=0.2)
                 detail = client.health_check()
-                return name, {"status": "ok", "detail": detail}
+
+                if detail.get("daemon_interval_s", 0) == 0:
+                    daemon_health = None
+                elif detail.get("daemon_running"):
+                    hang_timeout_ms = detail.get("hang_timeout_s", 0) * 1000
+                    is_stale = hang_timeout_ms > 0 and detail.get("elapsed_since_heartbeat_ms", 0) > hang_timeout_ms
+                    daemon_health = "stale" if is_stale else "ok"
+                else:
+                    daemon_health = "not_started"
+
+                return name, {"rpc_health": "ok", "daemon_health": daemon_health, "detail": detail}
             except Exception as e:
-                try:
-                    client.disconnect()
-                except Exception:
-                    pass
-                return name, {"status": "unreachable", "error": str(e)}
+                return name, {"rpc_health": "unreachable", "daemon_health": None, "error": str(e)}
 
         services = {}
         with ThreadPoolExecutor(max_workers=len(self._rpc_health_clients)) as executor:
@@ -599,7 +604,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 name, result = future.result()
                 services[name] = result
 
-        overall_status = "healthy" if all(r["status"] == "ok" for r in services.values()) else "degraded"
+        all_healthy = all(
+            r["rpc_health"] == "ok" and r["daemon_health"] in ("ok", None)
+            for r in services.values()
+        )
+        overall_status = "healthy" if all_healthy else "degraded"
         status_code = 200 if overall_status == "healthy" else 503
 
         return jsonify({
@@ -1556,7 +1565,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         collateral: the tier's limits and collateral percentage, and before the drawdown tiers' start the account size
         and locked theta, from it each fixed size ("sizes") with its deposit, its locked theta and whether the
         collateral covers it; "miner_share" is the share of every payout the account's miner would be paid, and the
-        "promo_" fields the launch discount of the hotkey's coldkey, already taken off the prices. Read only
+        "promo_" fields the launch discount of the hotkey's coldkey, already taken off the prices, and when the
+        promotion ends. Read only
         and public; vanta-cli shows it before the miner confirms a tier, and sends that tier's percentage with the
         opening.
 
@@ -1711,8 +1721,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         ValiConfig.STANDARD_MINER_ACCOUNT_SIZES) and confirmed_collateral_pct (the collateral percentage the
         miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.4.0 on. Before the
         drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
-        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and the
-        first account of miner_coldkey takes the launch discount while discounted openings are left;
+        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and an
+        opening while the launch promotion runs takes its discount, once per miner_coldkey;
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
         is the coldkey's over the sorted JSON of an action, "account_open", which is not sent, and leverage_tier,
         miner_coldkey, miner_hotkey, nonce, timestamp and whichever of the three the request carries; a request
@@ -1951,138 +1961,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error retrieving miner selections: {e}")
             return jsonify({'error': 'Internal server error retrieving miner selections'}), 500
-
-    def process_development_order(self):
-        """
-        Process development orders for testing market, limit, and cancel operations.
-        Uses fixed hotkey 'DEVELOPMENT' for all operations.
-        Requires tier 200 access.
-
-        Example requests:
-
-        # Market order
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "MARKET", "trade_pair_id": "BTCUSD", "order_type": "LONG", "leverage": 1.0}'
-
-        # Limit order
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type": application/json" \\
-          -d '{"execution_type": "LIMIT", "trade_pair_id": "BTCUSD", "order_type": "LONG", "leverage": 1.0, "limit_price": 50000.0}'
-
-        # Bracket order (requires existing position)
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "BRACKET", "trade_pair_id": "BTCUSD", "stop_loss": 48000.0, "take_profit": 52000.0}'
-
-        # Cancel specific limit order
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "LIMIT_CANCEL", "trade_pair_id": "BTCUSD", "order_uuid": "specific-uuid"}'
-
-        # Cancel all limit orders for trade pair
-        curl -X POST http://localhost:48888/development/order \\
-          -H "Authorization: Bearer YOUR_API_KEY" \\
-          -H "Content-Type: application/json" \\
-          -d '{"execution_type": "LIMIT_CANCEL", "trade_pair_id": "BTCUSD"}'
-        """
-        DEVELOPMENT_HOTKEY = ValiConfig.DEVELOPMENT_HOTKEY
-
-        # Check API key authentication
-        api_key = self._get_api_key_safe()
-        if not self.is_valid_api_key(api_key):
-            return jsonify({'error': 'Unauthorized access'}), 401
-
-        # Check if API key has tier 200 access
-        if not self.can_access_tier(api_key, 200):
-            return jsonify({'error': 'Development order endpoint requires tier 200 access'}), 403
-
-        try:
-            # Parse and validate request
-            if not request.is_json:
-                return jsonify({'error': 'Content-Type must be application/json'}), 400
-
-            # Log raw request data for debugging JSON parse errors
-            raw_data = request.get_data(as_text=True)
-            logger.debug(f"[DEV_ORDER] Raw request body (first 300 chars): {raw_data[:300]}")
-            logger.debug(f"[DEV_ORDER] Request body length: {len(raw_data)} chars")
-
-            try:
-                data = request.get_json()
-            except json.JSONDecodeError as e:
-                logger.error(
-                    f"[DEV_ORDER] JSON parse error at position {e.pos}: {e.msg}\n"
-                    f"  Raw body: {raw_data}\n"
-                    f"  Error context (char {max(0, e.pos-20)} to {min(len(raw_data), e.pos+20)}): "
-                    f"{raw_data[max(0, e.pos-20):min(len(raw_data), e.pos+20)]}"
-                )
-                return jsonify({
-                    'error': f'Invalid JSON at position {e.pos}: {e.msg}',
-                    'position': e.pos
-                }), 400
-
-            if not data:
-                return jsonify({'error': 'Invalid JSON body'}), 400
-
-            # Parse and validate signal through Signal class
-            from vali_objects.vali_dataclasses.order_signal import Signal
-            from vali_objects.enums.order_type_enum import OrderType
-            from vali_objects.vali_config import TradePair
-
-            trade_pair_id = data.get('trade_pair_id')
-            trade_pair = TradePair.from_trade_pair_id(trade_pair_id) if trade_pair_id else None
-            if trade_pair is not None and not isinstance(trade_pair, TradePair):
-                raise SignalException("Dynamic HL coins are not available for direct signal submission.")
-
-            signal_obj = Signal(
-                trade_pair=trade_pair,
-                order_type=OrderType.from_string(data['order_type'].upper()) if data.get('order_type') else None,
-                leverage=data.get('leverage'),
-                value=data.get('value'),
-                quantity=data.get('quantity'),
-                execution_type=ExecutionType.from_string(data.get('execution_type', 'MARKET').upper()),
-                limit_price=data.get('limit_price'),
-                stop_loss=data.get('stop_loss'),
-                stop_price=data.get('stop_price'),
-                stop_condition=data.get('stop_condition'),
-                take_profit=data.get('take_profit'),
-                trailing_stop=data.get('trailing_stop'),
-                bracket_orders=data.get('bracket_orders'),
-            )
-            try:
-                Signal.validate_intake(data.get('order_uuid'), signal_obj)
-            except ValueError as e:
-                return jsonify({'error': str(e)}), 400
-
-            now_ms = TimeUtil.now_in_millis()
-
-            result = self.order_processor.process_vanta_signal(
-                hotkey=DEVELOPMENT_HOTKEY,
-                signal=signal_obj,
-                order_uuid=data.get('order_uuid'),
-                now_ms=now_ms,
-            )
-
-            # Consistent response format across all order types
-            return jsonify({
-                'status': 'success',
-                'execution_type': result.execution_type.value,
-                'order_uuid': data.get('order_uuid'),
-                'order': result.get_response_json()
-            })
-
-        except SignalException as e:
-            logger.error(f"SignalException in development order: {e}")
-            return jsonify({'error': f'Signal error: {str(e)}'}), 400
-
-        except Exception as e:
-            logger.error(f"Error processing development order: {e}")
-            logger.error(traceback.format_exc())
-            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
 
     # ============================================================================
     # ACCOUNT MANAGEMENT ENDPOINTS

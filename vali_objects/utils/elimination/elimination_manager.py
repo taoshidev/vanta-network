@@ -467,7 +467,7 @@ class EliminationManager(CacheController):
 
     def is_zombie_hotkey(self, hotkey, all_hotkeys_set):
         """Check if hotkey is a zombie"""
-        if hotkey == ValiConfig.DEVELOPMENT_HOTKEY or is_synthetic_hotkey(hotkey):
+        if is_synthetic_hotkey(hotkey):
             return False
         return hotkey not in all_hotkeys_set
 
@@ -489,9 +489,6 @@ class EliminationManager(CacheController):
         slash_theta: for ACCOUNT_CLOSED, the closing slash the withdrawal computed on the locked theta.
         """
         logger.info(f"[ELIM_DEBUG] append_elimination_row called for {hotkey}, reason={reason}")
-        if hotkey == ValiConfig.DEVELOPMENT_HOTKEY:
-            return
-
         # The row written at the end is what stops a later call from slashing again, and it only
         # lands after the slash, order cancel and position close. Claim the hotkey so a concurrent
         # call (e.g. the next challenge-period pass while this one is still waiting on the chain)

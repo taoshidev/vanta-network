@@ -412,6 +412,13 @@ class MarketOrderManager():
 
         self._position_client.save_miner_position(position)
 
+        # Resync unrealized PnL from the open positions; best effort, the next MDD pass sets it anyway
+        try:
+            self._miner_account_client.update_unrealized_pnl(
+                {hotkey: self._position_client.get_unrealized_pnl(hotkey)})
+        except Exception as e:
+            logger.error(f"[ORDER_EXECUTION] {hotkey} {order_uuid} could not resync unrealized PnL: {e}")
+
         self.last_order_time_cache[(hotkey, trade_pair.trade_pair_id)] = now_ms
 
         if self.serve:

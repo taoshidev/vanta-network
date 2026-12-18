@@ -2,9 +2,11 @@
 # Copyright (c) 2024 Taoshi Inc
 import os
 import traceback
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 from pickle import UnpicklingError
 
-from collections import defaultdict
+from collections import defaultdict, deque
 from copy import deepcopy
 from pathlib import Path
 from typing import List, Dict, Optional
@@ -668,9 +670,17 @@ class PositionManager:
         """Get all hotkeys that have live positions."""
         return list(self.hotkey_to_positions.keys())
 
-    def get_hotkey_to_archived_positions(self):
-        """Get hotkey -> {uuid -> Position} dict for all archived positions."""
-        return self.hotkey_to_archived_positions
+    def get_archived_positions_for_all_miners(self) -> Dict[str, List[Position]]:
+        """
+        Get archived positions for every miner that has any, sorted by close_ms (open last).
+
+        Builds new lists so an RPC caller's result is pickled from containers nothing else mutates.
+        """
+        return {
+            hotkey: sorted(uuid_to_pos.values(), key=lambda p: p.close_ms if p.is_closed_position else float("inf"))
+            for hotkey, uuid_to_pos in list(self.hotkey_to_archived_positions.items())
+            if uuid_to_pos
+        }
 
     def get_extreme_position_order_processed_on_disk_ms(self) -> tuple:
         """
@@ -714,16 +724,13 @@ class PositionManager:
 
     def filtered_positions_for_scoring(
         self,
-        hotkeys: List[str] = None,
-        include_development_positions: bool = False
+        hotkeys: List[str] = None
     ) -> tuple:
         """
         Filter the positions for a set of hotkeys for scoring purposes.
-        Excludes development positions by default.
 
         Args:
             hotkeys: Optional list of hotkeys to filter. If None, uses all hotkeys with positions.
-            include_development_positions: If True, include development hotkey positions.
 
         Returns:
             Tuple of (filtered_positions dict, hk_to_first_order_time dict)
@@ -731,12 +738,6 @@ class PositionManager:
         if hotkeys is None:
             # Get all hotkeys that have positions
             hotkeys = list(self.hotkey_to_positions.keys())
-            if not include_development_positions:
-                hotkeys = [hk for hk in hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
-        else:
-            # Hotkeys were provided explicitly - filter them if needed
-            if not include_development_positions:
-                hotkeys = [hk for hk in hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
 
         hk_to_first_order_time = {}
         filtered_positions = {}
@@ -761,12 +762,10 @@ class PositionManager:
     def get_first_order_times(self, hotkeys: List[str] = None) -> Dict[str, int]:
         """
         First order time per hotkey with live positions, without shipping the positions themselves.
-        Same values as the hk_to_first_order_time half of filtered_positions_for_scoring, which
-        also excludes the development hotkey.
+        Same values as the hk_to_first_order_time half of filtered_positions_for_scoring.
         """
         if hotkeys is None:
             hotkeys = list(self.hotkey_to_positions.keys())
-        hotkeys = [hk for hk in hotkeys if hk != ValiConfig.DEVELOPMENT_HOTKEY]
 
         hk_to_first_order_time = {}
         for hotkey in hotkeys:
@@ -1424,75 +1423,75 @@ class PositionManager:
             logger.info("No positions directory found, starting fresh")
             return
 
-        # Iterate through all miner hotkey directories
-        for hotkey_dir in base_dir.iterdir():
-            if not hotkey_dir.is_dir():
-                continue
+        hotkeys = [hotkey_dir.name for hotkey_dir in base_dir.iterdir() if hotkey_dir.is_dir()]
 
-            hotkey = hotkey_dir.name
-
-            # Get all position files for this hotkey (both open and closed)
-            all_files = ValiBkpUtils.get_all_files_in_dir(
-                ValiBkpUtils.get_miner_all_positions_dir(hotkey, running_unit_tests=self.running_unit_tests)
-            )
-
-            if not all_files:
-                continue
-
-            positions_dict = {}  # Build dict directly keyed by position_uuid
-
-            for position_file in all_files:
-                try:
-                    file_string = ValiBkpUtils.get_file(position_file)
-                    position = Position.model_validate_json(file_string)
-                    positions_dict[position.position_uuid] = position
-                except Exception as e:
-                    logger.error(f"Error loading position file {position_file} for {hotkey}: {e}")
-
-            if positions_dict:
-                self.hotkey_to_positions[hotkey] = positions_dict
-                logger.debug(f"Loaded {len(positions_dict)} positions for {hotkey}")
+        self.hotkey_to_positions.update(self._load_position_dirs(
+            hotkeys,
+            lambda hotkey: ValiBkpUtils.get_miner_all_positions_dir(hotkey, running_unit_tests=self.running_unit_tests),
+            "position",
+        ))
 
         total_positions = sum(len(positions_dict) for positions_dict in self.hotkey_to_positions.values())
         logger.info(
             f"Loaded {total_positions} positions for {len(self.hotkey_to_positions)} hotkeys from disk"
         )
 
-        # Rebuild the open positions index after loading
         self._rebuild_open_index()
 
-        # Load archived positions
-        for hotkey_dir in base_dir.iterdir():
-            if not hotkey_dir.is_dir():
-                continue
-
-            hotkey = hotkey_dir.name
-            archive_dir = ValiBkpUtils.get_miner_archived_positions_dir(
-                hotkey, running_unit_tests=self.running_unit_tests
-            )
-            all_files = ValiBkpUtils.get_all_files_in_dir(archive_dir)
-
-            if not all_files:
-                continue
-
-            archived_dict = {}
-            for position_file in all_files:
-                try:
-                    file_string = ValiBkpUtils.get_file(position_file)
-                    position = Position.model_validate_json(file_string)
-                    archived_dict[position.position_uuid] = position
-                except Exception as e:
-                    logger.error(f"Error loading archived position file {position_file} for {hotkey}: {e}")
-
-            if archived_dict:
-                self.hotkey_to_archived_positions[hotkey] = archived_dict
-                logger.debug(f"Loaded {len(archived_dict)} archived positions for {hotkey}")
+        self.hotkey_to_archived_positions.update(self._load_position_dirs(
+            hotkeys,
+            lambda hotkey: ValiBkpUtils.get_miner_archived_positions_dir(hotkey, running_unit_tests=self.running_unit_tests),
+            "archived position",
+        ))
 
         total_archived = sum(len(d) for d in self.hotkey_to_archived_positions.values())
         logger.info(
             f"Loaded {total_archived} archived positions for {len(self.hotkey_to_archived_positions)} hotkeys from disk"
         )
 
+    @staticmethod
+    def _load_position_dirs(hotkeys, dir_for_hotkey, label: str) -> Dict[str, Dict[str, Position]]:
+        """
+        Load each hotkey's position files: read on a thread pool (one hotkey per task), parsed on this thread.
+        """
+        read_workers = 16
+        max_pending_hotkeys = 64  # Bounds the unparsed file contents held in memory
+
+        def read_hotkey(hotkey):
+            files = []
+            for position_file in ValiBkpUtils.get_all_files_in_dir(dir_for_hotkey(hotkey)):
+                try:
+                    files.append((position_file, ValiBkpUtils.get_file(position_file)))
+                except Exception as e:
+                    logger.error(f"Error reading {label} file {position_file} for {hotkey}: {e}")
+            return files
+
+        loaded: Dict[str, Dict[str, Position]] = {}
+        hotkey_iter = iter(hotkeys)
+        with ThreadPoolExecutor(max_workers=read_workers) as executor:
+            pending = deque(
+                (hotkey, executor.submit(read_hotkey, hotkey))
+                for hotkey in islice(hotkey_iter, max_pending_hotkeys)
+            )
+            while pending:
+                hotkey, future = pending.popleft()
+                next_hotkey = next(hotkey_iter, None)
+                if next_hotkey is not None:
+                    pending.append((next_hotkey, executor.submit(read_hotkey, next_hotkey)))
+
+                positions_dict = {}
+                for position_file, file_string in future.result():
+                    try:
+                        position = Position.model_validate_json(file_string)
+                        positions_dict[position.position_uuid] = position
+                    except Exception as e:
+                        logger.error(f"Error loading {label} file {position_file} for {hotkey}: {e}")
+
+                if positions_dict:
+                    loaded[hotkey] = positions_dict
+                    logger.debug(f"Loaded {len(positions_dict)} {label}s for {hotkey}")
+
+        return loaded
 
     @timeme
     def _apply_position_splitting_on_startup(self):

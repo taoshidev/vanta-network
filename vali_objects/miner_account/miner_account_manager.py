@@ -1423,9 +1423,9 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
     def is_registered_after_cutoff(self, hotkey: str) -> Optional[bool]:
         """Whether a real hotkey registered after this network's cutoff block. False while the cutoff is unset and for
-        development and synthetic hotkeys; None when the pushed copy is missing, from another cutoff or silent on it."""
+        synthetic hotkeys; None when the pushed copy is missing, from another cutoff or silent on it."""
         cutoff_block = ValiConfig.standard_miner_cutoff_block(self.is_testnet)
-        if cutoff_block is None or hotkey == ValiConfig.DEVELOPMENT_HOTKEY or is_synthetic_hotkey(hotkey):
+        if cutoff_block is None or is_synthetic_hotkey(hotkey):
             return False
         pushed_cutoff_block, registered_after = self._registered_after_cutoff
         if pushed_cutoff_block != cutoff_block:

@@ -38,7 +38,6 @@ from vali_objects.vali_dataclasses.order_signal import Signal
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.utils.order_processor import OrderProcessor
 from shared_objects.rpc.shutdown_coordinator import ShutdownCoordinator
-from runnable.run_migrations import main as run_migrations
 from shared_objects.log import logger
 
 # Clients connect by service-name+port authkey regardless of which process spawned the server, so
@@ -103,7 +102,6 @@ class Validator(ValidatorBase):
         except Exception as e:
             print(f"Error reading meta/meta.json: {e}")
 
-        # Read config before migrations: the role flags gate what runs below.
         self.config = self.get_config()
         self.orders_app = getattr(self.config, 'orders_app', False)
         self.split_state = getattr(self.config, 'split_state', False)
@@ -128,17 +126,7 @@ class Validator(ValidatorBase):
                     f"environment: {_config_overrides}. Unset them before running on mainnet."
                 )
 
-        # Migrations + tmp clear mutate on-disk state, which the client-only orders app does not
-        # own. Under --split-state, MIGRATIONS belong to vanta-state (run_state_server.py): it
-        # starts first and its servers load the migrated files — core migrating afterwards would
-        # rewrite files underneath the live state tier, whose next save would silently undo the
-        # migration (while migrations_completed.txt marks it done).
-        if not self.orders_app and not self.split_state:
-            print("Checking for pending migrations...")
-            if not run_migrations():
-                print("ERROR: Migration failed. Starting validator without executing migrations")
-            else:
-                print("Migrations completed successfully.")
+        # tmp clear mutates on-disk state, which the client-only orders app does not own.
         if not self.orders_app:
             ValiBkpUtils.clear_tmp_dir()
 

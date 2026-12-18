@@ -33,10 +33,10 @@ When a subaccount is created, the registration fee is burned from the entity's c
 | Created into | Priced by | CPT | Fee at $100,000 | Fee at $10,000 |
 |---|---|---|---|---|
 | Entity registration (one-time) | — | — | 1,000 Theta | — |
-| `SUBACCOUNT_CHALLENGE` or `PRO_CHALLENGE_DIRECT` | 5% daily loss limit (default) | 1,500 | 66.67 Theta | 13.33 Theta |
-| `SUBACCOUNT_CHALLENGE` or `PRO_CHALLENGE_DIRECT` | 3% daily loss limit | 2,500 | 40 Theta | 8 Theta |
-| Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 5% EOD limit | 400 | 250 Theta | 50 Theta |
-| Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 8% EOD limit (default) | 300 | 333.33 Theta | 66.67 Theta |
+| `SUBACCOUNT_CHALLENGE` or `PRO_CHALLENGE_DIRECT` | 5% daily loss limit (default) | 2,000 | 50 Theta | 10 Theta |
+| `SUBACCOUNT_CHALLENGE` or `PRO_CHALLENGE_DIRECT` | 3% daily loss limit | 3,333.33 | 30 Theta | 6 Theta |
+| Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 5% EOD limit | 533.33 | 187.5 Theta | 37.5 Theta |
+| Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 8% EOD limit (default) | 400 | 250 Theta | 50 Theta |
 
 A subaccount created into a pro bucket also pays the [pro promotion fee](#pro-promotion-fee) at creation.
 
@@ -45,8 +45,8 @@ A subaccount created into a pro bucket also pays the [pro promotion fee](#pro-pr
 ```
 required_theta = account_size / CPT
 
-CPT (standard)       = 1,500 at a 5% daily loss limit, 2,500 at 3%     (ValiConfig.STD_REG_CPT)
-CPT (Instant Funded) = 400 at a 5% EOD limit, 300 at 8%                 (ValiConfig.INSTANT_REG_CPT)
+CPT (standard)       = 2,000 at a 5% daily loss limit, 3,333.33 at 3%   (ValiConfig.STD_REG_CPT)
+CPT (Instant Funded) = 533.33 at a 5% EOD limit, 400 at 8%              (ValiConfig.INSTANT_REG_CPT)
 Both are halved for an account_size ≤ $10,000                           (ValiConfig.REG_CPT_HALVING_THRESHOLD)
 ```
 If the entity's balance is below the required theta, subaccount creation is rejected immediately. Otherwise the subaccount is created with `status = "pending"` and collateral is burned asynchronously — transitioning to `active` on success or `failed` if the balance is insufficient.
@@ -58,9 +58,9 @@ Moving a subaccount onto a pro account of size `P` from a standard account of si
 ```
 promotion_fee_theta = max(0, P / PRO_REG_CPT - S / STD_REG_CPT)
 
-PRO_REG_CPT = 3,000 at a 5% daily loss limit, 5,000 at 3%   (ValiConfig.PRO_REG_CPT)
-STD_REG_CPT = 1,500 at a 5% daily loss limit, 2,500 at 3%   (always the full rate, never the halved one)
-P ≥ 2 × S                                                   (ValiConfig.PRO_ACCOUNT_SIZE_MIN_MULTIPLE)
+PRO_REG_CPT = 4,000 at a 5% daily loss limit, 6,666.67 at 3%   (ValiConfig.PRO_REG_CPT)
+STD_REG_CPT = 2,000 at a 5% daily loss limit, 3,333.33 at 3%   (always the full rate, never the halved one)
+P ≥ 2 × S                                                      (ValiConfig.PRO_ACCOUNT_SIZE_MIN_MULTIPLE)
 ```
 
 Both CPTs are taken at the subaccount's own daily loss limit, so a pro account of exactly twice the standard size costs nothing. The credit is what registering the standard size costs at today's full rate, whatever the subaccount actually paid to register. `ValiConfig.promotion_fee_theta` computes it.
@@ -74,27 +74,27 @@ Both CPTs are taken at the subaccount's own daily loss limit, so a pro account o
 
 | Promotion ($100,000 → $500,000) | Fee |
 |---|---|
-| 5% daily loss limit | 166.67 − 66.67 = **100 Theta** |
-| 3% daily loss limit | 100 − 40 = **60 Theta** |
-| Instant Funded, created into `PRO_CHALLENGE_FROM_STANDARD`, 5% EOD | 250 + 60 = **310 Theta** (registration included) |
-| Instant Funded, created into `PRO_CHALLENGE_FROM_STANDARD`, 8% EOD | 333.33 + 60 = **393.33 Theta** (registration included) |
+| 5% daily loss limit | 125 − 50 = **75 Theta** |
+| 3% daily loss limit | 75 − 30 = **45 Theta** |
+| Instant Funded, created into `PRO_CHALLENGE_FROM_STANDARD`, 5% EOD | 187.5 + 45 = **232.5 Theta** (registration included) |
+| Instant Funded, created into `PRO_CHALLENGE_FROM_STANDARD`, 8% EOD | 250 + 45 = **295 Theta** (registration included) |
 
 ### Cross-Margin Requirement
 
-After subaccounts are funded, the entity must maintain enough theta on-chain to cover the combined open-position exposure of all *earning* subaccounts — `SUBACCOUNT_FUNDED`, `SUBACCOUNT_ALPHA`, `PRO_FUNDED`, `PRO_CHALLENGE_TRANSITION` and `PRO_CHALLENGE_FROM_STANDARD` (`MinerBucket.is_subaccount_earning`). Each one's margin is capped at **5%** of its account size, whatever daily loss limit it chose. Theta is held at **35 USD per theta** (`ValiConfig.MARGIN_CPT`), except in `PRO_FUNDED`, which holds **70 USD per theta** (`ValiConfig.PRO_MARGIN_CPT`). A standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD` reached by promotion) holds its standard margin times its [payout multiplier](#traders-who-have-already-passed-the-standard-challenge): **twice** it at the 2x a subaccount created before the promotion rules start is paid, or 1.3, 1.5 or 2 times it at the multiplier fixed with the pro size of one created at or after; an Instant Funded account in the same bucket is paid at 1x and holds 1x. The challenge buckets (`SUBACCOUNT_CHALLENGE` and `PRO_CHALLENGE_DIRECT`) are fully exempt, and do not require or consume any margin collateral.
+After subaccounts are funded, the entity must maintain enough theta on-chain to cover the combined open-position exposure of all *earning* subaccounts — `SUBACCOUNT_FUNDED`, `SUBACCOUNT_ALPHA`, `PRO_FUNDED`, `PRO_CHALLENGE_TRANSITION` and `PRO_CHALLENGE_FROM_STANDARD` (`MinerBucket.is_subaccount_earning`). Each one's margin is capped at **5%** of its account size, whatever daily loss limit it chose. Theta is held at **46.67 USD per theta** (exactly 140 / 3, `ValiConfig.MARGIN_CPT`), except in `PRO_FUNDED`, which holds **93.33 USD per theta** (280 / 3, `ValiConfig.PRO_MARGIN_CPT`). A standard account growing into pro (`PRO_CHALLENGE_FROM_STANDARD` reached by promotion) holds its standard margin times its [payout multiplier](#traders-who-have-already-passed-the-standard-challenge): **twice** it at the 2x a subaccount created before the promotion rules start is paid, or 1.3, 1.5 or 2 times it at the multiplier fixed with the pro size of one created at or after; an Instant Funded account in the same bucket is paid at 1x and holds 1x. The challenge buckets (`SUBACCOUNT_CHALLENGE` and `PRO_CHALLENGE_DIRECT`) are fully exempt, and do not require or consume any margin collateral.
 
 Incoming orders from funded subaccounts are blocked if the projected required collateral would exceed the entity's deposited balance. The validator reads deposited balances from an on-chain cache refreshed every ~30 minutes — if the cache has no entry for the entity, orders are rejected.
 
 Collateral is slashed proportionally to realized losses each time a position closes at a loss, up to a maximum of 5% of the subaccount's account size, at the **same rate as its margin** — so the most a subaccount can ever be slashed is exactly the margin it holds. If a subaccount is eliminated, all remaining collateral headroom is slashed in a single call. Withdrawals are rejected if they would leave the entity below its current cross-margin requirement.
 
-Full margin at a glance ($100,000 standard account, $500,000 pro account):
+Full margin at a glance ($100,000 standard account, $500,000 pro account; 46.67 and 93.33 are the exact 140 / 3 and 280 / 3):
 
 | State | Margin held (= maximum slash) |
 |---|---|
-| Standard funded, `PRO_CHALLENGE_TRANSITION`, `SUBACCOUNT_ALPHA` | 5,000 / 35 = **142.86 Theta** |
-| Grow (`PRO_CHALLENGE_FROM_STANDARD` reached by promotion) | 2 × 5,000 / 35 = **285.71 Theta**; created at or after the promotion rules start: 1.3, 1.5 or 2 × 5,000 / 35 = **185.71**, **214.29** or **285.71 Theta** |
-| Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 5,000 / 35 = **142.86 Theta** |
-| `PRO_FUNDED` | 25,000 / 70 = **357.14 Theta** |
+| Standard funded, `PRO_CHALLENGE_TRANSITION`, `SUBACCOUNT_ALPHA` | 5,000 / 46.67 = **107.14 Theta** |
+| Grow (`PRO_CHALLENGE_FROM_STANDARD` reached by promotion) | 2 × 5,000 / 46.67 = **214.29 Theta**; created at or after the promotion rules start: 1.3, 1.5 or 2 × 5,000 / 46.67 = **139.29**, **160.71** or **214.29 Theta** |
+| Instant Funded (`SUBACCOUNT_FUNDED` or `PRO_CHALLENGE_FROM_STANDARD`) | 5,000 / 46.67 = **107.14 Theta** |
+| `PRO_FUNDED` | 25,000 / 93.33 = **267.86 Theta** |
 | `SUBACCOUNT_CHALLENGE`, `PRO_CHALLENGE_DIRECT` | 0 |
 
 `PRO_CHALLENGE_FROM_STANDARD` is margined on the standard account size it came from; the pro account's margin lands when it reaches `PRO_FUNDED`.
@@ -114,7 +114,7 @@ Per-subaccount margin (theta), and entity-level required collateral (theta):
 ```
 margin_theta   = margin_usd × multiplier / CPT          (ValiConfig.margin_theta)
 
-CPT            = 70 in PRO_FUNDED, else 35
+CPT            = 93.33 in PRO_FUNDED, else 46.67
 multiplier     = the subaccount's payout multiplier in PRO_CHALLENGE_FROM_STANDARD
                  (2 growing from standard funded, or the one fixed with the pro size for a
                  subaccount created at or after the promotion rules start; 1 Instant Funded), else 1
@@ -127,14 +127,14 @@ required_theta = sum(margin_theta across all earning subaccounts)
 
 ### Cross-Margin Example
 
-Entity has three standard subaccounts. `MARGIN_CPT = 35`, intraday drawdown threshold `= 5%`.
+Entity has three standard subaccounts. `MARGIN_CPT = 46.67`, intraday drawdown threshold `= 5%`.
 
 | Subaccount | Account Size | Max Slash (5%) | Cum. Slashed | Remaining Headroom | Open Position Value | Margin (USD) | Margin (theta) |
 |-----------|-------------|---------------|-------------|-------------------|---------------------|-------------|---------------|
-| A (funded)     | $100,000    | $5,000        | $2,000      | $3,000             | $50,000             | $3,000       | 85.7 theta   |
-| B (funded)     | $25,000     | $1,250        | $0          | $1,250             | $800                | $800         | 22.9 theta    |
+| A (funded)     | $100,000    | $5,000        | $2,000      | $3,000             | $50,000             | $3,000       | 64.3 theta   |
+| B (funded)     | $25,000     | $1,250        | $0          | $1,250             | $800                | $800         | 17.1 theta    |
 | C (challenge)  | $50,000     | $2,500        | $0          | $2,500             | $30,000             | **$0** (exempt) | 0 theta   |
-| **Total**  |             |               |             |                    |                     |             | **108.6 theta** |
+| **Total**  |             |               |             |                    |                     |             | **81.4 theta** |
 
 ### Order Blocking Formula
 
@@ -159,15 +159,15 @@ if slash_delta > 0:
     cumulative_slashed += slash_delta
 ```
 
-**Example** (\$25,000 standard funded account, 5% intraday threshold → \$1,250 max slash, `MARGIN_CPT = 35`):
+**Example** (\$25,000 standard funded account, 5% intraday threshold → \$1,250 max slash, `MARGIN_CPT = 46.67`):
 
 | Trade | Loss   | Cum. Loss | Target Slash | Cum. Slashed | Slash Delta | Theta Slashed |
 |-------|--------|-----------|-------------|-------------|-------------|---------------|
-| 1     | $400   | $400      | $400        | $0          | $400        | 11.4 theta |
-| 2     | $500   | $900      | $900        | $400        | $500        | 14.3 theta |
-| 3     | $600   | $1,500    | $1,250 (cap)| $900        | $350        | 10.0 theta (eliminated) |
+| 1     | $400   | $400      | $400        | $0          | $400        | 8.6 theta |
+| 2     | $500   | $900      | $900        | $400        | $500        | 10.7 theta |
+| 3     | $600   | $1,500    | $1,250 (cap)| $900        | $350        | 7.5 theta (eliminated) |
 
-The same losses on a `PRO_FUNDED` account slash half the theta (`/ 70`), and on a Grow account the theta times its payout multiplier (`× 2 / 35`, or `× 1.3`, `× 1.5` or `× 2` for a subaccount created at or after the promotion rules start).
+The same losses on a `PRO_FUNDED` account slash half the theta (`/ 93.33`), and on a Grow account the theta times its payout multiplier (`× 2 / 46.67`, or `× 1.3`, `× 1.5` or `× 2` for a subaccount created at or after the promotion rules start).
 
 ### Slashing on Elimination
 
@@ -190,17 +190,17 @@ If the entity has no open positions, `required_theta = 0` and the full balance i
 
 | Config Key | Value | Description |
 |-----------|-------|-------------|
-| `STD_REG_CPT` | {5%: 1,500, 3%: 2,500} | USD per theta for standard registration, keyed by daily loss limit |
-| `INSTANT_REG_CPT` | {5%: 400, 8%: 300} | USD per theta for Instant Funded registration, keyed by EOD limit |
-| `PRO_REG_CPT` | {5%: 3,000, 3%: 5,000} | USD per theta of pro account size in the promotion fee |
+| `STD_REG_CPT` | {5%: 2,000, 3%: 10,000 / 3 (3,333.33)} | USD per theta for standard registration, keyed by daily loss limit |
+| `INSTANT_REG_CPT` | {5%: 1,600 / 3 (533.33), 8%: 400} | USD per theta for Instant Funded registration, keyed by EOD limit |
+| `PRO_REG_CPT` | {5%: 4,000, 3%: 20,000 / 3 (6,666.67)} | USD per theta of pro account size in the promotion fee |
 | `REG_CPT_HALVING_THRESHOLD` | $10,000 | Account sizes at or below this register at half the standard and Instant Funded CPT |
 | `PRO_ACCOUNT_SIZE_MIN_MULTIPLE` | 2 | A pro account is at least this multiple of its standard account |
 | `MAX_PRO_ACCOUNT_SIZE` | $1,000,000 | Maximum USD pro account size |
 | `MAX_SUBACCOUNT_ACCOUNT_SIZE` | $100,000 | Maximum USD account size per subaccount |
 | `ENTITY_MAX_SUBACCOUNTS` | 10,000 | Maximum subaccounts per entity |
 | `FUNDED_INTRADAY_DRAWDOWN_THRESHOLD` | 5% | Intraday drawdown threshold; also the slash/margin cap applied to earning subaccounts |
-| `MARGIN_CPT` | 35 | USD of margin (and of realized loss slashed) per theta, every earning bucket but `PRO_FUNDED` |
-| `PRO_MARGIN_CPT` | 70 | USD of margin (and of realized loss slashed) per theta in `PRO_FUNDED` |
+| `MARGIN_CPT` | 140 / 3 (46.67) | USD of margin (and of realized loss slashed) per theta, every earning bucket but `PRO_FUNDED` |
+| `PRO_MARGIN_CPT` | 280 / 3 (93.33) | USD of margin (and of realized loss slashed) per theta in `PRO_FUNDED` |
 | `ENTITY_COLLATERAL_CACHE_REFRESH_S` | 1800 | Seconds between on-chain collateral cache refreshes (30 min) |
 
 </details>
@@ -424,10 +424,10 @@ Both forms share:
   (`ValiConfig.INSTANT_FUNDED_INTRADAY_DRAWDOWN_THRESHOLD`; any other
   `intraday_drawdown_threshold` is rejected). The EOD high-water-mark limit is **5%** or **8%**
   (`eod_hwm_threshold`, `ValiConfig.SUBACCOUNT_EOD_DRAWDOWN_VALUES`; omitted keeps 8%), and it sets
-  the registration price: `account_size / 400` at 5%, `account_size / 300` at 8%. Breaching
+  the registration price: `account_size / 533.33` at 5%, `account_size / 400` at 8%. Breaching
   either limit eliminates. `drawdown_criteria` must be `"trailing"`: the static rules never check the
   EOD high-water mark.
-- **Margin:** 5% of `account_size` at 35 USD per theta, the same as any standard funded account.
+- **Margin:** 5% of `account_size` at 46.67 USD per theta, the same as any standard funded account.
 
 The eligible form runs the pro challenge in every other respect: pro leverage, `all_markets`, the pro
 universe and the promotion criteria. Its payout scale is fixed at `1.0`
