@@ -39,7 +39,7 @@ from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
 from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
-from vali_objects.miner_account.standard_miner import (StandardMinerAccount, OpeningRejected, UPGRADE_MESSAGE,
+from vali_objects.miner_account.standard_miner import (StandardMinerAccount, OpeningRejected, RetryLater, UPGRADE_MESSAGE,
                                                           check_confirmed_collateral_pct, open_account,
                                                           opening_drawdown_rules, closing_slash_proportion,
                                                           elimination_slash_proportion)
@@ -61,7 +61,7 @@ OPEN_ACCOUNTS_QUOTE_TTL_MS = 10_000
 QUOTE_BALANCE_TTL_MS = 10_000
 
 
-class NotInMetagraph(OpeningRejected):
+class NotInMetagraph(RetryLater):
     """The hotkey is not in the last metagraph sync (not registered yet, or registered moments ago)."""
 
 
@@ -143,6 +143,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._burn_read_lock = threading.Lock()
         self._burn_substrate = None
         self._burn_evm = None
+        # hotkey -> when its burns were last read (monotonic s), for BURN_READ_MIN_INTERVAL_S
+        self._burn_read_times: Dict[str, float] = {}
+        self._burn_read_times_lock = threading.Lock()
         # Chain reads that keep failing (collateral balances, miners' burns): kind -> [failing since ms, alerted ms,
         # last failure ms, failures], under _chain_read_lock
         self._chain_read_failures: Dict[str, list] = {}
@@ -834,10 +837,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             return False, "Account openings are only processed by the mothership validator", None
         # A request sent again while the first still waits for its burn is answered at once instead of queueing behind
         # it, so neither outlasts the caller's RPC timeout (ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S)
+        # An opening bound to the miner's own burns says whether a refusal may pass if the same request is sent again
+        # ({"retry": ...} in place of the account), which is all the REST server lets it be sent again for
+        bound_to_burns = bool(burn_tx_hashes or burn_extrinsics)
         lock = self._account_lock(hotkey)
         if not lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
             return False, ("An opening or withdrawal for this hotkey is already being processed; send the request again "
-                           "in a minute (nothing more is taken)"), None
+                           "in a minute (nothing more is taken)"), ({"retry": True} if bound_to_burns else None)
         burned_theta, burns = None, None  # the theta the miner burned itself and its burns, once read
         try:
             try:
@@ -854,8 +860,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     # One opening at a time from the open-account count until its slot is held: by the record, or by
                     # its burn's intent on disk, which the count and the promotion read while the burn is pending
                     if not self._opening_lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
-                        raise OpeningRejected("Other account openings are being processed; send the request again in "
-                                              "a minute (nothing more is taken)")
+                        raise RetryLater("Other account openings are being processed; send the request again in a "
+                                         "minute (nothing more is taken)")
                     try:
                         burned = {} if burned_theta is None else {"collateral_theta": burned_theta}
                         record, already_opened = self._standard_miner_opening(
@@ -892,7 +898,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 if burned_theta is not None:
                     message += (f". Your burn of {burned_theta:.4f} theta stays this hotkey's for its opening: send the "
                                 f"request again with the same burns (and a top-up burn if it fell short)")
-                return False, message, None
+                return False, message, ({"retry": e.retry} if bound_to_burns else None)
             opened, message, account = self._complete_opening(hotkey, record, already_opened)
             if opened and not already_opened and burned_theta is not None:
                 above = burned_theta - record.locked_theta
@@ -914,12 +920,12 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         keeps them (burn_tx_hashes, burn_extrinsics as "<block>:<extrinsic>"), or OpeningRejected. Taken only under the
         burn rules, and the request must sign this subnet; each extrinsic needs the block it landed in (burn_blocks)."""
         if not self._burns_at_opening(TimeUtil.now_in_millis()):
-            raise OpeningRejected("An account opens on a burn only from the burn start on; deposit collateral instead "
-                                  "(nothing more is taken)")
+            raise RetryLater("An account opens on a burn only from the burn start on; deposit collateral instead "
+                             "(nothing more is taken)")
         if self._burn_intents_unreadable:
             # A burn the mothership sent may be pending unseen: the hotkey could open twice, or past the slot cap
-            raise OpeningRejected("Openings on a burn are paused while this validator's record of pending burns is "
-                                  "being repaired; send the request again later (your burn stays this hotkey's)")
+            raise RetryLater("Openings on a burn are paused while this validator's record of pending burns is being "
+                             "repaired; send the request again later (your burn stays this hotkey's)")
         # Fails closed: without a configured netuid, the network's own (a burn on another subnet's cheap alpha never
         # counts)
         own_netuid = getattr(self.config, "netuid", None)
@@ -946,14 +952,24 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             if miner_burn.normalize_tx_hash(key) is not None and miner_burn.normalize_tx_hash(value) is not None:
                 blocks[miner_burn.normalize_tx_hash(key)] = miner_burn.normalize_tx_hash(value)
         missing = [extrinsic for extrinsic in extrinsic_hashes if extrinsic not in blocks]
-        if missing:
-            raise OpeningRejected(f"Send the block each burn extrinsic landed in (burn_blocks); none for "
-                                  f"{', '.join(missing)}")
+        if missing:  # burn_blocks is not signed: the same request may be sent again with it
+            raise RetryLater(f"Send the block each burn extrinsic landed in (burn_blocks); none for "
+                             f"{', '.join(missing)}")
         extrinsics = [(extrinsic, blocks[extrinsic]) for extrinsic in extrinsic_hashes]
+        # A hotkey's burns are read at most every BURN_READ_MIN_INTERVAL_S, so resending a request cannot keep the
+        # reads busy
+        now = time.monotonic()
+        with self._burn_read_times_lock:
+            last = self._burn_read_times.get(hotkey)
+            if last is not None and now - last < self.BURN_READ_MIN_INTERVAL_S:
+                raise RetryLater(f"This hotkey's burns were read moments ago; send the request again in "
+                                 f"{self.BURN_READ_MIN_INTERVAL_S - (now - last):.0f} seconds")
+            self._burn_read_times = {key: at for key, at in self._burn_read_times.items()
+                                     if now - at < self.BURN_READ_MIN_INTERVAL_S}
+            self._burn_read_times[hotkey] = now
         # One read at a time, given up after OPENING_LOCK_WAIT_S so a slow node never piles up requests
         if not self._burn_read_lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
-            raise OpeningRejected("Other burns are being read; send the request again in a minute (nothing more is "
-                                  "burned)")
+            raise RetryLater("Other burns are being read; send the request again in a minute (nothing more is burned)")
         endpoint = ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS[bool(self.is_testnet)][0]
         try:
             burned_rao = miner_burn.read_burns(hotkey, netuid, self._burn_web3() if tx_hashes else None,
@@ -961,21 +977,25 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                                                min_block=ValiConfig.standard_miner_cutoff_block(self.is_testnet))
             self._note_chain_read("miners' burns", True)
         except miner_burn.BurnRejected as e:
-            if e.__cause__ is not None:  # a node error: reconnect on the next read
-                self._burn_substrate = None
+            if e.__cause__ is not None:  # a node error
+                if not isinstance(e.__cause__, TimeoutError):  # past the deadline the connection itself is fine
+                    self._drop_burn_reader()
                 self._note_chain_read("miners' burns", False, e.__cause__, endpoint)
-            raise OpeningRejected(str(e)) from e
+            raise (RetryLater if e.retry else OpeningRejected)(str(e)) from e
         except Exception as e:  # the connection itself failed
-            self._burn_substrate = None
+            self._drop_burn_reader()
             self._note_chain_read("miners' burns", False, e, endpoint)
             logger.warning(f"The burns of {hotkey} could not be read: {e}")
-            raise OpeningRejected("The burns could not be read from the chain; send the request again shortly "
-                                  "(nothing more is burned)") from e
+            raise RetryLater("The burns could not be read from the chain; send the request again shortly (nothing "
+                             "more is burned)") from e
         finally:
             self._burn_read_lock.release()
         return burned_rao / 10 ** 9, {"burn_tx_hashes": tuple(tx_hashes) or None,
                                       "burn_extrinsics": tuple(f"{block}:{extrinsic}"
                                                                for extrinsic, block in extrinsics) or None}
+
+    # A hotkey's burns are read at most this often (a refused opening bound to burns may be sent again)
+    BURN_READ_MIN_INTERVAL_S = 5.0
 
     # A kind of chain read failing this long without a success, at least CHAIN_READ_ALERT_MIN_FAILURES times, is
     # alerted, at most every CHAIN_READ_ALERT_EVERY_MS; failures further apart than CHAIN_READ_STREAK_GAP_MS start a
@@ -1014,6 +1034,16 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             self._burn_evm = miner_burn.connect_web3(
                 ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS[bool(self.is_testnet)][1])
         return self._burn_evm
+
+    def _drop_burn_reader(self) -> None:
+        """Close the burn-reading websocket after a node error, so the next read connects afresh. Caller holds
+        _burn_read_lock."""
+        substrate, self._burn_substrate = self._burn_substrate, None
+        try:
+            if substrate is not None and hasattr(substrate, "close"):
+                substrate.close()
+        except Exception as e:
+            logger.debug(f"Closing the burn reader failed: {e}")
 
     def _burn_reader(self):
         """The substrate connection burns are read on (STANDARD_MINER_BURN_READ_ENDPOINTS, nodes that keep old state),
@@ -1468,7 +1498,12 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         except NotInMetagraph as e:
             if not for_burn:
                 return {"can_open": False, "reason": str(e)}
-            registered, existing, collateral_theta, price_usd = False, None, None, self._theta_price(hotkey)
+            try:
+                # What refuses the hotkey whether or not it is registered refuses it before the burn
+                existing = self._opening_checks_off_metagraph(hotkey)
+            except OpeningRejected as refused:
+                return {"can_open": False, "reason": str(refused)}
+            registered, collateral_theta, price_usd = False, None, self._theta_price(hotkey)
         except OpeningRejected as e:
             return {"can_open": False, "reason": str(e)}
         if existing is not None:
@@ -1622,7 +1657,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if not isinstance(drawdown_tier, str) or drawdown_tier not in ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER:
             raise OpeningRejected(f"The drawdown tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}")
         if open_accounts >= ValiConfig.STANDARD_MINER_SLOT_CAP:
-            raise OpeningRejected(f"All {ValiConfig.STANDARD_MINER_SLOT_CAP:,} standard account slots are taken; try "
+            raise RetryLater(f"All {ValiConfig.STANDARD_MINER_SLOT_CAP:,} standard account slots are taken; try "
                                   f"again once an account closes")
         return dict(drawdown_tier=drawdown_tier,
                     percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER[drawdown_tier]
@@ -1701,6 +1736,24 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         index = hotkeys.index(hotkey) if hotkey in hotkeys else -1
         if 0 <= index < len(stake_weights) and is_validator_stake_weight(stake_weights[index]):
             raise OpeningRejected("A validator hotkey cannot open a trading account")
+        if self._entity_client.get_entity_data(hotkey) is not None:
+            raise OpeningRejected("An entity hotkey cannot open a trading account")
+        if self._challenge_period_client.has_miner(hotkey):
+            raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account")
+        return None
+
+    def _opening_checks_off_metagraph(self, hotkey: str) -> Optional[StandardMinerAccount]:
+        """_opening_checks for a hotkey not in the metagraph (a burn quoted before its registration): those that do not
+        need it. An eliminated hotkey, one whose account closed, an entity or a miner on the existing rules stays
+        refused when registered again."""
+        if self._elimination_client.is_hotkey_eliminated(hotkey):
+            raise OpeningRejected("An eliminated hotkey cannot open a trading account")
+        account = self._miner_account_client.get_account(hotkey)
+        existing = account.standard_account if account else None
+        if existing is not None:
+            if existing.is_closed:
+                raise OpeningRejected("This account is closed and cannot reopen")
+            return existing
         if self._entity_client.get_entity_data(hotkey) is not None:
             raise OpeningRejected("An entity hotkey cannot open a trading account")
         if self._challenge_period_client.has_miner(hotkey):
@@ -2491,11 +2544,20 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             context={"hotkey": hotkey}
         )
 
+    # A coldkey's ownership of a hotkey is cached this long
+    OWNERSHIP_CACHE_TTL_S = 600.0
+
+    def _cache_ownership_time(self, cache_key) -> None:
+        """When an ownership was cached (caller holds _coldkey_hotkey_cache_lock)."""
+        if not hasattr(self, "_coldkey_hotkey_cache_ts"):
+            self._coldkey_hotkey_cache_ts = {}
+        self._coldkey_hotkey_cache_ts[cache_key] = time.time()
+
     def verify_coldkey_owns_hotkey(self, coldkey_ss58: str, hotkey_ss58: str) -> bool:
         """
         Verify that a coldkey owns a specific hotkey.
         Uses metagraph first (fast), falls back to subtensor query (cached).
-        Results are cached in memory for the lifetime of the validator process.
+        An owner is cached in memory for OWNERSHIP_CACHE_TTL_S; "not the owner" is held for the failure cooldown.
 
         Args:
             coldkey_ss58: The coldkey SS58 address
@@ -2506,11 +2568,16 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         """
         cache_key = (coldkey_ss58, hotkey_ss58)
 
-        # 1. Check in-memory cache first
+        # 1. Check in-memory cache first: an owner is cached for OWNERSHIP_CACHE_TTL_S, then checked again, so a
+        # coldkey swap or a hotkey registered anew is seen
         with self._coldkey_hotkey_cache_lock:
+            cached_at = getattr(self, "_coldkey_hotkey_cache_ts", {})
             if cache_key in self._coldkey_hotkey_cache:
-                logger.info(f"Using cached ownership result for {hotkey_ss58}")
-                return self._coldkey_hotkey_cache[cache_key]
+                if time.time() - cached_at.get(cache_key, time.time()) < self.OWNERSHIP_CACHE_TTL_S:
+                    logger.info(f"Using cached ownership result for {hotkey_ss58}")
+                    return self._coldkey_hotkey_cache[cache_key]
+                self._coldkey_hotkey_cache.pop(cache_key, None)
+                cached_at.pop(cache_key, None)
 
         # 2. Try metagraph (fast - already in memory, no blockchain query)
         try:
@@ -2520,6 +2587,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     # Cache the result
                     with self._coldkey_hotkey_cache_lock:
                         self._coldkey_hotkey_cache[cache_key] = True
+                        self._cache_ownership_time(cache_key)
                     logger.info(f"Verified ownership via metagraph for {coldkey_ss58} and {hotkey_ss58}")
                     return True
         except Exception as e:
@@ -2545,6 +2613,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             with self._coldkey_hotkey_cache_lock:
                 if is_owner:
                     self._coldkey_hotkey_cache[cache_key] = True
+                    self._cache_ownership_time(cache_key)
                     self._ownership_failure_ts.pop(cache_key, None)
                 else:
                     self._ownership_failure_ts[cache_key] = time.time()

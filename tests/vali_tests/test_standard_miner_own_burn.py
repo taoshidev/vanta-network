@@ -293,6 +293,10 @@ class TestReadingASubstrateBurn(unittest.TestCase):
         one = self.chain.extrinsic(1, alpha_burned(2, 5 * RAO), gamma)
         with self.assertRaisesRegex(miner_burn.BurnRejected, "minted Gamma credits"):
             self._read((one, block_hash(BLOCK)))
+        # Any other Gamma operation in the batch takes nothing from the burn
+        spent = {**gamma, "event": {**gamma["event"], "event_id": "GammaSpent"}}
+        two = self.chain.extrinsic(2, alpha_burned(4, 5 * RAO), {**spent, "extrinsic_idx": 4}, index=4)
+        self.assertEqual(self._read((two, block_hash(BLOCK))), 5 * RAO)
 
     def test_event_fields_are_read_by_name_too(self):
         one = self.chain.extrinsic(1, alpha_burned(2, 5 * RAO, named=True), alpha_burned(2, RAO, hotkey=OTHER_HOTKEY,
@@ -333,6 +337,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         m._send_opening_burn = MagicMock(side_effect=AssertionError("a miner's burn is never sent here"))
         m.slash_miner_collateral = MagicMock(side_effect=AssertionError("nor slashed"))
         m._alert = MagicMock()
+        m.BURN_READ_MIN_INTERVAL_S = 0.0  # its own test below
         m._burn_read_lock = threading.Lock()
         m._burn_substrate = "a connection"
         m._burn_substrate_url = None
@@ -410,9 +415,10 @@ class TestOpeningOnTheMinersBurn(TestBase):
     def test_a_burn_that_does_not_open_the_account_now_stays_the_hotkeys_for_a_retry(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
         self.refusal = "All 2,300 standard account slots are taken"
-        opened, message, _ = self._open(tx(1))
+        opened, message, answer = self._open(tx(1))
         self.assertFalse(opened)
         self.assertIn("slots are taken", message)
+        self.assertEqual(answer, {"retry": False})  # the fake refusal is a plain OpeningRejected
         self.assertIn(f"Your burn of {LOCKED:.4f} theta stays this hotkey's", message)
         self.m._miner_account_client.open_standard_account.assert_not_called()
         opened, message, account = self._open(tx(1))
@@ -421,12 +427,14 @@ class TestOpeningOnTheMinersBurn(TestBase):
 
     def test_a_burn_that_does_not_count_is_refused_before_the_opening_turn(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO), hotkey=OTHER_HOTKEY))
-        opened, message, _ = self._open(tx(1))
+        opened, message, answer = self._open(tx(1))
         self.assertFalse(opened)
         self.assertIn("burned no theta on hotkey", message)
         self.assertNotIn("stays this hotkey's", message)
-        opened, message, _ = self._open(tx(9))
+        self.assertEqual(answer, {"retry": False})  # never passes: the same request is not taken again
+        opened, message, answer = self._open(tx(9))
         self.assertIn("not on chain", message)
+        self.assertEqual(answer, {"retry": True})  # may pass once it is mined
         self.m._standard_miner_opening.assert_not_called()
 
     def test_the_request_must_sign_this_subnet_and_carry_hashes_it_can_read(self):
@@ -504,6 +512,49 @@ class TestOpeningOnTheMinersBurn(TestBase):
         opened, message, _ = self._open(tx(1))
         self.assertTrue(opened, message)
         self.m._burn_web3.assert_not_called()
+
+    def test_what_may_pass_later_says_so(self):
+        one = self.chain.extrinsic(1, alpha_burned(2, int(LOCKED * RAO)), block=self.chain.finalized + 1)
+        self.chain.extrinsic(5, alpha_burned(2, RAO))  # block BLOCK, without the burn
+        cases = (({"extrinsics": [one]}, "Send the block each burn extrinsic landed in", True),
+                 ({"extrinsics": [one], "blocks": {one: block_hash(self.chain.finalized + 1)}}, "not final yet", True),
+                 ({"extrinsics": [one], "blocks": {one: block_hash(BLOCK)}}, "is not in block", True),
+                 ({"extrinsics": [one], "blocks": {one: block_hash(BLOCK)}, "netuid": 9}, "must sign the subnet", False))
+        for kwargs, reason, retry in cases:
+            with self.subTest(reason=reason):
+                opened, message, answer = self._open(**kwargs)
+                self.assertFalse(opened)
+                self.assertIn(reason, message)
+                self.assertEqual(answer, {"retry": retry})
+        self.m._opening_checks.side_effect = NotInMetagraph("This hotkey is not in the last metagraph sync")
+        self.assertEqual(self._open(tx(1))[2], {"retry": True})
+        # The deposit route's refusals are answered as before
+        self.m._opening_checks.side_effect = None
+        self.refusal = "All 2,300 standard account slots are taken"
+        self.assertEqual(self.m.open_standard_miner_account(HOTKEY, 3, netuid=NETUID)[::2], (False, None))
+
+    def test_a_hotkeys_burns_are_read_at_most_every_few_seconds(self):
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)), block=self.chain.finalized + 1)
+        self.m.BURN_READ_MIN_INTERVAL_S = 60.0
+        self.assertIn("not final yet", self._open(tx(1))[1])
+        opened, message, answer = self._open(tx(1))
+        self.assertIn("were read moments ago", message)
+        self.assertEqual(answer, {"retry": True})
+        self.m._burn_read_times[HOTKEY] -= 60.0
+        self.assertIn("not final yet", self._open(tx(1))[1])
+
+    def test_a_node_error_closes_the_connection_and_a_slow_read_keeps_it(self):
+        connection = MagicMock()
+        self.m._burn_substrate = connection
+        self.m._burn_reader.side_effect = None
+        self.m._burn_reader.return_value = self.chain
+        with patch.object(miner_burn._Reads, "check", side_effect=TimeoutError("the burns took too long to read")):
+            self.assertIn("could not be read", self._open(tx(1))[1])
+        self.assertIs(self.m._burn_substrate, connection)  # past the deadline: kept
+        self.chain.receipts[tx(2)] = {"status": 1, "blockNumber": BLOCK, "blockHash": block_hash(BLOCK)}
+        self.assertIn("could not be read", self._open(tx(2))[1])  # a node error: closed, reconnected next time
+        connection.close.assert_called_once()
+        self.assertIsNone(self.m._burn_substrate)
 
     def test_reads_wait_their_turn_for_a_bounded_time(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
@@ -625,19 +676,41 @@ class TestTheOpeningEndpointTakesTheBurns(unittest.TestCase):
     def test_a_refused_opening_bound_to_burns_may_be_sent_again_as_it_is(self):
         located = {"burn_blocks": {ext(1): block_hash(BLOCK)}}
         body = self._body(signed={"burn_extrinsics": [ext(1)], "netuid": 8}, **located)
-        self.opening.return_value = (False, "The burn is not final yet; send the request again in a minute", None)
-        self.assertEqual(self._post(body)[0], 400)
+        self.opening.return_value = (False, "The burn is not final yet; send the request again in a minute",
+                                     {"retry": True})
+        status, reply = self._post(body)
+        self.assertEqual((status, reply["retry"]), (400, True))
         self.opening.side_effect = RuntimeError("timed out")
         self.assertEqual(self._post(body)[0], 503)
         self.opening.side_effect = None
         self.opening.return_value = (True, "Opened", {"hotkey": self.hotkey.ss58_address})
         self.assertEqual(self._post(body)[0], 200)
         self.assertEqual(self.opening.call_count, 3)
+        # One that can never pass is used once
+        never = self._body(signed={"burn_extrinsics": [ext(2)], "netuid": 8}, burn_blocks={ext(2): block_hash(BLOCK)})
+        self.opening.return_value = (False, "The burn burned no theta on hotkey", {"retry": False})
+        status, reply = self._post(never)
+        self.assertEqual((status, reply["retry"]), (400, False))
+        self.assertEqual(self._post(never)[0], 401)
         # Any other opening is used once, refused or not
         other = self._body(signed={"netuid": 8})
         self.opening.return_value = (False, "slots are taken", None)
         self.assertEqual(self._post(other)[0], 400)
         self.assertEqual(self._post(other)[0], 401)
+
+    def test_a_newer_opening_replaces_an_older_one(self):
+        burns, located = {"burn_extrinsics": [ext(1)], "netuid": 8}, {"burn_blocks": {ext(1): block_hash(BLOCK)}}
+        older = self._body(signed=burns, age_ms=10 * MINUTE_MS, **located)
+        newer = self._body(signed={**burns, "referral_hotkey": Keypair.create_from_uri("//Charlie").ss58_address},
+                           age_ms=MINUTE_MS, **located)
+        self.opening.return_value = (False, "The burn is not final yet", {"retry": True})
+        self.assertEqual(self._post(older)[0], 400)
+        self.assertEqual(self._post(newer)[0], 400)
+        status, reply = self._post(older)  # the abandoned one cannot land after the newer was sent
+        self.assertEqual(status, 401)
+        self.assertIn("newer opening", reply["error"])
+        self.assertEqual(self._post(newer)[0], 400)
+        self.assertEqual(self.opening.call_count, 3)
 
     def test_a_signature_may_carry_0x(self):
         body = self._body(signed={"burn_extrinsics": [ext(1)], "netuid": 8}, burn_blocks={ext(1): block_hash(BLOCK)})
@@ -685,6 +758,7 @@ class TestTheRecordAndTheQuote(unittest.TestCase):
         m._cached_open_account_count = MagicMock(return_value=0)
         m._owner_coldkey = MagicMock(return_value=None)
         m._cached_promo_usage = MagicMock(return_value=frozenset())
+        m._promo_end_ms = MagicMock(return_value=NOW_MS)  # the launch promotion runs, whatever the date
         return m
 
     def test_the_quote_gives_each_size_the_theta_to_burn_even_without_the_balance(self):
@@ -719,16 +793,43 @@ class TestTheRecordAndTheQuote(unittest.TestCase):
             m = self._quote_manager(None)
             m._opening_inputs.side_effect = NotInMetagraph("This hotkey is not in the last metagraph sync")
             m._theta_price = MagicMock(return_value=PRICE)
+            m._opening_checks_off_metagraph = MagicMock(return_value=None)
             m._owner_coldkey = MagicMock(side_effect=AssertionError("not registered: the coldkey sent is used"))
             self.assertEqual(m.quote_standard_miner_opening(HOTKEY, 3),  # vanta-cli's quote, unchanged
                              {"can_open": False, "reason": "This hotkey is not in the last metagraph sync"})
             quote = m.quote_standard_miner_opening(HOTKEY, 3, for_burn=True, coldkey="5NewColdkey")
         self.assertFalse(quote["registered"])
         self.assertEqual(quote["promo_discount"], ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
+        m._opening_checks_off_metagraph.assert_called_with(HOTKEY)
+        # What refuses the hotkey anyway refuses it before the burn
+        m._opening_checks_off_metagraph.side_effect = OpeningRejected("An eliminated hotkey cannot open a trading "
+                                                                      "account")
+        with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
+            self.assertEqual(m.quote_standard_miner_opening(HOTKEY, 3, for_burn=True, coldkey="5NewColdkey"),
+                             {"can_open": False, "reason": "An eliminated hotkey cannot open a trading account"})
         for terms in quote["tiers"].values():
             for size in terms["sizes"]:
                 self.assertIn("not in the metagraph yet", size["reason"])
                 self.assertAlmostEqual(size["burn_theta"], size["account_size"] * terms["collateral_pct"] / PRICE)
+
+    def test_off_the_metagraph_a_hotkey_is_refused_for_what_follows_it(self):
+        m = bare_contract_manager()
+        m._elimination_client, m._miner_account_client = MagicMock(), MagicMock()
+        m._entity_client, m._challenge_period_client = MagicMock(), MagicMock()
+        m._elimination_client.is_hotkey_eliminated.return_value = False
+        m._miner_account_client.get_account.return_value = None
+        m._entity_client.get_entity_data.return_value = None
+        m._challenge_period_client.has_miner.return_value = False
+        self.assertIsNone(m._opening_checks_off_metagraph(HOTKEY))
+        m._miner_account_client.get_account.return_value = SimpleNamespace(standard_account=burned())
+        self.assertEqual(m._opening_checks_off_metagraph(HOTKEY), burned())
+        closed = SimpleNamespace(standard_account=SimpleNamespace(is_closed=True))
+        m._miner_account_client.get_account.return_value = closed
+        with self.assertRaisesRegex(OpeningRejected, "closed and cannot reopen"):
+            m._opening_checks_off_metagraph(HOTKEY)
+        m._elimination_client.is_hotkey_eliminated.return_value = True
+        with self.assertRaisesRegex(OpeningRejected, "eliminated"):
+            m._opening_checks_off_metagraph(HOTKEY)
 
     def test_an_unread_balance_stops_the_quote_only_before_the_burn_rules(self):
         m = bare_contract_manager()

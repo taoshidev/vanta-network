@@ -246,7 +246,14 @@ class PipelineAccountInfo:
 
 
 class OpeningRejected(ValueError):
-    """An opening request the network cannot honor; the message is for the miner."""
+    """An opening request the network cannot honor; the message is for the miner. retry: whether the same request may
+    succeed if sent again later (RetryLater), rather than only a different one."""
+    retry = False
+
+
+class RetryLater(OpeningRejected):
+    """A refusal the same request may get past later: the chain or this validator is not ready for it yet."""
+    retry = True
 
 
 # The answer, from the tiers' start, to a request without the drawdown tier, the account size or the confirmed
@@ -299,7 +306,7 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
     if percentage is None:
         percentage = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier]
     if price_usd is None or not math.isfinite(price_usd) or price_usd <= 0:
-        raise OpeningRejected("The collateral price is not available; try again shortly")
+        raise RetryLater("The collateral price is not available; try again shortly")
     if collateral_theta is None or collateral_theta <= 0:
         raise OpeningRejected("No collateral is posted for this hotkey")
     collateral_usd = collateral_theta * price_usd

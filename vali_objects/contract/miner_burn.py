@@ -18,8 +18,8 @@ A burn counts when:
 - the `AlphaBurned` events of its extrinsic (for an EVM transaction, the one holding its `Ethereum.Executed` event) are
   on the opening hotkey and this subnet. Their amounts are what was burned: the chain burns "up to" the amount asked,
   so the call proves nothing. A registration fee emits no `AlphaBurned`, so a registration never counts, and an
-  extrinsic that also minted Gamma credits (`mint_gamma_with_stake`, which burns through the same path and pays the
-  burner back in credits) does not count.
+  extrinsic that also minted Gamma credits (`GammaMinted`: `mint_gamma_with_stake` burns through the same path and pays
+  the burner back in credits) does not count.
 A burn on another hotkey or subnet counts for nothing, so a burn seen on chain cannot be claimed by another miner, and
 a hotkey opens one account for good, so a burn opens at most one. One extrinsic counts once however it is named (an EVM
 transaction is also an extrinsic of its block, with a substrate hash of its own).
@@ -42,7 +42,12 @@ _TX_HASH = re.compile(r"^0x[0-9a-f]{64}$")
 
 
 class BurnRejected(ValueError):
-    """A burn that does not count, or not yet, with the reason for the miner."""
+    """A burn that does not count, or not yet, with the reason for the miner. retry: whether the same request may pass
+    later (not final yet, not on chain yet, a locator to correct, a read that failed), rather than never."""
+
+    def __init__(self, message: str, retry: bool = False):
+        super().__init__(message)
+        self.retry = retry
 
 
 def normalize_tx_hash(value) -> Optional[str]:
@@ -136,7 +141,7 @@ def _counted(events: list, burn: str, hotkey: str, netuid: int) -> int:
     """The alpha in rao the events of one extrinsic burned on hotkey and netuid, or BurnRejected."""
     if any(_event(ev)[:2] == ("System", "ExtrinsicFailed") for ev in events):
         raise BurnRejected(f"The burn {burn} failed on chain: nothing was burned")
-    if any(str(_event(ev)[1] or "").startswith("Gamma") for ev in events):
+    if any(_event(ev)[:2] == ("SubtensorModule", "GammaMinted") for ev in events):
         raise BurnRejected(f"The burn {burn} minted Gamma credits and cannot open an account: burn with burn_alpha or "
                            f"add_stake_burn")
     burned = 0
@@ -167,17 +172,18 @@ def read_burn(tx_hash: str, hotkey: str, netuid: int, reads: _Reads,
     try:
         receipt = reads.web3.eth.get_transaction_receipt(tx_hash)
     except TransactionNotFound:
-        raise BurnRejected(f"The burn {tx_hash} is not on chain (yet); send the request again once it is mined")
+        raise BurnRejected(f"The burn {tx_hash} is not on chain (yet); send the request again once it is mined",
+                           retry=True)
     if int(receipt["status"]) != 1:
         raise BurnRejected(f"The burn {tx_hash} failed on chain: nothing was burned")
     number = int(receipt["blockNumber"])
     _not_before(tx_hash, number, min_block)
     if number > reads.evm_finalized():
         raise BurnRejected(f"The burn {tx_hash} is not final yet; send the request again in a minute (nothing more is "
-                           f"burned)")
+                           f"burned)", retry=True)
     reads.check()
     if _hex(reads.web3.eth.get_block(number)["hash"]) != _hex(receipt["blockHash"]):
-        raise BurnRejected(f"The burn {tx_hash} is not on the finalized chain")
+        raise BurnRejected(f"The burn {tx_hash} is not on the finalized chain", retry=True)
     block_hash = reads.rpc("chain_getBlockHash", [number])
     if not block_hash:
         raise RuntimeError(f"the node has no block {number} yet")
@@ -199,18 +205,19 @@ def read_extrinsic_burn(ext_hash: str, block_hash: str, hotkey: str, netuid: int
     block = reads.rpc("chain_getBlock", [block_hash])
     if not block:
         raise BurnRejected(f"The block {block_hash} of the burn {ext_hash} is not on chain (yet); send the request "
-                           f"again once the burn is in a block")
+                           f"again once the burn is in a block", retry=True)
     number = int(block["block"]["header"]["number"], 16)
     _not_before(ext_hash, number, min_block)
     if number > reads.finalized():
         raise BurnRejected(f"The burn {ext_hash} is not final yet; send the request again in a minute (nothing more is "
-                           f"burned)")
+                           f"burned)", retry=True)
     if _hex(reads.rpc("chain_getBlockHash", [number]) or "") != block_hash:
         raise BurnRejected(f"The block {block_hash} is not on the finalized chain; send the block the burn {ext_hash} "
-                           f"landed in")
+                           f"landed in", retry=True)
     index = next((i for i, raw in enumerate(block["block"]["extrinsics"]) if extrinsic_hash(raw) == ext_hash), None)
     if index is None:
-        raise BurnRejected(f"The burn {ext_hash} is not in block {block_hash}; send the block it landed in")
+        raise BurnRejected(f"The burn {ext_hash} is not in block {block_hash}; send the block it landed in",
+                           retry=True)
     return number, index, _counted(reads.events(block_hash, index, ext_hash), ext_hash, hotkey, netuid)
 
 
@@ -235,7 +242,7 @@ def read_burns(hotkey: str, netuid: int, web3: Any, substrate: Any, tx_hashes: I
         except Exception as e:
             logger.warning(f"The burn {burn_hash} for {hotkey} could not be read: {e}")
             raise BurnRejected(f"The burn {burn_hash} could not be read from the chain; send the request again shortly "
-                               f"(nothing more is burned)") from e
+                               f"(nothing more is burned)", retry=True) from e
         if (number, index) in seen:
             raise BurnRejected(f"The burn {burn_hash} is named twice (an EVM transaction and its extrinsic are one "
                                f"burn): name each burn once")
