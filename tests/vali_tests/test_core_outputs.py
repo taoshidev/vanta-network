@@ -4,7 +4,7 @@
 Test CoreOutputsServer and CoreOutputsClient production code paths.
 
 This test ensures that CoreOutputsServer can:
-- Generate checkpoint data via generate_request_core
+- Generate checkpoint data via get_checkpoint_dict
 - Properly expose RPC methods
 - Execute the same code paths used in production
 
@@ -148,23 +148,19 @@ class TestCoreOutputs(TestBase):
 
     # ==================== Production Code Path Tests ====================
 
-    def test_generate_request_core_production_path(self):
+    def test_get_checkpoint_dict_production_path(self):
         """
-        Test that generate_request_core executes production code paths.
+        Test that get_checkpoint_dict executes production code paths.
 
         This is the critical test that validates the same code path used in production
         to generate checkpoint data for API consumption.
         """
         try:
-            checkpoint_dict = self.core_outputs_client.generate_request_core(
-                create_production_files=True,  # Create the dicts
-                save_production_files=False,   # Don't write to disk
-                upload_production_files=False  # Don't upload to gcloud
-            )
+            checkpoint_dict = self.core_outputs_client.get_checkpoint_dict()
         except AttributeError as e:
-            self.fail(f"generate_request_core raised AttributeError (likely missing RPC method): {e}")
+            self.fail(f"get_checkpoint_dict raised AttributeError (likely missing RPC method): {e}")
         except Exception as e:
-            self.fail(f"generate_request_core raised unexpected exception: {e}")
+            self.fail(f"get_checkpoint_dict raised unexpected exception: {e}")
 
         # Verify the checkpoint dict has expected keys
         self.assertIn('challengeperiod', checkpoint_dict)
@@ -181,11 +177,7 @@ class TestCoreOutputs(TestBase):
 
     def test_checkpoint_dict_structure(self):
         """Test that checkpoint dict has proper structure and data."""
-        checkpoint_dict = self.core_outputs_client.generate_request_core(
-            create_production_files=True,
-            save_production_files=False,
-            upload_production_files=False
-        )
+        checkpoint_dict = self.core_outputs_client.get_checkpoint_dict()
 
         # Verify all test miners are in challengeperiod dict
         challengeperiod = checkpoint_dict.get('challengeperiod', {})
@@ -221,18 +213,6 @@ class TestCoreOutputs(TestBase):
         for hotkey in self.test_hotkeys:
             self.assertIn(hotkey, checkpoint_dict)
 
-    def test_generate_request_core_skip_file_creation(self):
-        """Test generate_request_core with create_production_files=False."""
-        checkpoint_dict = self.core_outputs_client.generate_request_core(
-            create_production_files=False,
-            save_production_files=False,
-            upload_production_files=False
-        )
-
-        # Should still return a dict
-        self.assertIsNotNone(checkpoint_dict)
-        self.assertIsInstance(checkpoint_dict, dict)
-
     # ==================== Integration Test ====================
 
     def test_full_production_pipeline(self):
@@ -246,11 +226,7 @@ class TestCoreOutputs(TestBase):
 
         # Step 1: Generate checkpoint (production code path)
         try:
-            checkpoint_dict = self.core_outputs_client.generate_request_core(
-                create_production_files=True,
-                save_production_files=False,
-                upload_production_files=False
-            )
+            checkpoint_dict = self.core_outputs_client.get_checkpoint_dict()
         except Exception as e:
             self.fail(f"Production pipeline failed at checkpoint generation: {e}")
 

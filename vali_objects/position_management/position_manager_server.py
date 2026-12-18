@@ -221,9 +221,9 @@ class PositionManagerServer(RPCServerBase):
         """Get all hotkeys that have positions - delegates to manager."""
         return self._manager.get_all_hotkeys()
 
-    def get_hotkey_to_archived_positions_rpc(self):
-        """Get hotkey -> {uuid -> Position} dict for all archived positions."""
-        return self._manager.get_hotkey_to_archived_positions()
+    def get_archived_positions_for_all_miners_rpc(self) -> Dict[str, List[Position]]:
+        """Get hotkey -> sorted archived positions - delegates to manager."""
+        return self._manager.get_archived_positions_for_all_miners()
 
     def get_extreme_position_order_processed_on_disk_ms_rpc(self):
         """

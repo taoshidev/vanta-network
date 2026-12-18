@@ -670,9 +670,17 @@ class PositionManager:
         """Get all hotkeys that have live positions."""
         return list(self.hotkey_to_positions.keys())
 
-    def get_hotkey_to_archived_positions(self):
-        """Get hotkey -> {uuid -> Position} dict for all archived positions."""
-        return self.hotkey_to_archived_positions
+    def get_archived_positions_for_all_miners(self) -> Dict[str, List[Position]]:
+        """
+        Get archived positions for every miner that has any, sorted by close_ms (open last).
+
+        Builds new lists so an RPC caller's result is pickled from containers nothing else mutates.
+        """
+        return {
+            hotkey: sorted(uuid_to_pos.values(), key=lambda p: p.close_ms if p.is_closed_position else float("inf"))
+            for hotkey, uuid_to_pos in list(self.hotkey_to_archived_positions.items())
+            if uuid_to_pos
+        }
 
     def get_extreme_position_order_processed_on_disk_ms(self) -> tuple:
         """

@@ -245,9 +245,9 @@ class PositionManagerClient(RPCClientBase):
         """Get all hotkeys that have at least one position."""
         return self._server.get_all_hotkeys_rpc()
 
-    def get_hotkey_to_archived_positions(self):
-        """Get hotkey -> {uuid -> Position} dict for all archived positions."""
-        return self._server.get_hotkey_to_archived_positions_rpc()
+    def get_archived_positions_for_all_miners(self) -> Dict[str, List[Position]]:
+        """Get hotkey -> archived positions sorted by close_ms, for every miner that has any."""
+        return self._server.get_archived_positions_for_all_miners_rpc()
 
     def get_extreme_position_order_processed_on_disk_ms(self) -> tuple:
         """

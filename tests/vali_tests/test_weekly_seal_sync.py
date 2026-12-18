@@ -350,21 +350,10 @@ class TestWeeklySealAutoSync(TestBase):
         written = []
         with patch.object(ValiBkpUtils, 'write_compressed_json',
                           side_effect=lambda path, data: written.append((path, data))):
-            manager.create_and_upload_production_files(
-                eliminations=[],
-                ord_dict_hotkey_position_map={},
-                time_now=TimeUtil.now_in_millis(),
-                youngest_order_processed_ms=0,
-                oldest_order_processed_ms=0,
-                challengeperiod_dict={},
-                miner_account_sizes_dict={},
-                limit_orders_dict={},
-                save_to_disk=True,
-                upload_to_gcloud=False,
-            )
+            manager.refresh_outputs(upload=False)
 
-        self.assertTrue(written)
-        checkpoint = written[0][1]
+        checkpoint_path = ValiBkpUtils.get_vcp_output_path(running_unit_tests=True)
+        checkpoint = next(data for path, data in written if path == checkpoint_path)
         self.assertIn('weekly_seals', checkpoint)
         self.assertIn(str(WEEK_0), checkpoint['weekly_seals']['sealed'][self.HOTKEY])
         self.assertEqual(len(checkpoint['weekly_seals']['settled'][self.HOTKEY]), 1)
