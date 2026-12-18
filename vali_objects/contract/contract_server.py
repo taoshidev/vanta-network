@@ -160,10 +160,12 @@ class ContractServer(RPCServerBase):
                                         confirmed_collateral_pct: Optional[float] = None,
                                         account_size: Optional[int] = None, coldkey: Optional[str] = None,
                                         burn_consent: bool = False, netuid: Optional[int] = None,
-                                        referral_hotkey: Optional[str] = None) -> tuple:
+                                        referral_hotkey: Optional[str] = None,
+                                        burn_tx_hashes: Optional[list] = None) -> tuple:
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
         return self._manager.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct,
-                                                         account_size, coldkey, burn_consent, netuid, referral_hotkey)
+                                                         account_size, coldkey, burn_consent, netuid, referral_hotkey,
+                                                         burn_tx_hashes)
 
     def quote_standard_miner_opening_rpc(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
         """What opening a standard miner's account would give now, by drawdown tier. Read only."""

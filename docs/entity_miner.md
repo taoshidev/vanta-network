@@ -52,7 +52,8 @@ The PEM's interface creates the trader's keys **on the trader's device** and pre
 |------|----------------|--------------|
 | Register the hotkey on the subnet | The trader's coldkey (`burned_register`) | The chain |
 | Deposit collateral | The trader's coldkey signs the stake transfer extrinsic | `POST /collateral/deposit` |
-| Open the standard account | The trader's coldkey signs the opening request, naming the PEM as `referral_hotkey` | `POST /account/open` |
+| Or, instead of the deposit, burn the theta | Any EVM wallet (the trader's or the PEM's) calls the staking precompile's `burnAlpha` or `addStakeBurn` on the trader's hotkey and this subnet | The chain (EVM) |
+| Open the standard account | The trader's coldkey signs the opening request, naming the PEM as `referral_hotkey`, with `burn_tx_hashes` when the theta was burned | `POST /account/open` |
 | Withdraw collateral | The trader's coldkey signs the withdrawal request | `POST /collateral/withdraw` |
 
 These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_VERSION`, so a PEM's client sends a version at or above it. See [validator_rest_server.md](validator_rest_server.md).

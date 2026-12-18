@@ -30,6 +30,7 @@ from shared_objects.subtensor_ops.subtensor_ops_client import SubtensorOpsClient
 from shared_objects.locks.position_lock_client import PositionLockClient
 from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient
 from vali_objects.contract.contract_client import ContractClient
+from vali_objects.contract.miner_burn import normalize_tx_hash
 from vali_objects.miner_account.standard_miner import highest_quoted_collateral_pct, is_valid_confirmed_collateral_pct
 from vali_objects.data_export.core_outputs_client import CoreOutputsClient
 from vali_objects.enums.miner_bucket_enum import EXISTING_RULES_BUCKETS, MinerBucket
@@ -1790,7 +1791,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     def open_account(self):
         """
         Open the trading account of a miner registered after the standard miner cutoff block, by the mothership, on all
-        markets, locking collateral at today's theta price. The miner deposits collateral first.
+        markets, at today's theta price. The miner deposits collateral first; from the burn start it may instead burn
+        the theta itself first, from its EVM wallet through the staking precompile on this hotkey and subnet, and send
+        the transactions as burn_tx_hashes.
 
         Example:
         curl -X POST http://localhost:48888/account/open \\
@@ -1816,10 +1819,15 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and an
         opening while the launch promotion runs takes its discount, once per miner_coldkey;
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher.
-        burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its collateral and the
-        subnet the request is for (an opening under the burn rules needs both: burn_collateral true and the
-        validator's netuid); referral_hotkey, when sent, is the permissionless entity miner that referred the miner,
-        recorded on the account for good. The signature is the coldkey's over the sorted JSON of an action,
+        burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its deposited
+        collateral and the subnet the request is for (an opening under the burn rules from a deposit needs both:
+        burn_collateral true and the validator's netuid). burn_tx_hashes (1 to ValiConfig.STANDARD_MINER_MAX_BURN_TXS
+        EVM transaction hashes, with netuid) are the burns of a miner that burned the theta itself instead: the account
+        opens on what they burned on miner_hotkey and this subnet, read from the chain once final
+        (vali_objects/contract/miner_burn.py), with nothing deposited; a burn that does not open an account now stays
+        the hotkey's and can be sent again. referral_hotkey, when sent, is the permissionless entity miner that
+        referred the miner, recorded on the account for good. The signature is the coldkey's over the sorted JSON of an
+        action,
         "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
         whichever of the optional fields the request carries; a request carrying none of them may be signed without
         the action (vanta-cli before 3.4.0). nonce and timestamp are single use within the NonceManager window, so
@@ -1908,10 +1916,20 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 except Exception:
                     return jsonify({'error': 'referral_hotkey must be an SS58 address'}), 400
                 signed_fields["referral_hotkey"] = data['referral_hotkey']
+            if 'burn_tx_hashes' in data:
+                # The EVM transactions in which the miner burned the theta its account opens on, signed with the rest
+                burns = data['burn_tx_hashes']
+                if (not isinstance(burns, list) or not burns
+                        or len(burns) > ValiConfig.STANDARD_MINER_MAX_BURN_TXS
+                        or any(normalize_tx_hash(tx_hash) is None for tx_hash in burns)):
+                    return jsonify({'error': f'burn_tx_hashes must be a list of 1 to '
+                                             f'{ValiConfig.STANDARD_MINER_MAX_BURN_TXS} transaction hashes '
+                                             f'(0x and 64 hex digits)'}), 400
+                signed_fields["burn_tx_hashes"] = burns
             # The signature covers the action, account_open, too; a request with none of the optional fields (vanta-cli
             # before 3.4.0) may be signed without it
             optional_sent = bool(chosen_terms) or any(
-                field in data for field in ("burn_collateral", "netuid", "referral_hotkey"))
+                field in data for field in ("burn_collateral", "netuid", "referral_hotkey", "burn_tx_hashes"))
             messages = [{**signed_fields, "action": "account_open"}] + ([] if optional_sent else [signed_fields])
             is_valid = False
             for message in messages:
@@ -1944,7 +1962,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             opened, message, account = self.contract_manager.open_standard_miner_account(
                 data['miner_hotkey'], leverage_tier, coldkey=data['miner_coldkey'],
                 burn_consent=data.get('burn_collateral') is True, netuid=data.get('netuid'),
-                referral_hotkey=data.get('referral_hotkey'), **chosen_terms)
+                referral_hotkey=data.get('referral_hotkey'), **chosen_terms,
+                **({'burn_tx_hashes': data['burn_tx_hashes']} if 'burn_tx_hashes' in data else {}))
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,

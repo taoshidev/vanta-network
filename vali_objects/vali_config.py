@@ -669,6 +669,9 @@ class ValiConfig:
     STANDARD_MINER_BURN_START_MS_TESTNET = 1796490000000  # 2026-12-05 17:00:00 UTC
     # A refund is paid over this many days: a day pays at most this share of it
     STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
+    # Under the burn rules a miner may burn the theta itself, from its EVM wallet (vali_objects/contract/miner_burn.py),
+    # instead of depositing it for the mothership to burn, and send at most this many burn transactions with its opening
+    STANDARD_MINER_MAX_BURN_TXS = 5
     # An opening burn settles from its own signed transaction, on the finalized block only, and is never given up while
     # it can still be mined; one still unsettled this long after it was signed alerts the operator (again every hour)
     STANDARD_MINER_BURN_ALERT_MS = 30 * 60 * 1000
