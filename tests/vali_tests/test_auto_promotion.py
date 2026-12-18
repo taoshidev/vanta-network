@@ -577,7 +577,7 @@ def test_the_entity_manager_waives_the_fee_and_its_collateral_check_on_request(w
     entity_manager._entity_collateral_client = MagicMock()
     entity_manager._entity_collateral_client.get_cached_collateral.return_value = 0.0
     hotkey = _add_standard(entity_manager)
-    entity_manager.get_subaccount_info_for_synthetic(hotkey).reg_fee_theta = STANDARD_SIZE / 1_500
+    entity_manager.get_subaccount_info_for_synthetic(hotkey).reg_fee_theta = STANDARD_SIZE / 2_000
     assert entity_manager.apply_bucket_account_size(hotkey, TRANSITION, 300_000)[0]
 
     success, message = entity_manager.apply_bucket_account_size(hotkey, GROW, waive_promotion_fee=waive)
@@ -622,7 +622,7 @@ def test_an_early_entity_hop_goes_onto_the_granted_size_without_charging_the_fee
     entity_manager._entity_collateral_client = MagicMock()
     entity_manager._entity_collateral_client.get_cached_collateral.return_value = 0.0
     hotkey = _add_standard(entity_manager)
-    entity_manager.get_subaccount_info_for_synthetic(hotkey).reg_fee_theta = STANDARD_SIZE / 1_500
+    entity_manager.get_subaccount_info_for_synthetic(hotkey).reg_fee_theta = STANDARD_SIZE / 2_000
     assert entity_manager.apply_bucket_account_size(hotkey, TRANSITION, 300_000)[0]
     hop_manager._entity_client = _EntityClient(entity_manager)
     _in_transition(hop_manager, hotkey=hotkey)
@@ -804,7 +804,7 @@ def test_through_refresh_a_qualifying_account_reaches_grow_on_the_next_refresh_f
     entity_manager._entity_collateral_client = MagicMock()
     entity_manager._entity_collateral_client.get_cached_collateral.return_value = 0.0
     hotkey = _add_standard(entity_manager)
-    entity_manager.get_subaccount_info_for_synthetic(hotkey).reg_fee_theta = STANDARD_SIZE / 1_500
+    entity_manager.get_subaccount_info_for_synthetic(hotkey).reg_fee_theta = STANDARD_SIZE / 2_000
     hop_manager._entity_client = _EntityClient(entity_manager)
     _seed(hop_manager, hotkey, current_equity=1.07)
 

@@ -746,11 +746,16 @@ class ValiConfig:
     # From the start, once this many standard accounts are open (record not closed, hotkey not eliminated, those opened
     # before the start included), a new opening is refused until one closes
     STANDARD_MINER_SLOT_CAP = 2_300
-    # From the start, a launch promotion takes this share off the collateral percentage of the first
-    # STANDARD_MINER_PROMO_OPENINGS discounted openings, one per coldkey. A discounted account keeps its place however
-    # it ends, and a coldkey's later accounts open at the full percentage without taking one.
+    # A launch promotion takes this share off the collateral percentage of an opening processed from
+    # STANDARD_MINER_PROMO_START_MS up to (not including) STANDARD_MINER_PROMO_END_MS, once per coldkey: a coldkey that
+    # had the discount, on an account since closed or eliminated too, opens its later accounts at the full percentage.
+    # It applies only once the drawdown tiers have started; None for either time = no promotion. Only the mothership
+    # reads the times, so a new end takes effect once the mothership runs it.
     STANDARD_MINER_PROMO_DISCOUNT = 0.2
-    STANDARD_MINER_PROMO_OPENINGS = 200
+    STANDARD_MINER_PROMO_START_MS = 1797552000000  # 2026-12-18 00:00:00 UTC
+    STANDARD_MINER_PROMO_END_MS = 1798156800000  # 2026-12-25 00:00:00 UTC
+    STANDARD_MINER_PROMO_START_MS_TESTNET = 1797465600000  # 2026-12-17 00:00:00 UTC, a day ahead of mainnet for testing
+    STANDARD_MINER_PROMO_END_MS_TESTNET = 1798156800000  # 2026-12-25 00:00:00 UTC
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.
@@ -772,6 +777,13 @@ class ValiConfig:
         if is_testnet:
             return ValiConfig.STANDARD_MINER_TIERS_START_MS_TESTNET
         return ValiConfig.STANDARD_MINER_TIERS_START_MS
+
+    @staticmethod
+    def standard_miner_promo_window_ms(is_testnet: bool = False) -> tuple[int | None, int | None]:
+        """This network's launch promotion as (start, end) in ms; there is none while either is None."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_PROMO_START_MS_TESTNET, ValiConfig.STANDARD_MINER_PROMO_END_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_PROMO_START_MS, ValiConfig.STANDARD_MINER_PROMO_END_MS
 
     # From this time (ms; the cutoff block's moment) a miner on the existing rules keeps the size in force when first
     # seen trading, and withdrawing the theta behind it closes the account. None = no new locks (written ones stay).
@@ -963,17 +975,18 @@ class ValiConfig:
 
     # CPT schedule: USD of account size per theta. Registration CPTs are keyed by the daily loss limit
     # (intraday drawdown threshold) the subaccount registered with; Instant Funded's by its EOD
-    # high-water-mark threshold. A lower CPT costs more theta per dollar.
-    STD_REG_CPT = {0.05: 1500, 0.03: 2500}
-    INSTANT_REG_CPT = {0.05: 400, 0.08: 300}
-    PRO_REG_CPT = {0.05: 3000, 0.03: 5000}  # Charged on the pro account size
+    # high-water-mark threshold. A lower CPT costs more theta per dollar. Thirds are written as fractions,
+    # not rounded, so each pro CPT stays exactly twice the standard one.
+    STD_REG_CPT = {0.05: 2_000, 0.03: 10_000 / 3}  # 3,333.33 at 3%
+    INSTANT_REG_CPT = {0.05: 1_600 / 3, 0.08: 400}  # 533.33 at 5%
+    PRO_REG_CPT = {0.05: 4_000, 0.03: 20_000 / 3}  # Charged on the pro account size; 6,666.67 at 3%
     # Account sizes at or below this register at half the standard and Instant Funded CPT (double the theta)
     REG_CPT_HALVING_THRESHOLD = 10_000
     # Margin held for a subaccount that earns payouts: its slash ceiling (account size * the bucket's 5%
     # intraday threshold, whatever daily loss limit it chose) / CPT. PRO_FUNDED uses PRO_MARGIN_CPT. Realized
     # losses are slashed at the same rate, so the most a subaccount can be slashed is the margin it holds.
-    MARGIN_CPT = 35
-    PRO_MARGIN_CPT = 70
+    MARGIN_CPT = 140 / 3  # 46.67
+    PRO_MARGIN_CPT = 280 / 3  # 93.33
 
     @staticmethod
     def std_reg_cpt(account_size: float, intraday_drawdown_threshold: float | None = None) -> float:

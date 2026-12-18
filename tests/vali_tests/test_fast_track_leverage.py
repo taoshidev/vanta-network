@@ -38,7 +38,7 @@ HALF = ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE
 
 def _funded(asset_class: MinerAssetClass, tier: int, by_class: dict | None = None,
             realized_pnl: float = 0.0) -> MinerAccount:
-    record = CollateralRecord(account_size=SIZE, account_size_theta=SIZE / 1_500, update_time_ms=NOW_MS,
+    record = CollateralRecord(account_size=SIZE, account_size_theta=SIZE / 2_000, update_time_ms=NOW_MS,
                               is_first_record=True)
     by_class = by_class or {}
     return MinerAccount(miner_hotkey=SUBACCOUNT, collateral_records=[record], asset_class=asset_class,
@@ -80,7 +80,7 @@ class TestPeakLeverageUse(_MinerAccountFilesInTempDir):
     def setUp(self):
         super().setUp()
         self.accounts = MinerAccountManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
-        self.accounts.set_miner_account_size(SUBACCOUNT, collateral_balance_theta=SIZE / 1_500,
+        self.accounts.set_miner_account_size(SUBACCOUNT, collateral_balance_theta=SIZE / 2_000,
                                              timestamp_ms=TimeUtil.now_in_millis(), account_size=SIZE)
         account = self.accounts.accounts[SUBACCOUNT]
         account.asset_class, account.miner_bucket, account.leverage_tier = (

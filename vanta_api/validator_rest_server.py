@@ -1565,7 +1565,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         collateral: the tier's limits and collateral percentage, and before the drawdown tiers' start the account size
         and locked theta, from it each fixed size ("sizes") with its deposit, its locked theta and whether the
         collateral covers it; "miner_share" is the share of every payout the account's miner would be paid, and the
-        "promo_" fields the launch discount of the hotkey's coldkey, already taken off the prices. Read only
+        "promo_" fields the launch discount of the hotkey's coldkey, already taken off the prices, and when the
+        promotion ends. Read only
         and public; vanta-cli shows it before the miner confirms a tier, and sends that tier's percentage with the
         opening.
 
@@ -1720,8 +1721,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         ValiConfig.STANDARD_MINER_ACCOUNT_SIZES) and confirmed_collateral_pct (the collateral percentage the
         miner confirmed from GET /account/quote, as a fraction: 0.014 = 1.4%) come from vanta-cli 3.4.0 on. Before the
         drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
-        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and the
-        first account of miner_coldkey takes the launch discount while discounted openings are left;
+        needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and an
+        opening while the launch promotion runs takes its discount, once per miner_coldkey;
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
         is the coldkey's over the sorted JSON of an action, "account_open", which is not sent, and leverage_tier,
         miner_coldkey, miner_hotkey, nonce, timestamp and whichever of the three the request carries; a request

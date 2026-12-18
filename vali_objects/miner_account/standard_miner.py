@@ -44,8 +44,8 @@ class StandardMinerAccount:
     # The coldkey that signed the opening, which owned the hotkey then. A record from before it was kept has none.
     opening_coldkey: Optional[str] = None
     # The share the launch promotion took off the collateral percentage at opening
-    # (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT), 0 for none. A discounted record holds one of the promotion's openings
-    # and uses up its coldkey's discount for good, whatever happens to the account.
+    # (ValiConfig.STANDARD_MINER_PROMO_DISCOUNT), 0 for none. A discounted record uses up its coldkey's discount for
+    # good, whatever happens to the account.
     promo_discount: float = 0.0
 
     def __post_init__(self):

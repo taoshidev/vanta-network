@@ -279,8 +279,8 @@ class TestEntityManagement(TestBase):
             bucket=MinerBucket.PRO_CHALLENGE_FROM_STANDARD.value, pro_account_size=500_000,
             eod_hwm_threshold=0.05)
         self.assertTrue(success, message)
-        # The promotion fee of a 3% daily loss limit account: 500K / 5,000 - 100K / 2,500
-        self.assertAlmostEqual(subaccount_info['pro_fee_theta'], 60.0)
+        # The promotion fee of a 3% daily loss limit account: 500K / 6,666.67 - 100K / 3,333.33
+        self.assertAlmostEqual(subaccount_info['pro_fee_theta'], 45.0)
         self.assertIn(f"{subaccount_info['reg_fee_theta'] + subaccount_info['pro_fee_theta']} theta", message)
         self.assertIn("pro fee", message)
         hotkey = subaccount_info['synthetic_hotkey']
@@ -304,8 +304,8 @@ class TestEntityManagement(TestBase):
         success, subaccount_info, message = self._create(
             bucket=MinerBucket.PRO_CHALLENGE_DIRECT.value, pro_account_size=250_000)
         self.assertTrue(success, message)
-        # 250K / 3,000 - 100K / 1,500 at the default 5% daily loss limit
-        self.assertAlmostEqual(subaccount_info['pro_fee_theta'], 250_000 / 3000 - 100_000 / 1500)
+        # 250K / 4,000 - 100K / 2,000 at the default 5% daily loss limit
+        self.assertAlmostEqual(subaccount_info['pro_fee_theta'], 12.5)
         hotkey = subaccount_info['synthetic_hotkey']
         self.assertEqual(self.challenge_period_client.get_miner_bucket(hotkey), MinerBucket.PRO_CHALLENGE_DIRECT)
         self.assertEqual(subaccount_info['account_size'], 250_000)
@@ -338,13 +338,13 @@ class TestEntityManagement(TestBase):
         Instant Funded CPT for their EOD threshold (omitted is 8%)."""
         from_standard = MinerBucket.PRO_CHALLENGE_FROM_STANDARD.value
         cases = (
-            ({}, 100_000 / 1500),
-            ({"intraday_drawdown_threshold": 0.03}, 100_000 / 2500),
-            ({"bucket": MinerBucket.PRO_CHALLENGE_DIRECT.value, "pro_account_size": 500_000}, 100_000 / 1500),
-            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value}, 100_000 / 300),
-            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.05}, 100_000 / 400),
-            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.08}, 100_000 / 300),
-            ({"bucket": from_standard, "pro_account_size": 500_000, "eod_hwm_threshold": 0.05}, 100_000 / 400),
+            ({}, 50.0),
+            ({"intraday_drawdown_threshold": 0.03}, 30.0),
+            ({"bucket": MinerBucket.PRO_CHALLENGE_DIRECT.value, "pro_account_size": 500_000}, 50.0),
+            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value}, 250.0),
+            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.05}, 187.5),
+            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.08}, 250.0),
+            ({"bucket": from_standard, "pro_account_size": 500_000, "eod_hwm_threshold": 0.05}, 187.5),
         )
         for kwargs, expected_theta in cases:
             with self.subTest(**kwargs):
@@ -354,8 +354,8 @@ class TestEntityManagement(TestBase):
 
     def test_small_accounts_register_at_half_the_cpt(self):
         self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
-        for bucket, expected_theta in ((MinerBucket.SUBACCOUNT_CHALLENGE, 10_000 / 750),
-                                       (MinerBucket.SUBACCOUNT_FUNDED, 10_000 / 150)):
+        for bucket, expected_theta in ((MinerBucket.SUBACCOUNT_CHALLENGE, 10.0),
+                                       (MinerBucket.SUBACCOUNT_FUNDED, 50.0)):
             with self.subTest(bucket=bucket):
                 success, subaccount_info, message = self.entity_client.create_subaccount(
                     entity_hotkey=self.ENTITY_HOTKEY_1, account_size=10_000, asset_class="crypto",
@@ -378,9 +378,9 @@ class TestEntityManagement(TestBase):
     def test_create_hl_subaccount_is_priced_like_a_standard_subaccount(self):
         self.entity_client.register_entity(entity_hotkey=self.ENTITY_HOTKEY_1)
         cases = (
-            ({}, 100_000 / 1500, None),
-            ({"intraday_drawdown_threshold": 0.03}, 100_000 / 2500, 0.03),
-            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.05}, 100_000 / 400, 0.03),
+            ({}, 50.0, None),
+            ({"intraday_drawdown_threshold": 0.03}, 30.0, 0.03),
+            ({"bucket": MinerBucket.SUBACCOUNT_FUNDED.value, "eod_hwm_threshold": 0.05}, 187.5, 0.03),
         )
         for i, (kwargs, expected_theta, expected_intraday) in enumerate(cases):
             with self.subTest(**kwargs):
