@@ -107,6 +107,12 @@ class TestReadingABurn(unittest.TestCase):
         # The other hotkey can use it
         self.assertEqual(self._read(tx(1), hotkey=OTHER_HOTKEY), 5 * RAO)
 
+    def test_one_transaction_burning_on_several_hotkeys_credits_each_only_its_own(self):
+        # One wallet (a coldkey's many hotkeys, or a PEM onboarding traders) burns for two hotkeys in one transaction
+        self.chain.burn(tx(1), alpha_burned(3, 5 * RAO), alpha_burned(3, 7 * RAO, hotkey=OTHER_HOTKEY))
+        self.assertEqual(self._read(tx(1)), 5 * RAO)
+        self.assertEqual(self._read(tx(1), hotkey=OTHER_HOTKEY), 7 * RAO)
+
     def test_a_burn_that_is_missing_failed_or_not_final_is_refused(self):
         with self.assertRaisesRegex(miner_burn.BurnRejected, "not on chain"):
             self._read(tx(1))
