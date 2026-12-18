@@ -204,7 +204,7 @@ class TestOpening(TestBase):
                                                                                                 bad)
                 self.assertFalse(opened)
                 self.assertIn(refusal, message)
-                self.assertIn("nothing was taken", message)
+                self.assertIn("nothing more is taken", message)
                 self.assertIsNone(self.account_client.get_standard_account(NEW))
         self.elimination_client.append_elimination_row(referral, EliminationReason.MAX_TOTAL_DRAWDOWN)
         opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey=referral)
