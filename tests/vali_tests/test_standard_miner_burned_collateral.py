@@ -253,6 +253,8 @@ def bare_contract_manager() -> ValidatorContractManager:
     m.is_testnet = False
     m.running_unit_tests = False
     m.config = SimpleNamespace(netuid=8)
+    m._chain_read_failures = {}
+    m._chain_read_lock = threading.Lock()
     m._account_locks = {}
     m._account_locks_guard = threading.Lock()
     m._burn_intents = {}

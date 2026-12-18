@@ -1699,6 +1699,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Example:
         curl "http://localhost:48888/account/quote/5GhDr...?leverage_tier=3"
 
+        for_burn=true (a terminal or permissionless entity miner sizing the miner's own burn; vanta-cli never sends it):
+        the quote goes on when the deposit balance cannot be read, and is given for a hotkey not in the metagraph yet
+        (registered: false), with the launch discount of coldkey=<ss58>, the coldkey that will own it.
+
         A missing or invalid leverage_tier is a 400. A validator other than the mothership, or a service that did not
         answer, is a 503.
         """
@@ -1707,8 +1711,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         leverage_tier = request.args.get("leverage_tier", type=int)
         if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
             return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
+        for_burn = request.args.get("for_burn", "").lower() in ("1", "true")
+        coldkey = request.args.get("coldkey") or None
         try:
-            quote = self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier)
+            quote = (self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier, True, coldkey)
+                     if for_burn else self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier))
         except Exception as e:
             logger.error(f"Opening quote for {hotkey} could not be computed: {e}")
             return jsonify({'error': 'A validator service did not answer; try again shortly'}), 503
@@ -1921,7 +1928,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             try:
                 keypair = Keypair(ss58_address=data['miner_coldkey'])
                 Keypair(ss58_address=data['miner_hotkey'])
-                signature = bytes.fromhex(data['signature'])
+                signature = bytes.fromhex(str(data['signature']).removeprefix('0x'))
                 timestamp = int(data['timestamp'])
             except Exception:
                 return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
@@ -1998,9 +2005,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             nonce_key = f"{data['miner_coldkey']}::{data['miner_hotkey']}"
             # An opening bound to the miner's own burns stays valid for STANDARD_MINER_BURN_OPEN_TTL_MS and across a
-            # restart (a hotkey opens one account for good, so a replay changes nothing); any other, 5 minutes
-            nonces = (self.burn_open_nonce_manager
-                      if 'burn_tx_hashes' in data or 'burn_extrinsics' in data else self.nonce_manager)
+            # restart, and one refused may be sent again as it is (a hotkey opens one account for good, on terms its
+            # coldkey signed, so a replay changes nothing); any other, 5 minutes and once
+            bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
+            nonces = self.burn_open_nonce_manager if bound_to_burns else self.nonce_manager
             nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
@@ -2021,6 +2029,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                    if field in data})
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
+            opened, message = False, None
+        if not opened and bound_to_burns:
+            # Refused before anything was taken (the burns are only read): the same request may be sent again, for
+            # example once its burns are final or its hotkey is in the metagraph
+            nonces.release(nonce_key, str(data['nonce']))
+        if message is None:
             return jsonify({'successfully_processed': False,
                             'error_message': 'A validator service did not answer; try again shortly'}), 503
         if not opened:
