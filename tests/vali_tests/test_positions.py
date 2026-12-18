@@ -377,7 +377,6 @@ class TestPositions(TestBase):
             'position_uuid': self.DEFAULT_POSITION_UUID,
             'account_size': ValiConfig.DEFAULT_CAPITAL,
             'unrealized_pnl': 0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -401,7 +400,6 @@ class TestPositions(TestBase):
             'position_uuid': self.DEFAULT_POSITION_UUID,
             'account_size': ValiConfig.DEFAULT_CAPITAL,
             'unrealized_pnl': 0,
-            'unfilled_orders': []
         })
 
     def test_simple_long_position_with_implicit_FLAT(self):
@@ -445,7 +443,6 @@ class TestPositions(TestBase):
             'position_uuid': self.DEFAULT_POSITION_UUID,
             'account_size': ValiConfig.DEFAULT_CAPITAL,
             'unrealized_pnl': 0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -469,7 +466,6 @@ class TestPositions(TestBase):
             'position_uuid': self.DEFAULT_POSITION_UUID,
             'account_size': ValiConfig.DEFAULT_CAPITAL,
             'unrealized_pnl': 0,
-            'unfilled_orders': []
         })
 
     def test_simple_short_position_with_explicit_FLAT(self):
@@ -513,7 +509,6 @@ class TestPositions(TestBase):
             'position_uuid': self.DEFAULT_POSITION_UUID,
             'account_size': ValiConfig.DEFAULT_CAPITAL,
             'unrealized_pnl': 0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -537,7 +532,6 @@ class TestPositions(TestBase):
             'position_uuid': self.DEFAULT_POSITION_UUID,
             'account_size': ValiConfig.DEFAULT_CAPITAL,
             'unrealized_pnl': 0,
-            'unfilled_orders': []
         })
 
     def test_liquidated_long_position_with_explicit_FLAT(self):
@@ -577,7 +571,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 200000.0,
             'net_quantity': 2000.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -601,7 +594,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 200000.0,
             'net_quantity': 2000.0,
-            'unfilled_orders': []
         })
 
     def test_liquidated_short_position_with_explicit_FLAT(self):
@@ -641,7 +633,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': -100000.0,
             'net_quantity': -1000.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -665,7 +656,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': -100000.0,
             'net_quantity': -1000.0,
-            'unfilled_orders': []
         })
 
     def test_liquidated_short_position_with_no_FLAT(self):
@@ -711,7 +701,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': -100000.0,
             'net_quantity': -1000.0,
-            'unfilled_orders': []
         })
 
         # A severe adverse move drives current_return to 0 (liquidated in return terms), but
@@ -740,7 +729,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': -8890111.111111112,
             'net_value': -100000.0,
             'net_quantity': -1000.0,
-            'unfilled_orders': []
         })
 
         # Further orders are NOT rejected — the position is still open.
@@ -765,7 +753,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': -8890111.111111112,
             'net_value': -100000.0,
             'net_quantity': -1000.0,
-            'unfilled_orders': []
         })
 
     def test_liquidated_long_position_with_no_FLAT(self):
@@ -811,7 +798,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 200000.0,
             'net_quantity': 2000.0,
-            'unfilled_orders': []
         })
 
         # A severe adverse move drives current_return to 0 (liquidated in return terms), but
@@ -840,7 +826,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': -90000.0,
             'net_value': 200000.0,
             'net_quantity': 2000.0,
-            'unfilled_orders': []
         })
 
         # Further orders are NOT rejected — the position is still open.
@@ -865,7 +850,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': -90000.0,
             'net_value': 200000.0,
             'net_quantity': 2000.0,
-            'unfilled_orders': []
         })
 
     def test_simple_short_position_with_implicit_FLAT(self):
@@ -905,7 +889,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': -100000.0,
             'net_quantity': -100.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -929,7 +912,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 0.0,
             'net_quantity': 0.0,
-            'unfilled_orders': []
         })
 
     def test_invalid_leverage_order(self):
@@ -1026,7 +1008,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 100000.0,
             'net_quantity': 100.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -1050,7 +1031,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 100000.0,
             'net_value': 210000.0,
             'net_quantity': 105.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o3)
@@ -1074,7 +1054,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 0.0,
             'net_quantity': 0.0,
-            'unfilled_orders': []
         })
 
     def test_two_orders_with_a_loss(self):
@@ -1114,7 +1093,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 100000.0,
             'net_quantity': 100.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -1138,7 +1116,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 0.0,
             'net_quantity': 0.0,
-            'unfilled_orders': []
         })
 
     def test_three_orders_with_a_loss_and_then_a_gain(self):
@@ -1184,7 +1161,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 100000.0,
             'net_quantity': 100.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o2)
@@ -1208,7 +1184,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': -50000.0,
             'net_value': 60000.0,
             'net_quantity': 120.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position, o3)
@@ -1232,7 +1207,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 9166.666666666672,
             'net_value': 110000.0,
             'net_quantity': 110.0,
-            'unfilled_orders': []
         })
 
     def test_returns_on_large_price_increase(self):
@@ -1295,7 +1269,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 0.0,
             'net_quantity': 0.0,
-            'unfilled_orders': []
         })
 
     def test_returns_on_many_shorts(self):
@@ -1358,7 +1331,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 0.0,
             'net_quantity': 0.0,
-            'unfilled_orders': []
         })
 
     def test_returns_on_alternating_long_short(self):
@@ -1421,7 +1393,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': 0.0,
             'net_quantity': 0.0,
-            'unfilled_orders': []
         })
 
     def test_error_adding_mismatched_trade_pair(self):
@@ -1509,7 +1480,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': -40000.0,
             'net_quantity': -40.0,
-            'unfilled_orders': []
         })
 
         self.add_order_to_position_and_save(position2, o2)
@@ -1534,7 +1504,6 @@ class TestPositions(TestBase):
             'unrealized_pnl': 0,
             'net_value': -20000000.0,
             'net_quantity': -0.4,
-            'unfilled_orders': []
         })
 
     def test_leverage_clamping_long(self):

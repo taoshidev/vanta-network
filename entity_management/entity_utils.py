@@ -248,8 +248,7 @@ def attach_correlated_exposure_report(account_size_data: dict | None) -> None:
 
 def attach_open_brackets(dashboard: dict, hotkey: str, limit_order_client) -> None:
     """
-    Set each open position's "uo" to its open bracket orders, read from the limit order server. This replaces the copy
-    on Position.unfilled_orders, which a concurrent position save can make stale.
+    Set each open position's "uo" to its open bracket orders, read from the limit order server, which owns them.
     """
     positions = (dashboard.get("positions") or {}).get("positions")
     if not positions:
@@ -262,7 +261,6 @@ def attach_open_brackets(dashboard: dict, hotkey: str, limit_order_client) -> No
         open_brackets = {}
 
     for position in positions.values():
-        position.pop("uo", None)
         if "c" in position:  # closed
             continue
         # A bracket older than the position belonged to an earlier one

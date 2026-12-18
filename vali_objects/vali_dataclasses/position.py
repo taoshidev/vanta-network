@@ -65,9 +65,6 @@ class Position(BaseModel):
     last_price_source: PriceSource = Field(default_factory=PriceSource)
     last_quote_usd_conversion: float = 1.0
 
-    # Only used for UI to associate bracket orders
-    unfilled_orders: list = Field(default=[], exclude=True)
-
     @model_validator(mode='before')
     def add_trade_pair_to_orders_and_self(cls, values):
         tp = values['trade_pair']
@@ -91,9 +88,6 @@ class Position(BaseModel):
         values['orders'] = updated_orders
         values['trade_pair'] = trade_pair
 
-        unfilled_orders = values.get('unfilled_orders')
-        if unfilled_orders:
-            values['unfilled_orders'] = [o if isinstance(o, Order) else Order.from_dict(o) for o in unfilled_orders]
         return values
 
     def refresh_position_fee_usd(self, current_time_ms: int, hl_funding_rates: Optional[dict] = None) -> float:
@@ -265,7 +259,7 @@ class Position(BaseModel):
         d = self.model_dump(mode="json")
         return self._handle_trade_pair_encoding(d)
 
-    def to_dashboard(self, positions_time_ms: int, filled_orders, unfilled_orders) -> dict:
+    def to_dashboard(self, positions_time_ms: int, filled_orders) -> dict:
         results = {
             "tp": self.trade_pair.trade_pair,
             "t": self.position_type.name,
@@ -313,9 +307,6 @@ class Position(BaseModel):
         if filled_orders:
             results["fo"] = filled_orders
 
-        if unfilled_orders:
-            results["uo"] = unfilled_orders
-
         dashboard_fee_history = {}
         for fee_event in self.fee_history:
             fee_time_ms = fee_event.time_ms
@@ -344,25 +335,6 @@ class Position(BaseModel):
     @property
     def is_open_position(self):
         return not self.is_closed_position
-
-    def add_unfilled_order(self, order_dict: dict) -> None:
-        """Add or update an unfilled bracket order dict on this position."""
-        order_uuid = order_dict.get('order_uuid')
-        if order_uuid:
-            self.unfilled_orders = [o for o in self.unfilled_orders if o.order_uuid != order_uuid]
-            self.unfilled_orders.append(Order.from_dict(order_dict))
-
-    def remove_unfilled_order(self, order_uuid: str) -> bool:
-        """Remove an unfilled order by UUID. Returns True if found."""
-        for i, order in enumerate(self.unfilled_orders):
-            if order.order_uuid == order_uuid:
-                self.unfilled_orders.pop(i)
-                return True
-        return False
-
-    def clear_unfilled_orders(self) -> None:
-        """Clear all unfilled orders."""
-        self.unfilled_orders = []
 
     def newest_order_age_ms(self, now_ms):
         if len(self.orders) > 0:
