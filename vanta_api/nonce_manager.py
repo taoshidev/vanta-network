@@ -4,8 +4,11 @@ from typing import Dict, Set
 from time_util.time_util import TimeUtil
 
 class NonceManager:
-    def __init__(self, ttl_ms: int = 5 * 60 * 1000):  # 5 minute window
+    def __init__(self, ttl_ms: int = 5 * 60 * 1000, refuse_signed_before_start: bool = True):  # 5 minute window
         self.ttl_ms = ttl_ms
+        # False only for requests whose replay is harmless (an opening bound to the miner's own burns), which may then
+        # be signed before a restart
+        self.refuse_signed_before_start = refuse_signed_before_start
         self.used_nonces: Dict[str, Set[str]] = defaultdict(set)  # address -> nonce_set
         self.nonce_timestamps: Dict[str, Dict[str, int]] = defaultdict(dict)  # address -> {nonce: timestamp}
         self.lock = threading.Lock()
@@ -32,7 +35,7 @@ class NonceManager:
 
         # 2b. A fresh request signed before this manager started may have been used before a restart, which lost the
         # used nonces: refuse it, so the client signs a new one
-        if timestamp < self.started_ms:
+        if self.refuse_signed_before_start and timestamp < self.started_ms:
             return False, "Request signed before the server restarted. Sign it again with a new nonce and timestamp"
 
         with self.lock:
