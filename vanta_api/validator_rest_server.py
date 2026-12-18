@@ -5,7 +5,7 @@ import secrets
 import threading
 from string import hexdigits
 
-from typing import Optional
+from typing import Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import jsonify, request, Response, send_file, make_response
@@ -178,6 +178,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.network = "finney" if self.netuid == 8 else "test"
         self.nonce_manager = NonceManager()
         # Openings bound to the miner's own burns: valid longer and across a restart, since replaying one is harmless
+        # hotkey -> the newest signed timestamp of an opening bound to burns seen for it: an older one is refused, so a
+        # trader's newer opening replaces one it abandoned (in memory: a restart forgets it)
+        self._burn_open_newest: Dict[str, int] = {}
+        self._burn_open_newest_lock = threading.Lock()
         self.burn_open_nonce_manager = NonceManager(ttl_ms=ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS,
                                                     refuse_signed_before_start=False)
         self.market_order_client = MarketOrderClient()
@@ -1875,8 +1879,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
         whichever of the optional fields the request carries; a request carrying none of them may be signed without
         the action (vanta-cli before 3.4.0). nonce and timestamp are single use within the NonceManager window, so
-        every request is freshly signed. Sending the request again for an opened account finishes an opening that did
-        not finish and returns the account, whatever terms it carries.
+        every request is freshly signed; an opening bound to burns (burn_extrinsics or burn_tx_hashes) is valid an hour
+        and across a restart, its nonce is used only once it opens or is refused for good (the 400 says "retry"), and
+        one signed before the newest received for its hotkey is refused. Sending the request again for an opened
+        account finishes an opening that did not finish and returns the account, whatever terms it carries.
         A rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
         """
         if not self.contract_manager:
@@ -2009,6 +2015,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # coldkey signed, so a replay changes nothing); any other, 5 minutes and once
             bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
             nonces = self.burn_open_nonce_manager if bound_to_burns else self.nonce_manager
+            if bound_to_burns and not self._newest_burn_open(data['miner_hotkey'], timestamp):
+                return jsonify({'error': 'A newer opening was signed for this hotkey; send that one'}), 401
             nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
@@ -2030,16 +2038,32 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             opened, message = False, None
-        if not opened and bound_to_burns:
-            # Refused before anything was taken (the burns are only read): the same request may be sent again, for
-            # example once its burns are final or its hotkey is in the metagraph
+        retry = message is None or (isinstance(account, dict) and account.get('retry') is True)
+        if not opened and bound_to_burns and retry:
+            # Refused before anything was taken (the burns are only read), by what may pass later: the same request may
+            # be sent again, for example once its burns are final or its hotkey is in the metagraph
             nonces.release(nonce_key, str(data['nonce']))
         if message is None:
             return jsonify({'successfully_processed': False,
                             'error_message': 'A validator service did not answer; try again shortly'}), 503
         if not opened:
-            return jsonify({'successfully_processed': False, 'error_message': message}), 400
+            reply = {'successfully_processed': False, 'error_message': message}
+            if bound_to_burns:
+                reply['retry'] = retry
+            return jsonify(reply), 400
         return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
+
+    def _newest_burn_open(self, hotkey: str, timestamp: int) -> bool:
+        """Whether an opening bound to burns signed at timestamp is the hotkey's newest seen, recording it if so."""
+        now_ms = TimeUtil.now_in_millis()
+        with self._burn_open_newest_lock:
+            if self._burn_open_newest.get(hotkey, timestamp) > timestamp:
+                return False
+            self._burn_open_newest[hotkey] = timestamp
+            if len(self._burn_open_newest) > 10_000:
+                self._burn_open_newest = {key: at for key, at in self._burn_open_newest.items()
+                                          if now_ms - at < ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS}
+        return True
 
     def update_profile(self):
         """

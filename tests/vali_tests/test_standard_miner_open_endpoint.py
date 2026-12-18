@@ -4,6 +4,7 @@ the request the CLI signs, the tier validation, signature binding, ownership, re
 opening, a rejection and a validator service that did not answer are reported.
 """
 import json
+import threading
 import unittest
 import uuid
 from unittest.mock import MagicMock, create_autospec
@@ -38,6 +39,7 @@ def _client():
     server._contract_client.open_standard_miner_account.return_value = OPENED
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
     server.nonce_manager = NonceManager()
+    server._burn_open_newest, server._burn_open_newest_lock = {}, threading.Lock()
     server.burn_open_nonce_manager = NonceManager(ttl_ms=ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS,
                                                   refuse_signed_before_start=False)
     app = Flask(__name__)

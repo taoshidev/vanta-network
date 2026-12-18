@@ -442,6 +442,17 @@ class TestBoundedOwnershipQuery(TestBase):
         self.assertTrue(m.verify_coldkey_owns_hotkey("5CK", "5HK"))
         self.assertTrue(m._coldkey_hotkey_cache[("5CK", "5HK")])
 
+    def test_an_owner_is_cached_for_a_while_then_checked_again(self):
+        # A coldkey swap moves the hotkey to another coldkey
+        owner = ["5CK"]
+        m = self._make_manager(lambda *a, **k: owner[0])
+        self.assertTrue(m.verify_coldkey_owns_hotkey("5CK", "5HK"))
+        owner[0] = "5NewCK"
+        self.assertTrue(m.verify_coldkey_owns_hotkey("5CK", "5HK"))  # cached
+        m._coldkey_hotkey_cache_ts[("5CK", "5HK")] -= m.OWNERSHIP_CACHE_TTL_S
+        self.assertFalse(m.verify_coldkey_owns_hotkey("5CK", "5HK"))
+        self.assertNotIn(("5CK", "5HK"), m._coldkey_hotkey_cache)
+
 
 class TestSlashBurnProportion(TestBase):
     """slash_miner_collateral debits the full slash from the miner but burns only
