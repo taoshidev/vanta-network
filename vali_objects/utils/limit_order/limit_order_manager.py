@@ -3,6 +3,7 @@ import threading
 import traceback
 
 
+from entity_management.entity_utils import is_synthetic_hotkey
 from shared_objects.cache_controller import CacheController
 from time_util.time_util import TimeUtil, EQUITY_LIMIT_ONLY_SESSIONS
 from vali_objects.enums.execution_type_enum import ExecutionType
@@ -80,6 +81,13 @@ class LimitOrderManager(CacheController):
             connection_mode=connection_mode
         )
 
+        from vanta_api.websocket_notifier import WebSocketNotifierClient
+        self.websocket_notifier = WebSocketNotifierClient(
+            connection_mode=RPCConnectionMode.LOCAL if running_unit_tests else connection_mode,
+            connect_immediately=False
+        )
+
+        self.serve = serve
         self.running_unit_tests = running_unit_tests
 
         # Internal data structure: {TradePair: {hotkey: [Order]}}
@@ -994,6 +1002,9 @@ class LimitOrderManager(CacheController):
                                 self._convert_stop_limit_to_limit_order(miner_hotkey, order, TimeUtil.now_in_millis())
                             else:
                                 self._fill_limit_order_with_price_source(miner_hotkey, order, trigger_ps, trigger_price, is_taker=is_taker)
+                            # A fill sends its own update before its order is closed and its brackets are created,
+                            # and a conversion to a resting limit order sends none
+                            self._broadcast_dashboard(miner_hotkey)
                             total_filled += 1
                             # DESIGN: Break after first fill to enforce LIMIT_ORDER_FILL_INTERVAL_MS
                             # Only one order per trade pair per hotkey can fill within the interval.
@@ -1019,6 +1030,11 @@ class LimitOrderManager(CacheController):
     # ============================================================================
     # Internal Helper Methods
     # ============================================================================
+
+    def _broadcast_dashboard(self, miner_hotkey: str) -> None:
+        """Send a subaccount's dashboard to its websocket subscribers. Best effort: the notifier logs a failure."""
+        if self.serve and is_synthetic_hotkey(miner_hotkey):
+            self.websocket_notifier.broadcast_subaccount_dashboard(miner_hotkey)
 
     def _get_unfilled_orders(self, miner_hotkey: str, trade_pair: TradePair, before_ms: int = None) -> list:
         """
