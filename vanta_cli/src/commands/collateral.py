@@ -247,8 +247,10 @@ def deposit(
             # Use the new API utility
             response = make_api_request("/collateral/deposit", payload, base_url=base_url)
 
-            if response is None:
-                console.print("[yellow]⚠️ API call failed[/yellow]")
+            # No answer, or the validator could not confirm it: the signed transfer may still land
+            if response is None or response.get("outcome_unknown"):
+                console.print("[yellow]⚠️ The deposit was not confirmed and may still land. Check your collateral "
+                              "balance with `vanta collateral list` before depositing again.[/yellow]")
                 return False
             else:
                 if response.get("successfully_processed"):
@@ -264,7 +266,8 @@ def deposit(
                     return False
 
         except Exception as api_error:
-            console.print(f"[yellow]⚠️ API call failed: {api_error}[/yellow]")
+            console.print(f"[yellow]⚠️ API call failed: {api_error}. The deposit may still land; check your collateral "
+                          f"balance with `vanta collateral list` before depositing again.[/yellow]")
             return False
 
     except Exception as e:

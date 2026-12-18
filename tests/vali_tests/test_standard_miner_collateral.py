@@ -245,6 +245,7 @@ class TestWithdrawals(TestBase):
     def setUp(self):
         super().setUp()
         m = object.__new__(ValidatorContractManager)
+        m._burn_intents = {}
         m.is_mothership = True
         m.is_testnet = False  # max_theta is then MAX_COLLATERAL_BALANCE_THETA
         m.running_unit_tests = False
@@ -698,7 +699,8 @@ class TestEliminationSlash(TestBase):
                 self.assertTrue(row.collateral_slashed)
                 self.assertEqual((row.reason, row.bucket_at_elimination), (reason.value, MinerBucket.SUBACCOUNT_FUNDED))
                 self.m._contract_client.slash_miner_collateral_proportion.assert_not_called()
-                self.m._miner_account_client.close_standard_account.assert_called_once_with(HOTKEY, row.elimination_initiated_time_ms)
+                self.m._miner_account_client.close_standard_account.assert_called_once_with(
+                    HOTKEY, row.elimination_initiated_time_ms, reason=reason.value)
                 self.m._miner_account_client.set_miner_bucket.assert_called_once_with(HOTKEY, MinerBucket.ELIMINATED)
                 if reason in (EliminationReason.INACTIVE, EliminationReason.ZOMBIE, EliminationReason.DEREGISTERED):
                     # The row keeps the drawdown the closing share was measured on
@@ -986,6 +988,7 @@ class TestThroughTheServers(TestBase):
         self.contract_client.clear_test_collateral_balances()
         # This opening carries no drawdown tier terms, which only the rules before the start take
         self.contract_client.set_test_tiers_start_ms(None)
+        self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
@@ -996,6 +999,7 @@ class TestThroughTheServers(TestBase):
 
     def tearDown(self):
         self.contract_client.set_test_tiers_start_ms(None, use_config=True)
+        self.contract_client.set_test_burn_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()

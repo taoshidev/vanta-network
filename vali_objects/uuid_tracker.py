@@ -1,12 +1,16 @@
 from collections import deque
 import threading
 
+from time_util.time_util import TimeUtil
+
 class UUIDTracker:
     def __init__(self, capacity=100000):
         self.capacity = capacity
         self.uuids = deque()
         self.uuid_set = set()
         self.lock = threading.Lock()
+        # Claims live in this process only, so none from before it started survive (see check_and_add not_before_ms)
+        self.claims_since_ms = TimeUtil.now_in_millis()
 
     def add_initial_uuids(self, hk_to_positions):
         try:
@@ -36,15 +40,19 @@ class UUIDTracker:
                 self.uuids = deque(u for u in self.uuids if u != uuid)
                 self.uuid_set.remove(uuid)
 
-    def check_and_add(self, uuid) -> bool:
+    def check_and_add(self, uuid, fail_open: bool = True, not_before_ms=None) -> bool:
         """
         Atomic claim: True if `uuid` was NOT already present (now claimed — apply the order), False
         if it was (duplicate — reject). Falsy uuid is not dedup-able -> True. Mirrors
         OrderUuidDedupClient.check_and_add so the order handler is identical across the monolith
-        (this in-memory tracker) and the orders app (server-backed dedup client).
+        (this in-memory tracker) and the orders app (server-backed dedup client). fail_open is accepted
+        for that mirror; an in-process claim cannot fail. not_before_ms earlier than this process's start
+        is refused with None, as claims from before it were lost and whether the key was used is unknown.
         """
         if not uuid:
             return True
+        if not_before_ms is not None and not_before_ms < self.claims_since_ms:
+            return None
         with self.lock:
             if uuid in self.uuid_set:
                 return False

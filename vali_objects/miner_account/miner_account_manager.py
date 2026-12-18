@@ -28,7 +28,7 @@ from vali_objects.miner_account.markout import (MARKOUT_ALERT_NAMES, MARKOUT_ALE
                                                 MARKOUT_INTERVAL_S, MARKOUT_SAVE_INTERVAL_MS, MID_LOOKBACKS_MS,
                                                 MarkoutTracker, last_mid)
 from vali_objects.miner_account.speed_bump import SpeedBump
-from vali_objects.miner_account.standard_miner import StandardMinerAccount
+from vali_objects.miner_account.standard_miner import END_FIELDS, StandardMinerAccount
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.exceptions.signal_exception import SignalException
@@ -102,6 +102,7 @@ class MinerAccount:
     size_lock: Optional[AccountSizeLock] = None  # a miner on the existing rules, from the lock start on
     peak_leverage_use: float = 0.0  # the highest leverage_use() after a fill or a fee since the account was last reset
     speed_bump: Optional[SpeedBump] = None  # while on, every request is held before it is processed; None = never set
+    display_name: Optional[str] = None  # shown on the dashboard in place of the hotkey; None = never set or cleared
 
     def __post_init__(self):
         """Initialize collateral_records to empty list if None."""
@@ -305,6 +306,7 @@ class MinerAccount:
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
             'speed_bump': self.speed_bump.to_dict() if self.speed_bump else None,
+            'display_name': self.display_name,
         }
 
         if include_collateral_records:
@@ -331,6 +333,7 @@ class MinerAccount:
             'standard_account': self.standard_account.to_dict() if self.standard_account else None,
             'size_lock': self.size_lock.to_dict() if self.size_lock else None,
             'speed_bump': self.speed_bump_on,
+            'display_name': self.display_name,
             **self.leverage_limits(),
         }
 
@@ -558,6 +561,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     standard_account_raw = last_record.get("standard_account")
                     size_lock_raw = last_record.get("size_lock")
                     speed_bump_raw = last_record.get("speed_bump")
+                    display_name = last_record.get("display_name")
                 else:
                     total_realized_pnl = None
                     capital_used = None
@@ -576,6 +580,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     standard_account_raw = None
                     size_lock_raw = None
                     speed_bump_raw = None
+                    display_name = None
 
                 # Deserialize capital_used_by_class: string keys → TradePairCategory enum.
                 # Missing field (older checkpoint) → empty dict; will be lazy-backfilled by
@@ -679,6 +684,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     standard_account=standard_account,
                     size_lock=size_lock,
                     speed_bump=speed_bump,
+                    display_name=display_name,
                 )
 
             except Exception as e:
@@ -996,6 +1002,31 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
         return self._handle_incoming_broadcast(synapse_data=bumps_data, sender_hotkey=sender_hotkey,
                                                broadcast_name="SpeedBumps", update_callback=adopt)
+
+    # ==================== Display Name ====================
+
+    def set_display_name(self, hotkey: str, display_name: Optional[str]) -> Tuple[bool, str]:
+        """Set (or, with None, clear) the name an account shows on the dashboard, as the mothership alone does; the
+        others take it from its checkpoint. The caller has checked that the signing coldkey owns the account and
+        normalized the name (normalize_display_name). A name another account holds, in any case, is refused; the check is not
+        under the lock, so two accounts taking one name at the same moment may both get it."""
+        if not self.is_mothership:
+            return False, "Display names are set on the mothership"
+        if display_name is not None:
+            taken = display_name.casefold()
+            for other in list(self.accounts.values()):
+                if other.miner_hotkey != hotkey and other.display_name and other.display_name.casefold() == taken:
+                    return False, f"The display name {display_name} is taken"
+        with self._accounts_lock:
+            account = self.accounts.get(hotkey)
+            if account is None:
+                return False, f"No account for {hotkey}"
+            account.display_name = display_name
+            self._save_accounts_to_disk()
+        message = f"Set the display name of {hotkey} to {display_name}" if display_name is not None \
+            else f"Cleared the display name of {hotkey}"
+        logger.info(message)
+        return True, message
 
     def get_speed_bumped_hotkeys(self) -> List[str]:
         """The accounts whose speed bump is on, whose requests the validator holds (ValiConfig.SPEED_BUMP_MS)."""
@@ -1466,13 +1497,15 @@ class MinerAccountManager(ValidatorBroadcastBase):
             held = account.standard_account
             if held is not None:
                 reopened, held_reopened = record.reopened_at_ms or -1, held.reopened_at_ms or -1
-                if reopened < held_reopened or (reopened == held_reopened and held.is_closed and not record.is_closed):
-                    record = replace(record, closed_at_ms=held.closed_at_ms, reopened_at_ms=held.reopened_at_ms)
+                if (reopened < held_reopened or (reopened == held_reopened and held.is_closed
+                                                 and held.stage[:3] > record.stage[:3])):
+                    # A copy read before the close, its refund decision or its payment keeps them
+                    record = record.with_end_of(held)
             account.standard_account = record
             self._save_accounts_to_disk()
         self._broadcast_standard_miner_record(hotkey, record)
 
-    def close_standard_account(self, hotkey: str, closed_at_ms: int) -> bool:
+    def close_standard_account(self, hotkey: str, closed_at_ms: int, reason: Optional[str] = None) -> bool:
         """Close a standard miner's account, as the mothership alone does (the others take its broadcast). Returns
         whether the record held is closed."""
         record = self.get_standard_account(hotkey)
@@ -1483,8 +1516,41 @@ class MinerAccountManager(ValidatorBroadcastBase):
         if not self.is_mothership:
             logger.info(f"Standard miner account of {hotkey} closes when the mothership says so")
             return False
-        self.set_standard_account(hotkey, replace(record, closed_at_ms=closed_at_ms))
-        logger.info(f"Closed the standard miner account of {hotkey}")
+        self.set_standard_account(hotkey, replace(record, closed_at_ms=closed_at_ms, closed_reason=reason))
+        logger.info(f"Closed the standard miner account of {hotkey} ({reason})")
+        return True
+
+    def set_standard_refund(self, hotkey: str, refund_usd: float) -> bool:
+        """Record what a closed account that burned its collateral is refunded (0 for none), as the mothership alone
+        does, once: a decision made stands. Returns whether the record held has its refund decided."""
+        record = self.get_standard_account(hotkey)
+        if record is None or not record.burns_collateral or not record.is_closed:
+            return False
+        if record.refund_usd is not None:
+            return True
+        if not self.is_mothership:
+            logger.info(f"The refund of {hotkey} is decided by the mothership")
+            return False
+        # Counted from the first emissions ledger chunk that starts after the decision: the chunk the decision falls in
+        # carries the account's own payouts from before it
+        chunk_ms = ValiConfig.TARGET_CHECKPOINT_DURATION_MS
+        refund_from_ms = -(-TimeUtil.now_in_millis() // chunk_ms) * chunk_ms
+        self.set_standard_account(hotkey, replace(record, refund_usd=refund_usd, refund_from_ms=refund_from_ms))
+        logger.info(f"Standard miner account of {hotkey}: refund of ${refund_usd:,.2f}")
+        return True
+
+    def set_standard_refund_done(self, hotkey: str, done_ms: int) -> bool:
+        """Mark a refund fully paid, as the mothership alone does once its emissions ledger shows it received: it is never
+        paid again, whatever a later ledger holds. Returns whether the record held has it marked."""
+        record = self.get_standard_account(hotkey)
+        if record is None or not record.refund_usd or not record.is_closed:
+            return False
+        if record.refund_done_ms is not None:
+            return True
+        if not self.is_mothership:
+            return False
+        self.set_standard_account(hotkey, replace(record, refund_done_ms=done_ms))
+        logger.info(f"Standard miner account of {hotkey}: refund of ${record.refund_usd:,.2f} fully paid")
         return True
 
     def reopen_standard_account(self, hotkey: str, reopened_at_ms: int) -> bool:
@@ -1499,7 +1565,10 @@ class MinerAccountManager(ValidatorBroadcastBase):
             logger.info(f"Standard miner account of {hotkey} reopens when the mothership says so")
             return False
         reopened_at_ms = max(reopened_at_ms, (record.reopened_at_ms or 0) + 1)
-        self.set_standard_account(hotkey, replace(record, closed_at_ms=None, reopened_at_ms=reopened_at_ms))
+        # A reopened account is open again: its close and whatever refund it decided no longer stand (a refund granted
+        # is never reopened: see ValidatorRestServer._closed_by_its_miner)
+        self.set_standard_account(hotkey, replace(record, reopened_at_ms=reopened_at_ms,
+                                                  **{name: None for name in END_FIELDS}))
         logger.info(f"Reopened the standard miner account of {hotkey}")
         return True
 
@@ -1522,6 +1591,10 @@ class MinerAccountManager(ValidatorBroadcastBase):
             with self._accounts_lock:
                 account = self.get_or_create(hotkey)
                 held = account.standard_account
+                if held is not None and held.supersedes(record):
+                    # A broadcast overtaken by a later one (each is sent on its own thread): the later stands
+                    logger.info(f"Kept the later standard miner record of {hotkey} over an earlier broadcast")
+                    return
                 record = replace(record, trading_account_size=held.trading_account_size if held else None)
                 account.standard_account = record
                 if account.leverage_tier is None:

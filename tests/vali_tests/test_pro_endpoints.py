@@ -422,8 +422,10 @@ class TestGatewayPromoteEndpoint(unittest.TestCase):
         for body in ({"synthetic_hotkey": self.synthetic, "pro_account_size": GRANTED_SIZE},
                      {"synthetic_hotkey": self.synthetic}):
             with self.subTest(body=body):
-                payload = self._forward(body)[2]
+                # The validator is up before the gateway signs, as in production: its nonce manager refuses a
+                # request signed before it started
                 server, client = _validator_promote_client()
+                payload = self._forward(body)[2]
                 resp = client.post("/entity/subaccount/promote", json=payload)
                 self.assertEqual(resp.status_code, 200, resp.data)
                 promote = server._challenge_period_client.promote_subaccount

@@ -92,6 +92,9 @@ class ContractServer(RPCServerBase):
             start_server=start_server,
             start_daemon=False,  # Contract server doesn't need a daemon loop
         )
+        if not running_unit_tests and not is_backtesting:
+            # Only this process settles opening burns: others that build the manager must not send them
+            self._manager.start_burn_settler()
 
     # ==================== RPCServerBase Abstract Methods ====================
 
@@ -155,14 +158,24 @@ class ContractServer(RPCServerBase):
 
     def open_standard_miner_account_rpc(self, hotkey: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
                                         confirmed_collateral_pct: Optional[float] = None,
-                                        account_size: Optional[int] = None, coldkey: Optional[str] = None) -> tuple:
+                                        account_size: Optional[int] = None, coldkey: Optional[str] = None,
+                                        burn_consent: bool = False, netuid: Optional[int] = None,
+                                        referral_hotkey: Optional[str] = None) -> tuple:
         """Open the account a hotkey registered after the standard miner cutoff block trades on."""
         return self._manager.open_standard_miner_account(hotkey, leverage_tier, drawdown_tier, confirmed_collateral_pct,
-                                                         account_size, coldkey)
+                                                         account_size, coldkey, burn_consent, netuid, referral_hotkey)
 
     def quote_standard_miner_opening_rpc(self, hotkey: str, leverage_tier: int) -> Dict[str, Any]:
         """What opening a standard miner's account would give now, by drawdown tier. Read only."""
         return self._manager.quote_standard_miner_opening(hotkey, leverage_tier)
+
+    def has_pending_burn_rpc(self, hotkey: str) -> bool:
+        """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""
+        return self._manager.has_pending_burn(hotkey)
+
+    def close_standard_miner_account_rpc(self, hotkey: str, netuid: Optional[int] = None) -> tuple:
+        """Close, at its miner's request, an account that burned its collateral."""
+        return self._manager.close_standard_miner_account(hotkey, netuid)
 
     def receive_standard_miner_opening_rpc(
         self, synapse: template.protocol.StandardMinerOpening
@@ -183,6 +196,10 @@ class ContractServer(RPCServerBase):
     def set_test_tiers_start_ms_rpc(self, start_ms: Optional[int], use_config: bool = False) -> None:
         """Override the drawdown tiers' start (TEST ONLY - requires running_unit_tests=True)."""
         return self._manager.set_test_tiers_start_ms(start_ms, use_config)
+
+    def set_test_burn_start_ms_rpc(self, start_ms: Optional[int], use_config: bool = False) -> None:
+        """Override the opening burn's start (TEST ONLY - requires running_unit_tests=True)."""
+        return self._manager.set_test_burn_start_ms(start_ms, use_config)
 
     def set_test_collateral_balance_rpc(self, miner_hotkey: str, balance_rao: int) -> None:
         """Inject test collateral balance (TEST ONLY - requires running_unit_tests=True)."""

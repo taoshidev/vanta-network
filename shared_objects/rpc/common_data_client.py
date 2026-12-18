@@ -135,9 +135,10 @@ class CommonDataClient(RPCClientBase):
 
     # ============ Order UUID Dedup Methods (authoritative, R2.6) ============
 
-    def check_and_add_order_uuid(self, uuid) -> bool:
-        """Atomic claim: True if newly claimed (apply the order), False if duplicate (reject)."""
-        return self.call("check_and_add_order_uuid_rpc", uuid)
+    def check_and_add_order_uuid(self, uuid, not_before_ms=None) -> bool:
+        """Atomic claim: True if newly claimed (apply the order), False if duplicate (reject), None if not_before_ms
+        is earlier than the server's start (unknown whether used: reject)."""
+        return self.call("check_and_add_order_uuid_rpc", uuid, not_before_ms)
 
     def confirm_order_uuid(self, uuid) -> None:
         """Promote a provisional claim to the permanent dedup set (order committed)."""

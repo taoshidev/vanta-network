@@ -314,9 +314,13 @@ class TestRecordBroadcast(TestBase):
         closed = record(pro_account_size=PRO_SIZE, closed_at_ms=NOW_MS)
         self.assertTrue(self._receive({"hotkey": HOTKEY, "record": closed.to_dict()}))
         self.assertEqual(self.peer.get_standard_account(HOTKEY), closed)
-        # Even one at an earlier stage: the mothership's write is the latest word
+        # One at an earlier stage was overtaken by a later broadcast (each is sent on its own thread): the later stands
         self.assertTrue(self._receive({"hotkey": HOTKEY, "record": record().to_dict()}))
-        self.assertEqual(self.peer.get_standard_account(HOTKEY), record())
+        self.assertEqual(self.peer.get_standard_account(HOTKEY), closed)
+        # Unless the account was reopened since: the reopened record outranks any stage
+        reopened = record(reopened_at_ms=NOW_MS + 1)
+        self.assertTrue(self._receive({"hotkey": HOTKEY, "record": reopened.to_dict()}))
+        self.assertEqual(self.peer.get_standard_account(HOTKEY), reopened)
         # An account the peer did not have yet gets the opening tier and bucket, and trades the opening size
         live = record(opening_leverage_tier=2, pro_account_size=PRO_SIZE, trading_account_size=PRO_SIZE)
         self.assertTrue(self._receive({"hotkey": OTHER, "record": live.to_dict()}))
@@ -442,6 +446,7 @@ class TestPipelineThroughTheServers(TestBase):
         self.contract_client.clear_test_collateral_balances()
         # This opening carries no drawdown tier terms, which only the rules before the start take
         self.contract_client.set_test_tiers_start_ms(None)
+        self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
@@ -451,6 +456,7 @@ class TestPipelineThroughTheServers(TestBase):
 
     def tearDown(self):
         self.contract_client.set_test_tiers_start_ms(None, use_config=True)
+        self.contract_client.set_test_burn_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()
