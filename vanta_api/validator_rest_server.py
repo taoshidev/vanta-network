@@ -2052,7 +2052,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if bound_to_burns:
                 reply['retry'] = retry
                 if isinstance(account, dict):
-                    reply.update({field: account[field] for field in ('code', 'shortfall_theta') if field in account})
+                    reply.update({field: account[field] for field in ('code', 'shortfall_theta', 'retry_after_s')
+                                  if field in account})
             return jsonify(reply), 400
         return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
 

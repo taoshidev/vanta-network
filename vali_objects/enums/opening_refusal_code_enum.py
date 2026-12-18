@@ -11,6 +11,7 @@ class OpeningRefusalCode(str, Enum):
     BURN_NOT_READY = "burn_not_ready"                            # a burn is not on chain or final yet, or not in its block
     BURN_BLOCKS_MISSING = "burn_blocks_missing"                  # a burn extrinsic has no burn_blocks entry
     CHAIN_READ_FAILED = "chain_read_failed"                      # the burns could not be read from the chain
+    CHAIN_RATE_LIMITED = "chain_rate_limited"                    # the node limits our reads: wait retry_after_s
     BUSY = "busy"                                                # another opening, withdrawal or burn read held the turn
     SLOTS_FULL = "slots_full"                                    # every standard account slot is taken
     DEPOSIT_OPENING_PENDING = "deposit_opening_pending"          # the opening on deposited collateral is being confirmed

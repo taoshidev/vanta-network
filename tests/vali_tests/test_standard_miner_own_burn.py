@@ -23,7 +23,7 @@ from tests.vali_tests.test_standard_miner_burned_collateral import (HOTKEY, LOCK
                                                                     burned, record)
 from tests.vali_tests.test_standard_miner_open_endpoint import NO_BURN_NO_REFERRAL, _client, _quote_client
 from time_util.time_util import TimeUtil
-from vali_objects.contract import miner_burn, opening_burn
+from vali_objects.contract import miner_burn, opening_burn, validator_contract_manager
 from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
 from vali_objects.contract.validator_contract_manager import NotInMetagraph
 from vali_objects.miner_account.standard_miner import OpeningRejected, StandardMinerAccount, open_account
@@ -341,7 +341,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         m.BURN_READ_MIN_INTERVAL_S = 0.0  # its own test below
         m._burn_read_lock = threading.Lock()
         m._burn_substrate = "a connection"
-        m._burn_substrate_url = None
+        m._verified_burns = miner_burn.VerifiedBurns()
         self.chain = FakeChain()
         m._burn_web3 = MagicMock(return_value=self.chain)
         m._burn_reader = MagicMock(return_value=self.chain)
@@ -537,9 +537,10 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertFalse(opened)
         self.assertIn("could not be read from the chain", message)
         self.assertIsNone(self.m._burn_substrate)
+        self.assertFalse(self.m._burn_read_lock.locked())  # released
 
     def test_burn_reads_failing_for_five_minutes_are_alerted_once_an_hour(self):
-        self.m._burn_reader.side_effect = ConnectionError("429 Too Many Requests")
+        self.m._burn_reader.side_effect = ConnectionError("websocket closed")
         clock = [NOW_MS]
         with patch.object(TimeUtil, "now_in_millis", side_effect=lambda: clock[0]), \
                 patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS - 1):
@@ -602,6 +603,46 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.m._burn_read_times[HOTKEY] -= 60.0
         self.assertIn("not final yet", self._open(tx(1))[1])
 
+    def test_a_node_error_while_reading_is_a_chain_read_failure_not_a_burn_not_final(self):
+        self.chain.receipts[tx(1)] = {"status": 1, "blockNumber": BLOCK, "blockHash": block_hash(BLOCK)}  # no events
+        opened, message, answer = self._open(tx(1))
+        self.assertFalse(opened)
+        self.assertEqual(answer, {"retry": True, "code": OpeningRefusalCode.CHAIN_READ_FAILED})
+
+    def test_a_rate_limited_read_pauses_every_burn_read_backing_off_until_one_succeeds(self):
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+        clock = [1_000.0]
+        limited = ConnectionError("server rejected WebSocket connection: HTTP 429")
+        with patch.object(validator_contract_manager.time, "monotonic", side_effect=lambda: clock[0]):
+            for backoff in (15, 30, 60):
+                self.m._burn_reader.side_effect = limited
+                opened, message, answer = self._open(tx(1))
+                self.assertFalse(opened)
+                self.assertEqual(answer, {"retry": True, "code": OpeningRefusalCode.CHAIN_RATE_LIMITED,
+                                          "retry_after_s": backoff})
+                # Paused: nothing is read, whatever the hotkey, until the wait is over
+                self.m._burn_reader.reset_mock()
+                clock[0] += backoff - 1
+                opened, message, answer = self._open(tx(1))
+                self.assertEqual((answer["code"], answer["retry_after_s"]), (OpeningRefusalCode.CHAIN_RATE_LIMITED, 1))
+                self.assertIn("limiting our reads", message)
+                self.m._burn_reader.assert_not_called()
+                clock[0] += 1
+                self.m._burn_read_times.clear()
+            # A read that succeeds ends the back-off: the next 429 waits the first 15 seconds again
+            self.m._burn_reader.side_effect = None
+            self.assertTrue(self._open(tx(1))[0])
+            self.assertEqual(self.m._burn_rate_limit_backoff_s, 0.0)
+        self.assertFalse(self.m._burn_read_lock.locked())
+
+    def test_the_back_off_stops_at_its_max(self):
+        self.m._burn_reader.side_effect = ConnectionError("429 Too Many Requests")
+        for _ in range(8):
+            self.m._burn_reads_paused_until = 0.0
+            self.m._burn_read_times.clear()
+            self._open(tx(1))
+        self.assertEqual(self.m._burn_rate_limit_backoff_s, self.m.BURN_RATE_LIMIT_BACKOFF_MAX_S)
+
     def test_a_node_error_closes_the_connection_and_a_slow_read_keeps_it(self):
         connection = MagicMock()
         self.m._burn_substrate = connection
@@ -623,6 +664,31 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertFalse(opened)
         self.assertIn("Other burns are being read", message)
         self.assertTrue(self._open(tx(1))[0])
+
+    def test_the_verified_burns_keep_the_newest(self):
+        verified = miner_burn.VerifiedBurns(max_entries=2)
+        for n in range(3):
+            verified.put((n,), (BLOCK, n, RAO))
+        self.assertIsNone(verified.get((0,)))
+        self.assertEqual([verified.get((1,)), verified.get((2,))], [(BLOCK, 1, RAO), (BLOCK, 2, RAO)])
+
+    def test_a_burn_read_as_counting_is_not_read_again(self):
+        one = self.chain.extrinsic(1, alpha_burned(2, 4 * RAO))
+        two = self.chain.extrinsic(2, alpha_burned(4, 2 * RAO), index=4)
+        blocks = {one: block_hash(BLOCK), two: block_hash(BLOCK + 1)}  # the second names a block not on chain
+        opened, message, answer = self._open(extrinsics=[one, two], blocks=blocks)
+        self.assertFalse(opened)
+        self.assertEqual(answer["retry"], True)
+        self.assertIsNotNone(self.m._verified_burns.get((one, block_hash(BLOCK), HOTKEY, NETUID, CUTOFF)))
+        # Sent again with the right block: only the second burn is read
+        self.m._burn_read_times.clear()
+        self.chain.calls.clear()
+        opened, message, _ = self._open(extrinsics=[one, two], blocks={**blocks, two: block_hash(BLOCK)})
+        self.assertTrue(opened, message)
+        self.assertEqual(self.chain.calls.count("chain_getBlock"), 1)
+        self.assertEqual(self.m._standard_miner_opening.call_args.kwargs, {"collateral_theta": 6.0})
+        # A burn read as counting for one hotkey says nothing for another
+        self.assertIsNone(self.m._verified_burns.get((one, block_hash(BLOCK), OTHER_HOTKEY, NETUID, CUTOFF)))
 
     def test_burns_are_read_from_nodes_that_keep_old_state(self):
         for testnet in (False, True):

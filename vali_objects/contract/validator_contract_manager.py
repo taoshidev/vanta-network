@@ -13,6 +13,7 @@ This is pure business logic that can be tested independently.
 """
 import json
 import os
+import math
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
@@ -141,10 +142,17 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._burn_intents_unreadable = False
         self._burn_intents: Dict[str, dict] = self._load_burn_intents()
         # Reads of the burns miners make themselves and send with their openings (miner_burn): a websocket of their
-        # own, one read at a time, never the collateral signing connection or its lock
+        # own, one read at a time, never the collateral signing connection or its lock; the burns read as counting are
+        # kept, so an opening sent again reads only the rest
         self._burn_read_lock = threading.Lock()
         self._burn_substrate = None
         self._burn_evm = None
+        self._verified_burns = miner_burn.VerifiedBurns()
+        # After the node refuses a read for the rate of requests (HTTP 429), no burn is read until then (monotonic s),
+        # backing off from BURN_RATE_LIMIT_BACKOFF_S, doubling up to BURN_RATE_LIMIT_BACKOFF_MAX_S, until a read
+        # succeeds; under _burn_read_times_lock
+        self._burn_reads_paused_until = 0.0
+        self._burn_rate_limit_backoff_s = 0.0
         # hotkey -> when its burns were last read (monotonic s), for BURN_READ_MIN_INTERVAL_S
         self._burn_read_times: Dict[str, float] = {}
         self._burn_read_times_lock = threading.Lock()
@@ -899,6 +907,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 logger.info(f"Account opening for {hotkey} rejected: {e}")
                 message = str(e)
                 answer = {"retry": e.retry, "code": OpeningRefusalCode(e.code).value}
+                if getattr(e, "retry_after_s", None) is not None:
+                    answer["retry_after_s"] = math.ceil(e.retry_after_s)
                 if burned_theta is not None:
                     needed_usd, collateral_usd = getattr(e, "needed_usd", None), getattr(e, "collateral_usd", None)
                     if needed_usd is not None and collateral_usd:
@@ -991,6 +1001,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         # reads busy
         now = time.monotonic()
         with self._burn_read_times_lock:
+            if now < self._burn_reads_paused_until:
+                wait_s = self._burn_reads_paused_until - now
+                raise RetryLater(f"The chain node is limiting our reads; send the request again in {wait_s:.0f} "
+                                 f"seconds (nothing more is burned)", code=OpeningRefusalCode.CHAIN_RATE_LIMITED,
+                                 retry_after_s=wait_s)
             last = self._burn_read_times.get(hotkey)
             if last is not None and now - last < self.BURN_READ_MIN_INTERVAL_S:
                 raise RetryLater(f"This hotkey's burns were read moments ago; send the request again in "
@@ -1007,20 +1022,29 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         try:
             burned_rao = miner_burn.read_burns(hotkey, netuid, self._burn_web3() if tx_hashes else None,
                                                self._burn_reader(), tx_hashes=tx_hashes, extrinsics=extrinsics,
-                                               min_block=ValiConfig.standard_miner_cutoff_block(self.is_testnet))
+                                               min_block=ValiConfig.standard_miner_cutoff_block(self.is_testnet),
+                                               verified=self._verified_burns)
             self._note_chain_read("miners' burns", True)
+            with self._burn_read_times_lock:
+                self._burn_rate_limit_backoff_s = 0.0
         except miner_burn.BurnRejected as e:
-            if e.__cause__ is not None:  # a node error
-                if not isinstance(e.__cause__, TimeoutError):  # past the deadline the connection itself is fine
-                    self._drop_burn_reader()
-                self._note_chain_read("miners' burns", False, e.__cause__, endpoint)
-            raise (RetryLater if e.retry else OpeningRejected)(
-                str(e), code=OpeningRefusalCode.BURN_NOT_READY if e.retry
-                else OpeningRefusalCode.BURN_NOT_COUNTED) from e
+            if e.__cause__ is None:  # what the chain holds: the burn does not count, or not yet
+                raise (RetryLater if e.retry else OpeningRejected)(
+                    str(e), code=OpeningRefusalCode.BURN_NOT_READY if e.retry
+                    else OpeningRefusalCode.BURN_NOT_COUNTED) from e
+            # A node error
+            if not isinstance(e.__cause__, TimeoutError):  # past the deadline the connection itself is fine
+                self._drop_burn_reader()
+            self._note_chain_read("miners' burns", False, e.__cause__, endpoint)
+            if miner_burn.is_rate_limited(e.__cause__):
+                raise self._pause_burn_reads(endpoint, e.__cause__) from e
+            raise RetryLater(str(e), code=OpeningRefusalCode.CHAIN_READ_FAILED) from e
         except Exception as e:  # the connection itself failed
             self._drop_burn_reader()
             self._note_chain_read("miners' burns", False, e, endpoint)
             logger.warning(f"The burns of {hotkey} could not be read: {e}")
+            if miner_burn.is_rate_limited(e):
+                raise self._pause_burn_reads(endpoint, e) from e
             raise RetryLater("The burns could not be read from the chain; send the request again shortly (nothing "
                              "more is burned)", code=OpeningRefusalCode.CHAIN_READ_FAILED) from e
         finally:
@@ -1062,6 +1086,20 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             minutes = (now_ms - state[0]) // 60_000
         self._alert(f"Chain reads of {kind} have failed for {minutes} minutes on {endpoint} ({error}); the requests "
                     f"that need them are refused (with a request to retry) until it recovers")
+
+    def _pause_burn_reads(self, endpoint: str, error: BaseException) -> RetryLater:
+        """After the node refused a read for the rate of requests: pause every burn read, backing off, and the refusal
+        to answer the opening with."""
+        with self._burn_read_times_lock:
+            self._burn_rate_limit_backoff_s = min(self.BURN_RATE_LIMIT_BACKOFF_MAX_S,
+                                                  max(self.BURN_RATE_LIMIT_BACKOFF_S,
+                                                      self._burn_rate_limit_backoff_s * 2))
+            wait_s = self._burn_rate_limit_backoff_s
+            self._burn_reads_paused_until = max(self._burn_reads_paused_until, time.monotonic() + wait_s)
+        logger.warning(f"Burn reads are rate limited by {endpoint} ({error}); pausing them for {wait_s:.0f} seconds")
+        return RetryLater(f"The chain node is limiting our reads; send the request again in {wait_s:.0f} seconds "
+                          f"(nothing more is burned)", code=OpeningRefusalCode.CHAIN_RATE_LIMITED,
+                          retry_after_s=wait_s)
 
     def _burn_web3(self):
         """The EVM endpoint burns are read on (STANDARD_MINER_BURN_READ_ENDPOINTS). Caller holds _burn_read_lock."""
@@ -1123,6 +1161,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return True, message, record.to_dict()
 
     BURN_TOLERANCE_THETA = 1e-6
+    # After a read refused for the rate of requests, burns are not read for this long, doubling on each further refusal
+    # up to the max, until a read succeeds
+    BURN_RATE_LIMIT_BACKOFF_S = 15.0
+    BURN_RATE_LIMIT_BACKOFF_MAX_S = 300.0
     # A miner's burns short of the account by at most this share of them (a price move since the burn) are refused with
     # retry: the same request may pass if the price comes back
     BURN_SHORTFALL_RETRY = 0.05

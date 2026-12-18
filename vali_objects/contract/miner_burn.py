@@ -30,6 +30,7 @@ show its ExtrinsicSuccess or ExtrinsicFailed event, or the read is a node error 
 """
 import hashlib
 import re
+import threading
 import time
 from typing import Any, Iterable, Optional
 
@@ -89,6 +90,41 @@ def extrinsic_hash(raw_hex: str) -> str:
     """The hash of an extrinsic as the chain returns it in a block (SCALE bytes, length prefix included)."""
     return "0x" + hashlib.blake2b(bytes.fromhex(raw_hex[2:] if raw_hex.startswith("0x") else raw_hex),
                                   digest_size=32).hexdigest()
+
+
+def is_rate_limited(error: BaseException) -> bool:
+    """Whether the error, or one it was raised from, is the node refusing for the rate of requests (HTTP 429)."""
+    seen = set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        response = getattr(error, "response", None)
+        status = getattr(response, "status_code", None) or getattr(error, "status_code", None)
+        text = str(error).lower()
+        if status == 429 or "429" in text or "too many requests" in text:
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+class VerifiedBurns:
+    """The burns already read as counting, by (burn hash, block hash, hotkey, netuid, cutoff block): a burn in a
+    finalized block never changes, so an opening sent again reads only the burns it has not read yet. Holds at most
+    max_entries, dropping the oldest first. Thread-safe."""
+
+    def __init__(self, max_entries: int = 10_000):
+        self.max_entries = max_entries
+        self._burns: dict = {}
+        self._lock = threading.Lock()
+
+    def get(self, key: tuple) -> Optional[tuple]:
+        with self._lock:
+            return self._burns.get(key)
+
+    def put(self, key: tuple, burn: tuple) -> None:
+        with self._lock:
+            self._burns[key] = burn
+            while len(self._burns) > self.max_entries:
+                self._burns.pop(next(iter(self._burns)))
 
 
 class _Reads:
@@ -223,17 +259,22 @@ def read_extrinsic_burn(ext_hash: str, block_hash: str, hotkey: str, netuid: int
 
 def read_burns(hotkey: str, netuid: int, web3: Any, substrate: Any, tx_hashes: Iterable[str] = (),
                extrinsics: Iterable[tuple[str, str]] = (), min_block: Optional[int] = None,
-               deadline_s: float = READ_DEADLINE_S) -> int:
+               deadline_s: float = READ_DEADLINE_S, verified: Optional[VerifiedBurns] = None) -> int:
     """The alpha in rao burned on hotkey and netuid by the given EVM transactions and substrate extrinsics
     ((extrinsic hash, block hash) pairs), every one of which must count, each extrinsic once, or BurnRejected. A burn
     that cannot be read (a node error, or reads past deadline_s) is BurnRejected with a request to try again, whose
-    __cause__ is the error."""
+    __cause__ is the error. verified: burns already read as counting, taken without a chain read, and every burn read
+    as counting is added to it."""
     reads = _Reads(web3, substrate, deadline_s)
     burns = [(tx_hash, None) for tx_hash in tx_hashes] + list(extrinsics)
     total, seen = 0, set()
     for burn_hash, block_hash in burns:
+        key = (burn_hash, block_hash, hotkey, netuid, min_block)
+        known = verified.get(key) if verified is not None else None
         try:
-            if block_hash is None:
+            if known is not None:
+                number, index, burned = known
+            elif block_hash is None:
                 number, index, burned = read_burn(burn_hash, hotkey, netuid, reads, min_block)
             else:
                 number, index, burned = read_extrinsic_burn(burn_hash, block_hash, hotkey, netuid, reads, min_block)
@@ -247,5 +288,7 @@ def read_burns(hotkey: str, netuid: int, web3: Any, substrate: Any, tx_hashes: I
             raise BurnRejected(f"The burn {burn_hash} is named twice (an EVM transaction and its extrinsic are one "
                                f"burn): name each burn once")
         seen.add((number, index))
+        if verified is not None and known is None:
+            verified.put(key, (number, index, burned))
         total += burned
     return total

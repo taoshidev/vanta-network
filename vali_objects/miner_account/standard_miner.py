@@ -249,14 +249,17 @@ class PipelineAccountInfo:
 class OpeningRejected(ValueError):
     """An opening request the network cannot honor; the message is for the miner. retry: whether the same request may
     succeed if sent again later (RetryLater), rather than only a different one. code: a stable name for the refusal,
-    for clients to act on instead of the wording (docs/validator_rest_server.md#opening-refusal-codes)."""
+    for clients to act on instead of the wording (docs/validator_rest_server.md#opening-refusal-codes). retry_after_s:
+    how long to wait before sending it again, when known."""
     retry = False
     code = OpeningRefusalCode.REFUSED
 
-    def __init__(self, message: str = "", code: Optional[OpeningRefusalCode] = None):
+    def __init__(self, message: str = "", code: Optional[OpeningRefusalCode] = None,
+                 retry_after_s: Optional[float] = None):
         super().__init__(message)
         if code is not None:
             self.code = code
+        self.retry_after_s = retry_after_s
 
 
 class RetryLater(OpeningRejected):

@@ -256,6 +256,7 @@ def bare_contract_manager() -> ValidatorContractManager:
     m._chain_read_failures = {}
     m._chain_read_lock = threading.Lock()
     m._burn_read_times, m._burn_read_times_lock = {}, threading.Lock()
+    m._burn_reads_paused_until, m._burn_rate_limit_backoff_s = 0.0, 0.0
     m._account_locks = {}
     m._account_locks_guard = threading.Lock()
     m._burn_intents = {}
