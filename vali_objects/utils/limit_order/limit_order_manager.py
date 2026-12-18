@@ -764,6 +764,19 @@ class LimitOrderManager(CacheController):
         dashboard["limit_orders_time_ms"] = snapshot_time_ms
         return dashboard
 
+    def get_open_brackets(self, miner_hotkey: str) -> dict[str, dict[str, dict]]:
+        """All open bracket orders of a hotkey in dashboard form: {trade_pair: {order_uuid: order}}."""
+        open_brackets = {}
+        # Use list copies to avoid locking or concurrent modification error
+        for trade_pair, miner_orders in list(self._limit_orders.items()):
+            brackets = {
+                order.order_uuid: order.to_dashboard()
+                for order in list(miner_orders.get(miner_hotkey, ()))
+                if order.src == OrderSource.BRACKET_UNFILLED
+            }
+            if brackets:
+                open_brackets[trade_pair.trade_pair] = brackets
+        return open_brackets
 
     def _order_to_dict(self, order):
         """Convert order to dict for dashboard response."""

@@ -246,6 +246,35 @@ def attach_correlated_exposure_report(account_size_data: dict | None) -> None:
     )
 
 
+def attach_open_brackets(dashboard: dict, hotkey: str, limit_order_client) -> None:
+    """
+    Set each open position's "uo" to its open bracket orders, read from the limit order server. This replaces the copy
+    on Position.unfilled_orders, which a concurrent position save can make stale.
+    """
+    positions = (dashboard.get("positions") or {}).get("positions")
+    if not positions:
+        return
+
+    try:
+        open_brackets = limit_order_client.get_open_brackets(hotkey)
+    except Exception as ex:
+        logger.error(f"Error retrieving open brackets for {hotkey}: {ex}")
+        open_brackets = {}
+
+    for position in positions.values():
+        position.pop("uo", None)
+        if "c" in position:  # closed
+            continue
+        # A bracket older than the position belonged to an earlier one
+        brackets = {
+            order_uuid: bracket
+            for order_uuid, bracket in open_brackets.get(position["tp"], {}).items()
+            if bracket["p"] >= position["o"]
+        }
+        if brackets:
+            position["uo"] = brackets
+
+
 def create_subaccount_dashboard(
     synthetic_hotkey: str,
     subaccount_dashboard: dict | None,
@@ -286,6 +315,7 @@ def create_subaccount_dashboard(
     add_to_dashboard("account_size_data", miner_account_client.get_dashboard)
     attach_correlated_exposure_report(dashboard.get("account_size_data"))
     add_to_dashboard("positions", position_client.get_dashboard, positions_time_ms)
+    attach_open_brackets(dashboard, synthetic_hotkey, limit_order_client)
     add_to_dashboard("limit_orders", limit_order_client.get_dashboard, limit_orders_time_ms)
     add_to_dashboard("ledger", debt_ledger_client.get_dashboard, checkpoints_time_ms)
     add_to_dashboard("statistics", statistics_client.get_dashboard, daily_returns_time_ms)
