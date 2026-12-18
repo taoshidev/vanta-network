@@ -38,6 +38,8 @@ def _client():
     server._contract_client.open_standard_miner_account.return_value = OPENED
     server._verify_coldkey_owns_hotkey = MagicMock(return_value=True)
     server.nonce_manager = NonceManager()
+    server.burn_open_nonce_manager = NonceManager(ttl_ms=ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS,
+                                                  refuse_signed_before_start=False)
     app = Flask(__name__)
     app.config['TESTING'] = True
     app.route("/account/open", methods=["POST"])(server.open_account)

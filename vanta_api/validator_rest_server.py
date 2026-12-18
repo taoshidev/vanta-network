@@ -88,6 +88,27 @@ import logging
 from shared_objects.log import logger
 
 
+def _read_build() -> dict:
+    """The code this process runs, read once as it starts: the git commit and meta/meta.json's subnet_version, so a
+    client can tell which build answered (GET /api/health). None for what cannot be read."""
+    import subprocess
+    build = {"commit": None, "subnet_version": None}
+    try:
+        build["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ValiConfig.BASE_DIR, capture_output=True,
+                                         text=True, timeout=5).stdout.strip() or None
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(ValiConfig.BASE_DIR, "meta", "meta.json")) as f:
+            build["subnet_version"] = json.load(f).get("subnet_version")
+    except Exception:
+        pass
+    return build
+
+
+BUILD = _read_build()
+
+
 # current_equity and current_balance are recomputed from the account on every refresh, so they are
 # not settable. The manager enforces the rules between the settable fields.
 SETTABLE_DRAWDOWN_FIELDS = ('daily_open_equity', 'daily_open_balance', 'eod_hwm', 'last_eod_equity', 'last_eod_checked_ms')
@@ -156,6 +177,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.netuid = netuid if netuid is not None else (8 if is_mainnet else 116)
         self.network = "finney" if self.netuid == 8 else "test"
         self.nonce_manager = NonceManager()
+        # Openings bound to the miner's own burns: valid longer and across a restart, since replaying one is harmless
+        self.burn_open_nonce_manager = NonceManager(ttl_ms=ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS,
+                                                    refuse_signed_before_start=False)
         self.market_order_client = MarketOrderClient()
         self.data_path = ValiConfig.BASE_DIR
 
@@ -584,13 +608,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         {
             "status": "healthy",
             "service": "ValidatorRestServer",
-            "timestamp_ms": 1234567890123
+            "timestamp_ms": 1234567890123,
+            "commit": "<the git commit this process started on>",
+            "subnet_version": "8.18.0",
+            "started_ms": 1234567000000
         }
+
+        started_ms is when this server started: a request signed before it is refused (sign it again), except an
+        opening bound to the miner's own burns.
         """
         return jsonify({
             'status': 'healthy',
             'service': 'ValidatorRestServer',
-            'timestamp_ms': TimeUtil.now_in_millis()
+            'timestamp_ms': TimeUtil.now_in_millis(),
+            'commit': BUILD["commit"],
+            'subnet_version': BUILD["subnet_version"],
+            'started_ms': getattr(getattr(self, 'nonce_manager', None), 'started_ms', None),
         }), 200
 
     def rpc_health_endpoint(self):
@@ -1792,8 +1825,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         """
         Open the trading account of a miner registered after the standard miner cutoff block, by the mothership, on all
         markets, at today's theta price. The miner deposits collateral first; from the burn start it may instead burn
-        the theta itself first, from its EVM wallet through the staking precompile on this hotkey and subnet, and send
-        the transactions as burn_tx_hashes.
+        the theta itself on this hotkey and subnet, with its coldkey (SubtensorModule.add_stake_burn or burn_alpha,
+        sent as burn_extrinsics with burn_blocks) or from an EVM wallet through the staking precompile (sent as
+        burn_tx_hashes).
 
         Example:
         curl -X POST http://localhost:48888/account/open \\
@@ -1821,11 +1855,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher.
         burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its deposited
         collateral and the subnet the request is for (an opening under the burn rules from a deposit needs both:
-        burn_collateral true and the validator's netuid). burn_tx_hashes (1 to ValiConfig.STANDARD_MINER_MAX_BURN_TXS
-        EVM transaction hashes, with netuid) are the burns of a miner that burned the theta itself instead: the account
-        opens on what they burned on miner_hotkey and this subnet, read from the chain once final
-        (vali_objects/contract/miner_burn.py), with nothing deposited; a burn that does not open an account now stays
-        the hotkey's and can be sent again. referral_hotkey, when sent, is the permissionless entity miner that
+        burn_collateral true and the validator's netuid). burn_extrinsics (substrate extrinsic hashes) and
+        burn_tx_hashes (EVM transaction hashes), at most ValiConfig.STANDARD_MINER_MAX_BURN_TXS in all, with netuid,
+        are the burns of a miner that burned the theta itself instead: the account opens on what they burned on
+        miner_hotkey and this subnet, read from the chain once final (vali_objects/contract/miner_burn.py), with
+        nothing deposited; a burn that does not open an account now stays the hotkey's and can be sent again.
+        burn_blocks, not signed, maps each of burn_extrinsics to the block it landed in, so the opening can be signed
+        with the burn before it is submitted. An opening carrying burns stays valid
+        ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS (an hour) after its timestamp and across a restart of this server. referral_hotkey, when sent, is the permissionless entity miner that
         referred the miner, recorded on the account for good. The signature is the coldkey's over the sorted JSON of an
         action,
         "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
@@ -1916,20 +1953,33 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 except Exception:
                     return jsonify({'error': 'referral_hotkey must be an SS58 address'}), 400
                 signed_fields["referral_hotkey"] = data['referral_hotkey']
-            if 'burn_tx_hashes' in data:
-                # The EVM transactions in which the miner burned the theta its account opens on, signed with the rest
-                burns = data['burn_tx_hashes']
-                if (not isinstance(burns, list) or not burns
-                        or len(burns) > ValiConfig.STANDARD_MINER_MAX_BURN_TXS
-                        or any(normalize_tx_hash(tx_hash) is None for tx_hash in burns)):
-                    return jsonify({'error': f'burn_tx_hashes must be a list of 1 to '
-                                             f'{ValiConfig.STANDARD_MINER_MAX_BURN_TXS} transaction hashes '
-                                             f'(0x and 64 hex digits)'}), 400
-                signed_fields["burn_tx_hashes"] = burns
+            # The burns the miner made itself, which its account opens on, signed with the rest: EVM transactions
+            # (burn_tx_hashes) and substrate extrinsics (burn_extrinsics, by extrinsic hash, so the opening can be
+            # signed before the burn is submitted)
+            for field in ('burn_tx_hashes', 'burn_extrinsics'):
+                if field in data:
+                    burns = data[field]
+                    if (not isinstance(burns, list) or not burns
+                            or len(burns) > ValiConfig.STANDARD_MINER_MAX_BURN_TXS
+                            or any(normalize_tx_hash(burn) is None for burn in burns)):
+                        return jsonify({'error': f'{field} must be a list of 1 to '
+                                                 f'{ValiConfig.STANDARD_MINER_MAX_BURN_TXS} hashes '
+                                                 f'(0x and 64 hex digits)'}), 400
+                    signed_fields[field] = burns
+            # Where each burn extrinsic landed. Not signed: it only says where to look, and the extrinsic found there
+            # must be the signed one
+            if 'burn_blocks' in data:
+                blocks = data['burn_blocks']
+                if (not isinstance(blocks, dict) or 'burn_extrinsics' not in data
+                        or any(normalize_tx_hash(key) is None or normalize_tx_hash(value) is None
+                               for key, value in blocks.items())):
+                    return jsonify({'error': 'burn_blocks must map each of burn_extrinsics to the hash of the block it '
+                                             'landed in (0x and 64 hex digits)'}), 400
             # The signature covers the action, account_open, too; a request with none of the optional fields (vanta-cli
             # before 3.4.0) may be signed without it
             optional_sent = bool(chosen_terms) or any(
-                field in data for field in ("burn_collateral", "netuid", "referral_hotkey", "burn_tx_hashes"))
+                field in data for field in ("burn_collateral", "netuid", "referral_hotkey", "burn_tx_hashes",
+                                            "burn_extrinsics"))
             messages = [{**signed_fields, "action": "account_open"}] + ([] if optional_sent else [signed_fields])
             is_valid = False
             for message in messages:
@@ -1947,7 +1997,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
 
             nonce_key = f"{data['miner_coldkey']}::{data['miner_hotkey']}"
-            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+            # An opening bound to the miner's own burns stays valid for STANDARD_MINER_BURN_OPEN_TTL_MS and across a
+            # restart (a hotkey opens one account for good, so a replay changes nothing); any other, 5 minutes
+            nonces = (self.burn_open_nonce_manager
+                      if 'burn_tx_hashes' in data or 'burn_extrinsics' in data else self.nonce_manager)
+            nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
                 timestamp=timestamp
@@ -1963,7 +2017,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 data['miner_hotkey'], leverage_tier, coldkey=data['miner_coldkey'],
                 burn_consent=data.get('burn_collateral') is True, netuid=data.get('netuid'),
                 referral_hotkey=data.get('referral_hotkey'), **chosen_terms,
-                **({'burn_tx_hashes': data['burn_tx_hashes']} if 'burn_tx_hashes' in data else {}))
+                **{field: data[field] for field in ('burn_tx_hashes', 'burn_extrinsics', 'burn_blocks')
+                   if field in data})
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
             return jsonify({'successfully_processed': False,

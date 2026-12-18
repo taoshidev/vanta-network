@@ -63,9 +63,11 @@ class StandardMinerAccount:
     # The permissionless entity miner the miner signed as its referral at opening: paid its referral share of the
     # account's payouts while it is active, whichever relay the miner's orders come through. Fixed for good
     referral_hotkey: Optional[str] = None
-    # The EVM transactions in which the miner burned the theta it opened on (vali_objects/contract/miner_burn.py), for
-    # anyone to check on chain. None for an account whose burn the mothership sent, or that burned nothing
+    # The burns the miner made itself and opened on (vali_objects/contract/miner_burn.py), for anyone to check on chain:
+    # EVM transaction hashes, and substrate extrinsics as "<block hash>:<extrinsic hash>". None for an account whose
+    # burn the mothership sent, or that burned nothing
     burn_tx_hashes: Optional[tuple] = None
+    burn_extrinsics: Optional[tuple] = None
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -103,14 +105,15 @@ class StandardMinerAccount:
             raise ValueError(f"closed_reason must be a string, not {self.closed_reason!r}")
         if self.referral_hotkey is not None and (not isinstance(self.referral_hotkey, str) or not self.referral_hotkey):
             raise ValueError(f"referral_hotkey must be a hotkey, not {self.referral_hotkey!r}")
-        if self.burn_tx_hashes is not None:
+        for name in ("burn_tx_hashes", "burn_extrinsics"):
+            value = getattr(self, name)
+            if value is None:
+                continue
             # Saved as a JSON list, loaded back as a tuple so the frozen record stays hashable
-            if (isinstance(self.burn_tx_hashes, str) or not isinstance(self.burn_tx_hashes, (list, tuple))
-                    or not self.burn_tx_hashes
-                    or not all(isinstance(h, str) and h for h in self.burn_tx_hashes)):
-                raise ValueError(f"burn_tx_hashes must be a non-empty list of transaction hashes, not "
-                                 f"{self.burn_tx_hashes!r}")
-            object.__setattr__(self, "burn_tx_hashes", tuple(self.burn_tx_hashes))
+            if (isinstance(value, str) or not isinstance(value, (list, tuple)) or not value
+                    or not all(isinstance(h, str) and h for h in value)):
+                raise ValueError(f"{name} must be a non-empty list of burns, not {value!r}")
+            object.__setattr__(self, name, tuple(value))
         if None in (self.opened_at_ms, self.opening_leverage_tier, self.asset_class, self.account_size,
                     self.locked_theta, self.opening_price_usd):
             raise ValueError("a required field of the record is None")
@@ -139,6 +142,11 @@ class StandardMinerAccount:
         """Whether the account burned its collateral at opening (no collateral at risk in the contract: its cost is
         refunded or not when it ends)."""
         return self.burned_theta is not None
+
+    @property
+    def burned_by_miner(self) -> bool:
+        """Whether the account opened on burns the miner made itself rather than a deposit the mothership burned."""
+        return bool(self.burn_tx_hashes or self.burn_extrinsics)
 
     @property
     def cost_usd(self) -> Optional[float]:

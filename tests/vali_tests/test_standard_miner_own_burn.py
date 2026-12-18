@@ -1,11 +1,11 @@
 """
 A standard account opened on a burn the miner made itself (vali_objects/contract/miner_burn.py): the miner, or a
-terminal or permissionless entity miner on its behalf, burns theta from an EVM wallet through the staking precompile on
-the hotkey it opens, and sends the transaction hashes with the coldkey-signed opening. The mothership reads the burn
-from the chain (a finalized status-1 receipt, then the AlphaBurned events of the same extrinsic on that hotkey and
-subnet) and opens on it, signing and sending nothing. The deposit route (vanta-cli, the mothership burning out of the
-collateral contract) is unchanged and tested in test_standard_miner_burned_collateral.py. The chain is faked at the
-web3 and substrate reads.
+terminal or permissionless entity miner on its behalf, burns theta on the hotkey it opens, with its coldkey (a substrate
+extrinsic, sent as burn_extrinsics with burn_blocks) or from an EVM wallet through the staking precompile (sent as
+burn_tx_hashes), with the coldkey-signed opening. The mothership reads the burn from the chain (a finalized block, then
+the AlphaBurned events of that extrinsic on that hotkey and subnet) and opens on it, signing and sending nothing. The
+deposit route (vanta-cli, the mothership burning out of the collateral contract) is unchanged and tested in
+test_standard_miner_burned_collateral.py. The chain is faked at the web3 and substrate reads.
 """
 import json
 import threading
@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from bittensor_wallet import Keypair
+from flask import Flask
 from web3.exceptions import TransactionNotFound
 
 from tests.vali_tests.base_objects.test_base import TestBase
@@ -25,17 +26,32 @@ from time_util.time_util import TimeUtil
 from vali_objects.contract import miner_burn
 from vali_objects.miner_account.standard_miner import OpeningRejected, StandardMinerAccount
 from vali_objects.vali_config import ValiConfig
+from vanta_api import validator_rest_server
 
 NETUID = 8
 CUTOFF = ValiConfig.standard_miner_cutoff_block(False)
 BLOCK = CUTOFF + 200_000
 RAO = 10 ** 9
-EVM_ACCOUNT = "5HZ2P3CGAxvGffCGsHhmy22ugSuwRjzuoSjaSK3cegXccnn9"  # the burning wallet's mapped account; never checked
+COLDKEY_ACCOUNT = "5HZ2P3CGAxvGffCGsHhmy22ugSuwRjzuoSjaSK3cegXccnn9"  # whoever burned; never checked
 OTHER_HOTKEY = "another_hotkey"
+MINUTE_MS = 60_000
 
 
 def tx(n: int) -> str:
     return "0x" + f"{n:064x}"
+
+
+def block_hash(number: int, fork: bool = False) -> str:
+    return "0x" + f"{number + (1 << 40 if fork else 0):064x}"
+
+
+def raw_extrinsic(n: int) -> str:
+    """A signed extrinsic as a block holds it (any bytes will do: only its hash is matched)."""
+    return "0x" + f"{n:080x}"
+
+
+def ext(n: int) -> str:
+    return miner_burn.extrinsic_hash(raw_extrinsic(n))
 
 
 def executed(index: int, tx_hash: str) -> dict:
@@ -52,21 +68,40 @@ def alpha_burned(index: int, rao: int, hotkey: str = HOTKEY, netuid: int = NETUI
     """A SubtensorModule.AlphaBurned event as the chain returns it (attributes a tuple)."""
     return {"phase": {"ApplyExtrinsic": index}, "extrinsic_idx": index,
             "event": {"module_id": "SubtensorModule", "event_id": "AlphaBurned",
-                      "attributes": (EVM_ACCOUNT, hotkey, rao, netuid)}}
+                      "attributes": (COLDKEY_ACCOUNT, hotkey, rao, netuid)}}
+
+
+def system(index: int, name: str) -> dict:
+    return {"phase": {"ApplyExtrinsic": index}, "extrinsic_idx": index,
+            "event": {"module_id": "System", "event_id": name, "attributes": {}}}
 
 
 class FakeChain:
-    """The web3 and substrate reads of a few blocks: receipts by hash, the finalized head, block hashes, events."""
+    """The web3 and substrate reads of a few blocks: receipts, blocks with their extrinsics, events, the finalized
+    head. A block's canonical hash is block_hash(number); a forked one's, block_hash(number, fork=True)."""
 
     def __init__(self, finalized: int = BLOCK + 10):
-        self.receipts, self.events, self.finalized = {}, {}, finalized
-        self.forked = set()  # blocks whose canonical hash is not the receipt's
+        self.receipts, self.events, self.extrinsics, self.finalized = {}, {}, {}, finalized
+        self.forked = set()  # blocks whose receipt names the forked hash
         self.eth = SimpleNamespace(get_transaction_receipt=self._receipt, get_block=self._block)
 
     def burn(self, tx_hash: str, *events, block: int = BLOCK, index: int = 3, status: int = 1):
-        self.receipts[tx_hash] = {"status": status, "blockNumber": block, "blockHash": f"0xb{block}"}
+        """An EVM burn transaction."""
+        self.receipts[tx_hash] = {"status": status, "blockNumber": block,
+                                  "blockHash": block_hash(block, fork=block in self.forked)}
         self.events.setdefault(block, []).extend([executed(index, tx_hash), *events])
 
+    def extrinsic(self, n: int, *events, block: int = BLOCK, index: int = 2, failed: bool = False) -> str:
+        """A substrate extrinsic at index of block, with its events; returns its hash."""
+        extrinsics = self.extrinsics.setdefault(block, [])
+        while len(extrinsics) <= index:
+            extrinsics.append(raw_extrinsic(10 ** 12 + block * 100 + len(extrinsics)))  # the block's other extrinsics
+        extrinsics[index] = raw_extrinsic(n)
+        self.events.setdefault(block, []).extend(
+            [*events, system(index, "ExtrinsicFailed" if failed else "ExtrinsicSuccess")])
+        return ext(n)
+
+    # web3
     def _receipt(self, tx_hash):
         if tx_hash not in self.receipts:
             raise TransactionNotFound(tx_hash)
@@ -75,22 +110,43 @@ class FakeChain:
     def _block(self, which):
         if which == "finalized":
             return {"number": self.finalized}
-        return {"hash": f"0xfork{which}" if which in self.forked else f"0xb{which}"}
+        return {"hash": block_hash(which)}
+
+    # substrate
+    @staticmethod
+    def _number(hash_):
+        number = int(hash_, 16)
+        return number - (1 << 40) if number >= 1 << 40 else number
+
+    def rpc_request(self, method, params):
+        if method == "chain_getFinalizedHead":
+            return {"result": block_hash(self.finalized)}
+        if method == "chain_getHeader":
+            return {"result": {"number": hex(self._number(params[0]))}}
+        if method == "chain_getBlockHash":
+            return {"result": block_hash(params[0])}
+        if method == "chain_getBlock":
+            number = self._number(params[0])
+            if number not in self.extrinsics and number not in self.events:
+                return {"result": None}
+            return {"result": {"block": {"header": {"number": hex(number)},
+                                         "extrinsics": list(self.extrinsics.get(number, []))}}}
+        raise AssertionError(f"unexpected call {method}")
 
     def get_block_hash(self, number):
-        return f"0xb{number}"
+        return block_hash(number)
 
-    def get_events(self, block_hash):
-        return self.events.get(int(block_hash[3:]), [])
+    def get_events(self, hash_):
+        return self.events.get(self._number(hash_), [])
 
 
-class TestReadingABurn(unittest.TestCase):
+class TestReadingAnEvmBurn(unittest.TestCase):
 
     def setUp(self):
         self.chain = FakeChain()
 
     def _read(self, *hashes, hotkey=HOTKEY, netuid=NETUID, min_block=CUTOFF):
-        return miner_burn.read_burns(hashes, hotkey, netuid, self.chain, self.chain, min_block)
+        return miner_burn.read_burns(hotkey, netuid, self.chain, self.chain, tx_hashes=hashes, min_block=min_block)
 
     def test_the_alpha_burned_on_the_hotkey_and_subnet_in_the_same_extrinsic_counts(self):
         self.chain.burn(tx(1), alpha_burned(3, 5 * RAO), alpha_burned(3, RAO // 2),
@@ -100,18 +156,17 @@ class TestReadingABurn(unittest.TestCase):
         self.chain.burn(tx(2), alpha_burned(5, 2 * RAO), index=5)
         self.assertEqual(self._read(tx(1), tx(2)), 7 * RAO + RAO // 2)
 
-    def test_a_burn_on_another_hotkey_or_subnet_counts_for_nothing(self):
-        self.chain.burn(tx(1), alpha_burned(3, 5 * RAO, hotkey=OTHER_HOTKEY), alpha_burned(3, 5 * RAO, netuid=9))
-        with self.assertRaisesRegex(miner_burn.BurnRejected, "burned no theta on hotkey"):
-            self._read(tx(1))
-        # The other hotkey can use it
-        self.assertEqual(self._read(tx(1), hotkey=OTHER_HOTKEY), 5 * RAO)
-
     def test_one_transaction_burning_on_several_hotkeys_credits_each_only_its_own(self):
         # One wallet (a coldkey's many hotkeys, or a PEM onboarding traders) burns for two hotkeys in one transaction
         self.chain.burn(tx(1), alpha_burned(3, 5 * RAO), alpha_burned(3, 7 * RAO, hotkey=OTHER_HOTKEY))
         self.assertEqual(self._read(tx(1)), 5 * RAO)
         self.assertEqual(self._read(tx(1), hotkey=OTHER_HOTKEY), 7 * RAO)
+
+    def test_a_burn_on_another_hotkey_or_subnet_counts_for_nothing(self):
+        self.chain.burn(tx(1), alpha_burned(3, 5 * RAO, hotkey=OTHER_HOTKEY), alpha_burned(3, 5 * RAO, netuid=9))
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "burned no theta on hotkey"):
+            self._read(tx(1))
+        self.assertEqual(self._read(tx(1), hotkey=OTHER_HOTKEY), 5 * RAO)
 
     def test_a_burn_that_is_missing_failed_or_not_final_is_refused(self):
         with self.assertRaisesRegex(miner_burn.BurnRejected, "not on chain"):
@@ -122,11 +177,11 @@ class TestReadingABurn(unittest.TestCase):
         self.chain.burn(tx(2), alpha_burned(3, 5 * RAO), block=self.chain.finalized + 1)
         with self.assertRaisesRegex(miner_burn.BurnRejected, "not final yet"):
             self._read(tx(2))
-        self.chain.burn(tx(3), alpha_burned(3, 5 * RAO), block=BLOCK + 1)
         self.chain.forked.add(BLOCK + 1)  # the receipt's block is not the finalized chain's
+        self.chain.burn(tx(3), alpha_burned(3, 5 * RAO), block=BLOCK + 1)
         with self.assertRaisesRegex(miner_burn.BurnRejected, "not final yet"):
             self._read(tx(3))
-        # Every transaction must count
+        # Every burn must count
         self.chain.burn(tx(4), alpha_burned(3, 5 * RAO), block=BLOCK + 2)
         with self.assertRaisesRegex(miner_burn.BurnRejected, "failed on chain"):
             self._read(tx(4), tx(1))
@@ -139,7 +194,7 @@ class TestReadingABurn(unittest.TestCase):
         self.assertEqual(self._read(tx(2)), 5 * RAO)
 
     def test_a_node_that_cannot_serve_the_burn_is_a_retry_not_a_refusal(self):
-        self.chain.receipts[tx(1)] = {"status": 1, "blockNumber": BLOCK, "blockHash": f"0xb{BLOCK}"}  # no events
+        self.chain.receipts[tx(1)] = {"status": 1, "blockNumber": BLOCK, "blockHash": block_hash(BLOCK)}  # no events
         with self.assertRaisesRegex(miner_burn.BurnRejected, "could not be read") as caught:
             self._read(tx(1))
         self.assertIsNotNone(caught.exception.__cause__)
@@ -158,8 +213,60 @@ class TestReadingABurn(unittest.TestCase):
                 self.assertIsNone(miner_burn.normalize_tx_hash(bad))
 
 
+class TestReadingASubstrateBurn(unittest.TestCase):
+    """A burn the coldkey signed as a substrate extrinsic (add_stake_burn, burn_alpha, or either in a batch_all with the
+    registration), found in the block it landed in."""
+
+    def setUp(self):
+        self.chain = FakeChain()
+
+    def _read(self, *extrinsics, hotkey=HOTKEY, netuid=NETUID, min_block=CUTOFF, deadline_s=30.0):
+        return miner_burn.read_burns(hotkey, netuid, None, self.chain, extrinsics=extrinsics, min_block=min_block,
+                                     deadline_s=deadline_s)
+
+    def test_the_alpha_burned_on_the_hotkey_and_subnet_by_that_extrinsic_counts(self):
+        # A batch_all of the registration and add_stake_burn: the registration fee emits no AlphaBurned
+        one = self.chain.extrinsic(1, system(2, "NeuronRegistered"), alpha_burned(2, 5 * RAO),
+                                   alpha_burned(2, 7 * RAO, hotkey=OTHER_HOTKEY), alpha_burned(2, 7 * RAO, netuid=9),
+                                   alpha_burned(3, 9 * RAO))  # another extrinsic of the block
+        self.assertEqual(self._read((one, block_hash(BLOCK))), 5 * RAO)
+        two = self.chain.extrinsic(2, alpha_burned(4, 2 * RAO), index=4)
+        self.assertEqual(self._read((one, block_hash(BLOCK)), (two, block_hash(BLOCK))), 7 * RAO)
+        self.assertEqual(self._read((one, block_hash(BLOCK)), hotkey=OTHER_HOTKEY), 7 * RAO)
+
+    def test_the_extrinsic_must_be_in_the_block_given_on_the_finalized_chain(self):
+        one = self.chain.extrinsic(1, alpha_burned(2, 5 * RAO))
+        self.chain.extrinsic(9, alpha_burned(2, 5 * RAO), block=BLOCK + 1)
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "is not in block"):
+            self._read((one, block_hash(BLOCK + 1)))
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "not on chain \\(yet\\)"):
+            self._read((one, block_hash(BLOCK + 5)))
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "is not on the finalized chain"):
+            self._read((one, block_hash(BLOCK, fork=True)))
+        late = self.chain.extrinsic(3, alpha_burned(2, 5 * RAO), block=self.chain.finalized + 1)
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "not final yet"):
+            self._read((late, block_hash(self.chain.finalized + 1)))
+
+    def test_a_failed_extrinsic_or_one_burning_elsewhere_is_refused(self):
+        failed = self.chain.extrinsic(1, failed=True)
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "failed on chain"):
+            self._read((failed, block_hash(BLOCK)))
+        elsewhere = self.chain.extrinsic(2, alpha_burned(3, 5 * RAO, hotkey=OTHER_HOTKEY), index=3)
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "burned no theta on hotkey"):
+            self._read((elsewhere, block_hash(BLOCK)))
+        early = self.chain.extrinsic(3, alpha_burned(2, 5 * RAO), block=CUTOFF - 1)
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "before standard accounts opened"):
+            self._read((early, block_hash(CUTOFF - 1)))
+
+    def test_reads_past_the_deadline_are_a_retry(self):
+        one = self.chain.extrinsic(1, alpha_burned(2, 5 * RAO))
+        with self.assertRaisesRegex(miner_burn.BurnRejected, "could not be read") as caught:
+            self._read((one, block_hash(BLOCK)), deadline_s=-1.0)
+        self.assertIsInstance(caught.exception.__cause__, TimeoutError)
+
+
 class TestOpeningOnTheMinersBurn(TestBase):
-    """open_standard_miner_account with burn_tx_hashes, on the bare manager of the deposit route's tests."""
+    """open_standard_miner_account with the miner's burns, on the bare manager of the deposit route's tests."""
 
     def setUp(self):
         super().setUp()
@@ -178,6 +285,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         m._sign_opening_burn = MagicMock(side_effect=AssertionError("a miner's burn is never signed here"))
         m._send_opening_burn = MagicMock(side_effect=AssertionError("a miner's burn is never sent here"))
         m.slash_miner_collateral = MagicMock(side_effect=AssertionError("nor slashed"))
+        m._alert = MagicMock()
         m._burn_read_lock = threading.Lock()
         m._burn_substrate = "a connection"
         m._burn_substrate_url = None
@@ -198,15 +306,17 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertGreaterEqual(collateral_theta, LOCKED)
         return record(), False
 
-    def _open(self, *hashes, netuid=NETUID):
-        return self.m.open_standard_miner_account(HOTKEY, 3, netuid=netuid, burn_tx_hashes=list(hashes))
+    def _open(self, *hashes, netuid=NETUID, extrinsics=None, blocks=None):
+        return self.m.open_standard_miner_account(HOTKEY, 3, netuid=netuid, burn_tx_hashes=list(hashes) or None,
+                                                  burn_extrinsics=extrinsics, burn_blocks=blocks)
 
-    def test_an_account_opens_on_the_theta_the_miner_burned_with_nothing_signed_or_sent(self):
+    def test_an_account_opens_on_an_evm_burn_with_nothing_signed_or_sent(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
         opened, message, account = self._open(tx(1))
         self.assertTrue(opened, message)
         self.assertEqual(account["burned_theta"], LOCKED)
         self.assertEqual(list(account["burn_tx_hashes"]), [tx(1)])
+        self.assertIsNone(account["burn_extrinsics"])
         self.assertIn(f"on the {LOCKED:.4f} theta you burned", message)
         self.assertIn(f"${LOCKED * PRICE:,.2f}, refunded", message)
         self.assertEqual(self.m._standard_miner_opening.call_args.kwargs, {"collateral_theta": LOCKED})
@@ -217,15 +327,38 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertEqual(self.m._burn_intents, {})
         self.assertEqual(self.m._opening_generation, 1)
 
-    def test_burns_in_several_transactions_add_up_and_a_burn_above_the_cost_is_not_counted(self):
+    def test_an_account_opens_on_a_burn_the_coldkey_signed(self):
+        one = self.chain.extrinsic(1, alpha_burned(2, int(LOCKED * RAO)))
+        opened, message, account = self._open(extrinsics=[one.upper().replace("0X", "0x")],
+                                              blocks={one: block_hash(BLOCK)})
+        self.assertTrue(opened, message)
+        self.assertEqual(account["burned_theta"], LOCKED)
+        self.assertEqual(list(account["burn_extrinsics"]), [f"{block_hash(BLOCK)}:{one}"])
+        self.assertIsNone(account["burn_tx_hashes"])
+        self.m._burn_web3.assert_not_called()  # no EVM read for a substrate burn
+
+    def test_burns_of_both_kinds_add_up_and_a_burn_above_the_cost_is_not_counted(self):
         self.chain.burn(tx(1), alpha_burned(3, 4 * RAO))
-        self.chain.burn(tx(2), alpha_burned(5, 2 * RAO), index=5)
-        opened, message, account = self._open(tx(1), tx(2), tx(1))  # a hash sent twice counts once
+        one = self.chain.extrinsic(1, alpha_burned(5, 2 * RAO), index=5)
+        opened, message, account = self._open(tx(1), tx(1), extrinsics=[one], blocks={one: block_hash(BLOCK)})
         self.assertTrue(opened, message)
         self.assertEqual(self.m._standard_miner_opening.call_args.kwargs, {"collateral_theta": 6.0})
         self.assertEqual(account["burned_theta"], LOCKED)  # the cost: what the account needed
-        self.assertEqual(list(account["burn_tx_hashes"]), [tx(1), tx(2)])
+        self.assertEqual((list(account["burn_tx_hashes"]), list(account["burn_extrinsics"])),
+                         ([tx(1)], [f"{block_hash(BLOCK)}:{one}"]))
         self.assertIn("the 1.0000 theta burned above what the account needed is not part of its cost", message)
+
+    def test_each_burn_extrinsic_needs_its_block_and_the_burns_are_capped_in_all(self):
+        one = self.chain.extrinsic(1, alpha_burned(2, int(LOCKED * RAO)))
+        for blocks in (None, {}, {tx(9): block_hash(BLOCK)}, {one: "not a hash"}):
+            with self.subTest(blocks=blocks):
+                opened, message, _ = self._open(extrinsics=[one], blocks=blocks)
+                self.assertFalse(opened)
+                self.assertIn("Send the block each burn extrinsic landed in", message)
+        cap = ValiConfig.STANDARD_MINER_MAX_BURN_TXS
+        opened, message, _ = self._open(*(tx(n) for n in range(cap)), extrinsics=[one], blocks={one: block_hash(BLOCK)})
+        self.assertIn(f"at most {cap} burns", message)
+        self.m._standard_miner_opening.assert_not_called()
 
     def test_a_burn_that_does_not_open_the_account_now_stays_the_hotkeys_for_a_retry(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
@@ -257,9 +390,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
                 self.assertFalse(opened)
                 self.assertIn("must sign the subnet it is for (netuid 8)", message)
         opened, message, _ = self._open("0x12")
-        self.assertIn("is not a transaction hash", message)
-        opened, message, _ = self._open(*(tx(n) for n in range(ValiConfig.STANDARD_MINER_MAX_BURN_TXS + 1)))
-        self.assertIn(f"at most {ValiConfig.STANDARD_MINER_MAX_BURN_TXS} burn transactions", message)
+        self.assertIn("is not a transaction or extrinsic hash", message)
         self.m._burn_web3.assert_not_called()
         self.m._standard_miner_opening.assert_not_called()
 
@@ -282,7 +413,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertTrue(self._open(tx(1))[0])
 
     def test_a_node_error_is_a_retry_and_drops_the_connection(self):
-        self.chain.receipts[tx(1)] = {"status": 1, "blockNumber": BLOCK, "blockHash": f"0xb{BLOCK}"}  # no events
+        self.chain.receipts[tx(1)] = {"status": 1, "blockNumber": BLOCK, "blockHash": block_hash(BLOCK)}  # no events
         opened, message, _ = self._open(tx(1))
         self.assertFalse(opened)
         self.assertIn("could not be read from the chain; send the request again shortly", message)
@@ -293,6 +424,22 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertFalse(opened)
         self.assertIn("could not be read from the chain", message)
         self.assertIsNone(self.m._burn_substrate)
+
+    def test_burn_reads_failing_for_five_minutes_are_alerted_once_an_hour(self):
+        self.m._burn_reader.side_effect = ConnectionError("429 Too Many Requests")
+        clock = [NOW_MS]
+        with patch.object(TimeUtil, "now_in_millis", side_effect=lambda: clock[0]), \
+                patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS - 1):
+            for minutes, alerts in ((0, 0), (4, 0), (5, 1), (30, 1), (66, 2)):
+                clock[0] = NOW_MS + minutes * MINUTE_MS
+                self.assertFalse(self._open(tx(1))[0])
+                self.assertEqual(self.m._alert.call_count, alerts, minutes)
+            self.assertIn("Chain reads of burn have failed for 66 minutes", self.m._alert.call_args.args[0])
+            # A success clears it: the next failure starts a new count
+            self.m._burn_reader.side_effect = None
+            self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+            self.assertTrue(self._open(tx(1))[0])
+        self.assertEqual(self.m._chain_read_failures, {})
 
     def test_an_account_already_open_is_finished_without_reading_the_burns(self):
         self.m._opening_checks.return_value = burned()
@@ -328,10 +475,10 @@ class TestTheOpeningEndpointTakesTheBurns(unittest.TestCase):
         self.server, self.client = _client()
         self.opening = self.server._contract_client.open_standard_miner_account
 
-    def _body(self, signed=None, **after_signing):
+    def _body(self, signed=None, age_ms=0, **after_signing):
         fields = {"leverage_tier": 3, "miner_coldkey": self.coldkey.ss58_address,
                   "miner_hotkey": self.hotkey.ss58_address, "nonce": uuid.uuid4().hex,
-                  "timestamp": TimeUtil.now_in_millis(), **(signed or {})}
+                  "timestamp": TimeUtil.now_in_millis() - age_ms, **(signed or {})}
         message = json.dumps({**fields, "action": "account_open"}, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         body.update(after_signing)
@@ -348,51 +495,148 @@ class TestTheOpeningEndpointTakesTheBurns(unittest.TestCase):
                                              **{**NO_BURN_NO_REFERRAL, "netuid": 8},
                                              burn_tx_hashes=[tx(1), tx(2)])
 
+    def test_burn_extrinsics_are_signed_and_their_blocks_are_not(self):
+        # The opening is signed with the burn, before it lands; the block is added once it has
+        body = self._body(signed={"burn_extrinsics": [ext(1)], "netuid": 8}, burn_blocks={ext(1): block_hash(BLOCK)})
+        status, reply = self._post(body)
+        self.assertEqual(status, 200, reply)
+        self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
+                                             **{**NO_BURN_NO_REFERRAL, "netuid": 8}, burn_extrinsics=[ext(1)],
+                                             burn_blocks={ext(1): block_hash(BLOCK)})
+
     def test_the_burns_are_bound_by_the_signature(self):
-        self.assertEqual(self._post(self._body(signed={"netuid": 8}, burn_tx_hashes=[tx(1)]))[0], 401)
-        self.assertEqual(self._post(self._body(signed={"netuid": 8, "burn_tx_hashes": [tx(1)]},
-                                               burn_tx_hashes=[tx(2)]))[0], 401)
+        for field in ("burn_tx_hashes", "burn_extrinsics"):
+            with self.subTest(field=field):
+                self.assertEqual(self._post(self._body(signed={"netuid": 8}, **{field: [tx(1)]}))[0], 401)
+                self.assertEqual(self._post(self._body(signed={"netuid": 8, field: [tx(1)]},
+                                                       **{field: [tx(2)]}))[0], 401)
         self.opening.assert_not_called()
 
     def test_malformed_burns_are_400(self):
         too_many = [tx(n) for n in range(ValiConfig.STANDARD_MINER_MAX_BURN_TXS + 1)]
-        for burns in ([], tx(1), [tx(1), "0x12"], [5], too_many, None):
-            with self.subTest(burns=burns):
-                status, reply = self._post(self._body(signed={"burn_tx_hashes": burns, "netuid": 8}))
+        for field in ("burn_tx_hashes", "burn_extrinsics"):
+            for burns in ([], tx(1), [tx(1), "0x12"], [5], too_many, None):
+                with self.subTest(field=field, burns=burns):
+                    status, reply = self._post(self._body(signed={field: burns, "netuid": 8}))
+                    self.assertEqual(status, 400, reply)
+                    self.assertIn(field, reply["error"])
+        signed = {"burn_extrinsics": [ext(1)], "netuid": 8}
+        for blocks, with_extrinsics in (([block_hash(BLOCK)], True), ({ext(1): "0x12"}, True),
+                                        ({ext(1): block_hash(BLOCK)}, False)):
+            with self.subTest(blocks=blocks, with_extrinsics=with_extrinsics):
+                status, reply = self._post(self._body(signed=signed if with_extrinsics else {"netuid": 8},
+                                                      burn_blocks=blocks))
                 self.assertEqual(status, 400, reply)
-                self.assertIn("burn_tx_hashes", reply["error"])
+                self.assertIn("burn_blocks", reply["error"])
         self.opening.assert_not_called()
+
+    def test_an_opening_bound_to_burns_stays_valid_an_hour_and_across_a_restart(self):
+        burns = {"burn_extrinsics": [ext(1)], "netuid": 8}
+        located = {"burn_blocks": {ext(1): block_hash(BLOCK)}}
+        status, reply = self._post(self._body(signed=burns, age_ms=50 * MINUTE_MS, **located))
+        self.assertEqual(status, 200, reply)
+        status, reply = self._post(self._body(signed={"netuid": 8}, age_ms=50 * MINUTE_MS))
+        self.assertEqual(status, 401)
+        self.assertIn("expired", reply["error"])
+        status, _ = self._post(self._body(signed=burns, age_ms=61 * MINUTE_MS, **located))
+        self.assertEqual(status, 401)
+        # The server restarted after both were signed: only the opening bound to burns is still taken
+        for manager in (self.server.nonce_manager, self.server.burn_open_nonce_manager):
+            manager.started_ms = TimeUtil.now_in_millis()
+        status, reply = self._post(self._body(signed=burns, age_ms=MINUTE_MS, **located))
+        self.assertEqual(status, 200, reply)
+        status, reply = self._post(self._body(signed={"netuid": 8}, age_ms=MINUTE_MS))
+        self.assertEqual(status, 401)
+        self.assertIn("restarted", reply["error"])
+        # Each nonce is still used once
+        body = self._body(signed=burns, **located)
+        self.assertEqual(self._post(body)[0], 200)
+        self.assertEqual(self._post(body)[0], 401)
+
+    def test_health_names_the_build(self):
+        with patch.object(validator_rest_server, "BUILD", {"commit": "abc123", "subnet_version": "8.18.0"}), \
+                Flask(__name__).app_context():
+            reply = validator_rest_server.ValidatorRestServer.health_endpoint(self.server)[0].get_json()
+        self.assertEqual((reply["commit"], reply["subnet_version"]), ("abc123", "8.18.0"))
+        self.assertEqual(reply["started_ms"], self.server.nonce_manager.started_ms)
+        self.assertIsNotNone(validator_rest_server.BUILD["subnet_version"])
 
 
 class TestTheRecordAndTheQuote(unittest.TestCase):
 
-    def test_the_burn_hashes_survive_the_record_round_trip(self):
-        rec = burned(burn_tx_hashes=[tx(1), tx(2)])
+    def test_the_burns_survive_the_record_round_trip(self):
+        rec = burned(burn_tx_hashes=[tx(1), tx(2)], burn_extrinsics=[f"{block_hash(BLOCK)}:{ext(1)}"])
         self.assertEqual(rec.burn_tx_hashes, (tx(1), tx(2)))
+        self.assertTrue(rec.burned_by_miner)
         again = StandardMinerAccount.from_dict(json.loads(json.dumps(rec.to_dict())))
         self.assertEqual(again, rec)
-        self.assertIsNone(record().burn_tx_hashes)
-        for bad in ("0xabc", [], [""], [5]):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                burned(burn_tx_hashes=bad)
+        self.assertFalse(burned().burned_by_miner)
+        for field in ("burn_tx_hashes", "burn_extrinsics"):
+            for bad in ("0xabc", [], [""], [5]):
+                with self.subTest(field=field, bad=bad), self.assertRaises(ValueError):
+                    burned(**{field: bad})
 
-    def test_the_quote_gives_each_size_the_theta_to_burn(self):
+    @staticmethod
+    def _quote_manager(collateral_theta):
         m = bare_contract_manager()
-        m._opening_inputs = MagicMock(return_value=(None, 0.0, PRICE))  # nothing deposited
+        m._opening_inputs = MagicMock(return_value=(None, collateral_theta, PRICE))
         m._tiers_active = MagicMock(return_value=True)
         m._cached_open_account_count = MagicMock(return_value=0)
         m._owner_coldkey = MagicMock(return_value=None)
-        m._cached_promo_usage = MagicMock(return_value=(0, frozenset()))
-        with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
-            quote = m.quote_standard_miner_opening(HOTKEY, 3)
-        self.assertTrue(quote["miner_burn_accepted"])
-        for tier, terms in quote["tiers"].items():
-            for size in terms["sizes"]:
-                with self.subTest(tier=tier, size=size["account_size"]):
-                    self.assertFalse(size["can_open"])  # by deposit
-                    self.assertAlmostEqual(size["burn_theta"], size["account_size"] * terms["collateral_pct"] / PRICE)
+        m._cached_promo_usage = MagicMock(return_value=frozenset())
+        return m
+
+    def test_the_quote_gives_each_size_the_theta_to_burn_even_without_the_balance(self):
+        for collateral, reason in ((0.0, "No collateral is posted"), (None, "could not be read; try again shortly")):
+            with self.subTest(collateral=collateral), \
+                    patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
+                m = self._quote_manager(collateral)
+                quote = m.quote_standard_miner_opening(HOTKEY, 3)
+                self.assertEqual(m._opening_inputs.call_args.kwargs, {"for_quote": True, "allow_unread_balance": True})
+                self.assertTrue(quote["miner_burn_accepted"])
+                self.assertEqual(quote["collateral_theta"], collateral)
+                for terms in quote["tiers"].values():
+                    for size in terms["sizes"]:
+                        self.assertFalse(size["can_open"])  # by deposit
+                        self.assertIn(reason, size["reason"])
+                        self.assertAlmostEqual(size["burn_theta"],
+                                               size["account_size"] * terms["collateral_pct"] / PRICE)
         with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", None):
+            m = self._quote_manager(0.0)
             self.assertFalse(m.quote_standard_miner_opening(HOTKEY, 3)["miner_burn_accepted"])
+            self.assertEqual(m._opening_inputs.call_args.kwargs, {"for_quote": True, "allow_unread_balance": False})
+
+    def test_an_unread_balance_stops_the_quote_only_before_the_burn_rules(self):
+        m = bare_contract_manager()
+        m._opening_checks = MagicMock(return_value=None)
+        m.get_miner_collateral_balance = MagicMock(return_value=None)
+        m._quote_balance_cache, m._quote_balance_cache_lock = {}, threading.Lock()
+        m._metagraph_client = MagicMock()
+        with patch("vali_objects.scoring.debt_based_scoring.DebtBasedScoring._convert_alpha_to_usd",
+                   return_value=PRICE):
+            self.assertEqual(m._opening_inputs(HOTKEY, for_quote=True, allow_unread_balance=True), (None, None, PRICE))
+            with self.assertRaisesRegex(OpeningRejected, "could not be read"):
+                m._opening_inputs(HOTKEY, for_quote=True)
+
+    def test_balance_reads_failing_for_five_minutes_are_alerted(self):
+        m = bare_contract_manager()
+        m._alert = MagicMock()
+        m._get_test_collateral_balance = MagicMock(return_value=None)
+        m.collateral_manager = MagicMock(subtensor_endpoint="wss://test.finney.opentensor.ai:443")
+        m.collateral_manager.balance_of.side_effect = ConnectionError("Internal server error")
+        clock = [NOW_MS]
+        with patch.object(TimeUtil, "now_in_millis", side_effect=lambda: clock[0]):
+            self.assertIsNone(m.get_miner_collateral_balance(HOTKEY, max_retries=1))
+            m._alert.assert_not_called()
+            clock[0] += 5 * MINUTE_MS
+            self.assertIsNone(m.get_miner_collateral_balance(HOTKEY, max_retries=1))
+            m._alert.assert_called_once()
+            self.assertIn("Chain reads of collateral balances have failed for 5 minutes on "
+                          "wss://test.finney.opentensor.ai:443", m._alert.call_args.args[0])
+            m.collateral_manager.balance_of.side_effect = None
+            m.collateral_manager.balance_of.return_value = 10 * RAO
+            self.assertEqual(m.get_miner_collateral_balance(HOTKEY, max_retries=1), 10.0)
+        self.assertEqual(m._chain_read_failures, {})
 
 
 if __name__ == "__main__":
