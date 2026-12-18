@@ -582,15 +582,9 @@ class PositionManager:
                     key = dashboard_fill_key(order.order_uuid, occurrence)
                     dashboard_filled_orders[key] = order.to_dashboard()
 
-            dashboard_unfilled_orders = {
-                order.order_uuid: order.to_dashboard()
-                for order in position.unfilled_orders
-            }
-
             dashboard_position = position.to_dashboard(
                 positions_time_ms,
-                filled_orders=dashboard_filled_orders,
-                unfilled_orders=dashboard_unfilled_orders)
+                filled_orders=dashboard_filled_orders)
 
             dashboard_positions[position.position_uuid] = dashboard_position
 
@@ -1638,41 +1632,6 @@ class PositionManager:
         logger.info(f"[DIVIDEND EX-DATE] {trade_pair_id} ${gross_dividend}/share (pay: {payment_date_str}, ex: {ex_date_str})")
 
     # ==================== Bracket Order Attachment Methods ====================
-
-    def attach_bracket_order_to_position(self, miner_hotkey: str, trade_pair_id: str, order_dict: dict) -> bool:
-        """
-        Attach a bracket order to a position. Called by LimitOrderManager.
-
-        Args:
-            miner_hotkey: The miner's hotkey
-            trade_pair_id: The trade pair ID
-            order_dict: The order as a dictionary
-
-        Returns:
-            True if successfully attached, False if no open position found
-        """
-        position = self.get_open_position_for_trade_pair(miner_hotkey, trade_pair_id)
-        if not position:
-            return False
-        position.add_unfilled_order(order_dict)
-        return True
-
-    def remove_bracket_order_from_position(self, miner_hotkey: str, trade_pair_id: str, order_uuid: str) -> bool:
-        """
-        Remove a bracket order from a position. Called by LimitOrderManager.
-
-        Args:
-            miner_hotkey: The miner's hotkey
-            trade_pair_id: The trade pair ID
-            order_uuid: The UUID of the order to remove
-
-        Returns:
-            True if found and removed, False otherwise
-        """
-        position = self.get_open_position_for_trade_pair(miner_hotkey, trade_pair_id)
-        if not position:
-            return False
-        return position.remove_unfilled_order(order_uuid)
 
     def wipe_hotkey(
         self,

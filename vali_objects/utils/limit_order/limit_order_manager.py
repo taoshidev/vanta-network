@@ -94,9 +94,6 @@ class LimitOrderManager(CacheController):
         self._closed_order_uuids: dict[str, list[str]] = {}
         self._closed_order_uuids_lock = threading.Lock()
 
-        self._needs_initial_bracket_sync = True
-        self._last_trailing_attach_ms = {}  # {order_uuid: last_write_ms}
-
         # Create dedicated locks for protecting self._limit_orders dictionary
         # Convert limit orders structure to format expected by PositionLocks
         hotkey_to_orders = {}
@@ -503,18 +500,9 @@ class LimitOrderManager(CacheController):
                         orders_list.pop(i)
                         break
                 orders_list.append(order)
-                # Update bracket order on position for edits
-                if order.execution_type == ExecutionType.BRACKET:
-                    self.position_manager.remove_bracket_order_from_position(
-                        miner_hotkey, trade_pair.trade_pair_id, order_uuid
-                    )
-                    self._attach_order_to_position(miner_hotkey, order)
             else:
                 # Append new order
                 self._limit_orders[trade_pair][miner_hotkey].append(order)
-                # Attach bracket order to position for new orders
-                if order.execution_type == ExecutionType.BRACKET:
-                    self._attach_order_to_position(miner_hotkey, order)
 
         return {"status": "success", "order_uuid": order_uuid}
 
@@ -886,9 +874,6 @@ class LimitOrderManager(CacheController):
                     self._last_fill_time[trade_pair][miner_hotkey] = 0
                 self._limit_orders[trade_pair][miner_hotkey].append(order)
 
-                if order.execution_type == ExecutionType.BRACKET:
-                    self._attach_order_to_position(miner_hotkey, order)
-
             restored += 1
 
         for trade_pair in self._limit_orders:
@@ -922,10 +907,6 @@ class LimitOrderManager(CacheController):
         now_ms = TimeUtil.now_in_millis()
         total_checked = 0
         total_filled = 0
-
-        if self._needs_initial_bracket_sync:
-            self._attach_order_to_position()
-            self._needs_initial_bracket_sync = False
 
         should_log = now_ms - self._last_print_time_ms > 60 * 1000
         if should_log:
@@ -992,9 +973,6 @@ class LimitOrderManager(CacheController):
                         if order.trailing_stop is not None:
                             if self._update_trailing_best_price(order, position.position_type, price_sources):
                                 self._write_to_disk(miner_hotkey, order)
-                            if now_ms - self._last_trailing_attach_ms.get(order.order_uuid, 0) >= 60_000:
-                                self._attach_order_to_position(miner_hotkey, order)
-                                self._last_trailing_attach_ms[order.order_uuid] = now_ms
 
                     if not fill_allowed:
                         continue
@@ -1390,13 +1368,6 @@ class LimitOrderManager(CacheController):
             with self._closed_order_uuids_lock:
                 self._closed_order_uuids.setdefault(miner_hotkey, []).append(order_uuid)
 
-            # Remove from position if bracket order
-            if order.execution_type == ExecutionType.BRACKET:
-                self.position_manager.remove_bracket_order_from_position(
-                    miner_hotkey, trade_pair_id, order_uuid
-                )
-                self._last_trailing_attach_ms.pop(order_uuid, None)
-
             logger.info(f"Successfully closed limit order [{order_uuid}] [{trade_pair_id}] for [{miner_hotkey}]")
 
     def create_sltp_order(self, miner_hotkey, parent_order, open_position=None):
@@ -1516,8 +1487,6 @@ class LimitOrderManager(CacheController):
                     self._write_to_disk(miner_hotkey, bracket_order)
                     self._limit_orders[trade_pair][miner_hotkey].append(bracket_order)
 
-                    self._attach_order_to_position(miner_hotkey, bracket_order)
-
                     trailing_info = ""
                     if trailing_stop_dict:
                         trailing_info = f", trailing={trailing_stop_dict}"
@@ -1587,45 +1556,7 @@ class LimitOrderManager(CacheController):
             for hotkey in self._limit_orders[trade_pair]:
                 self._limit_orders[trade_pair][hotkey].sort(key=lambda o: o.processed_ms)
 
-        logger.info(f"[LIMIT ORDER DISK] Finished reading limit orders: {total_orders_read} open orders, {total_bracket_orders} bracket orders (attachment deferred to first daemon iteration)")
-
-    def _attach_order_to_position(self, miner_hotkey=None, order=None):
-        """
-        Attach BRACKET_UNFILLED orders to their open positions.
-
-        Single-order fast path (order + miner_hotkey): called when a new bracket order is
-        created or a trailing stop best_price changes. Directly attaches without iterating
-        all orders.
-
-        Startup path (no args): iterates all orders and re-attaches every BRACKET_UNFILLED
-        order after a restart.
-        """
-        if order is not None:
-            try:
-                self.position_manager.attach_bracket_order_to_position(
-                    miner_hotkey, order.trade_pair.trade_pair_id, order.to_python_dict()
-                )
-            except Exception as e:
-                logger.error(f"Error attaching bracket order {order.order_uuid} to position: {e}")
-            return
-
-        # Startup: re-attach all bracket orders
-        total_orders = 0
-        total_attached = 0
-        for tp, hotkey_dict in self._limit_orders.items():
-            for hotkey, orders in hotkey_dict.items():
-                for o in orders:
-                    if o.src != OrderSource.BRACKET_UNFILLED:
-                        continue
-                    total_orders += 1
-                    try:
-                        if self.position_manager.attach_bracket_order_to_position(
-                            hotkey, tp.trade_pair_id, o.to_python_dict()
-                        ):
-                            total_attached += 1
-                    except Exception as e:
-                        logger.error(f"Error attaching bracket order {o.order_uuid} to position: {e}")
-        logger.info(f"[LIMIT ORDER INIT] Attached {total_attached}/{total_orders} bracket orders to positions")
+        logger.info(f"[LIMIT ORDER DISK] Finished reading limit orders: {total_orders_read} open orders, {total_bracket_orders} bracket orders")
 
     def _write_to_disk(self, miner_hotkey, order):
         """Write unfilled or cancelled order to disk. Filled orders are not persisted."""
