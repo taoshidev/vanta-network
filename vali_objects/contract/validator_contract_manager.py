@@ -44,6 +44,7 @@ from vali_objects.miner_account.standard_miner import (StandardMinerAccount, Ope
                                                           opening_drawdown_rules, closing_slash_proportion,
                                                           elimination_slash_proportion)
 from vali_objects.enums.elimination_reason_enum import EliminationReason
+from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
 from shared_objects.rpc.rpc_client_base import RPCCallTimeoutError
 from shared_objects.subtensor_ops.metagraph_utils import is_validator_stake_weight
 from entity_management.entity_client import EntityClient
@@ -63,6 +64,7 @@ QUOTE_BALANCE_TTL_MS = 10_000
 
 class NotInMetagraph(RetryLater):
     """The hotkey is not in the last metagraph sync (not registered yet, or registered moments ago)."""
+    code = OpeningRefusalCode.NOT_IN_METAGRAPH
 
 
 class CollateralBusyError(RuntimeError):
@@ -842,8 +844,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         bound_to_burns = bool(burn_tx_hashes or burn_extrinsics)
         lock = self._account_lock(hotkey)
         if not lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
+            busy = {"retry": True, "code": OpeningRefusalCode.BUSY.value} if bound_to_burns else None
             return False, ("An opening or withdrawal for this hotkey is already being processed; send the request again "
-                           "in a minute (nothing more is taken)"), ({"retry": True} if bound_to_burns else None)
+                           "in a minute (nothing more is taken)"), busy
         burned_theta, burns = None, None  # the theta the miner burned itself and its burns, once read
         try:
             try:
@@ -861,7 +864,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     # its burn's intent on disk, which the count and the promotion read while the burn is pending
                     if not self._opening_lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
                         raise RetryLater("Other account openings are being processed; send the request again in a "
-                                         "minute (nothing more is taken)")
+                                         "minute (nothing more is taken)", code=OpeningRefusalCode.BUSY)
                     try:
                         burned = {} if burned_theta is None else {"collateral_theta": burned_theta}
                         record, already_opened = self._standard_miner_opening(
@@ -895,11 +898,35 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             except OpeningRejected as e:
                 logger.info(f"Account opening for {hotkey} rejected: {e}")
                 message = str(e)
+                answer = {"retry": e.retry, "code": OpeningRefusalCode(e.code).value}
                 if burned_theta is not None:
-                    message += (f". Your burn of {burned_theta:.4f} theta stays this hotkey's for its opening: send the "
-                                f"request again with the same burns (and a top-up burn if it fell short)")
-                return False, message, ({"retry": e.retry} if bound_to_burns else None)
+                    needed_usd, collateral_usd = getattr(e, "needed_usd", None), getattr(e, "collateral_usd", None)
+                    if needed_usd is not None and collateral_usd:
+                        # The theta the burns fall short by at today's price. A small shortfall is a price move since
+                        # the burn, which the same request may get past if the price comes back; a larger one needs a
+                        # top-up burn and a new opening naming it
+                        shortfall = burned_theta * (needed_usd / collateral_usd - 1)
+                        answer.update(shortfall_theta=shortfall,
+                                      retry=shortfall <= burned_theta * self.BURN_SHORTFALL_RETRY)
+                        message += f". Your burns fall {shortfall:.4f} theta short at today's price"
+                    if answer["retry"]:
+                        message += (f". Your burn of {burned_theta:.4f} theta stays this hotkey's: send the same "
+                                    f"request again later"
+                                    + (", or sign a new opening naming the same burns and a top-up burn"
+                                       if "shortfall_theta" in answer else ""))
+                    else:
+                        message += (f". Your burn of {burned_theta:.4f} theta stays this hotkey's for its opening: "
+                                    f"sign a new opening naming the same burns"
+                                    + (" and a top-up burn" if "shortfall_theta" in answer else ""))
+                return False, message, (answer if bound_to_burns else None)
             opened, message, account = self._complete_opening(hotkey, record, already_opened)
+            if opened and bound_to_burns and not record.burned_by_miner:
+                # The account is open on collateral deposited for it, so the burns this request names paid for nothing
+                message += ("; it is open on the collateral deposited for it, so the burns this request names were not "
+                            "used")
+                self._alert(f"The opening of {hotkey} named the miner's own burns ({burn_tx_hashes or []} "
+                            f"{burn_extrinsics or []}) but the account is open on its deposited collateral: those "
+                            f"burns were not used. Refund them by hand if they landed")
             if opened and not already_opened and burned_theta is not None:
                 above = burned_theta - record.locked_theta
                 if above > self.BURN_TOLERANCE_THETA:
@@ -921,32 +948,36 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         burn rules, and the request must sign this subnet; each extrinsic needs the block it landed in (burn_blocks)."""
         if not self._burns_at_opening(TimeUtil.now_in_millis()):
             raise RetryLater("An account opens on a burn only from the burn start on; deposit collateral instead "
-                             "(nothing more is taken)")
+                             "(nothing more is taken)", code=OpeningRefusalCode.BURNS_NOT_STARTED)
         if self._burn_intents_unreadable:
             # A burn the mothership sent may be pending unseen: the hotkey could open twice, or past the slot cap
             raise RetryLater("Openings on a burn are paused while this validator's record of pending burns is being "
-                             "repaired; send the request again later (your burn stays this hotkey's)")
+                             "repaired; send the request again later (your burn stays this hotkey's)",
+                             code=OpeningRefusalCode.PAUSED)
         # Fails closed: without a configured netuid, the network's own (a burn on another subnet's cheap alpha never
         # counts)
         own_netuid = getattr(self.config, "netuid", None)
         if not isinstance(own_netuid, int) or isinstance(own_netuid, bool):
             own_netuid = 116 if self.is_testnet else 8
         if isinstance(netuid, bool) or not isinstance(netuid, int) or netuid != own_netuid:
-            raise OpeningRejected(f"An opening on a burn must sign the subnet it is for (netuid {own_netuid})")
+            raise OpeningRejected(f"An opening on a burn must sign the subnet it is for (netuid {own_netuid})",
+                                  code=OpeningRefusalCode.INVALID_REQUEST)
 
         def hashes(values) -> list:
             found = []
             for value in values or ():
                 normalized = miner_burn.normalize_tx_hash(value)
                 if normalized is None:
-                    raise OpeningRejected(f"{value!r} is not a transaction or extrinsic hash")
+                    raise OpeningRejected(f"{value!r} is not a transaction or extrinsic hash",
+                                          code=OpeningRefusalCode.INVALID_REQUEST)
                 if normalized not in found:
                     found.append(normalized)
             return found
 
         tx_hashes, extrinsic_hashes = hashes(burn_tx_hashes), hashes(burn_extrinsics)
         if len(tx_hashes) + len(extrinsic_hashes) > ValiConfig.STANDARD_MINER_MAX_BURN_TXS:
-            raise OpeningRejected(f"An opening takes at most {ValiConfig.STANDARD_MINER_MAX_BURN_TXS} burns")
+            raise OpeningRejected(f"An opening takes at most {ValiConfig.STANDARD_MINER_MAX_BURN_TXS} burns",
+                                  code=OpeningRefusalCode.TOO_MANY_BURNS)
         blocks = {}
         for key, value in (burn_blocks or {}).items() if isinstance(burn_blocks, dict) else ():
             if miner_burn.normalize_tx_hash(key) is not None and miner_burn.normalize_tx_hash(value) is not None:
@@ -954,7 +985,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         missing = [extrinsic for extrinsic in extrinsic_hashes if extrinsic not in blocks]
         if missing:  # burn_blocks is not signed: the same request may be sent again with it
             raise RetryLater(f"Send the block each burn extrinsic landed in (burn_blocks); none for "
-                             f"{', '.join(missing)}")
+                             f"{', '.join(missing)}", code=OpeningRefusalCode.BURN_BLOCKS_MISSING)
         extrinsics = [(extrinsic, blocks[extrinsic]) for extrinsic in extrinsic_hashes]
         # A hotkey's burns are read at most every BURN_READ_MIN_INTERVAL_S, so resending a request cannot keep the
         # reads busy
@@ -963,13 +994,15 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             last = self._burn_read_times.get(hotkey)
             if last is not None and now - last < self.BURN_READ_MIN_INTERVAL_S:
                 raise RetryLater(f"This hotkey's burns were read moments ago; send the request again in "
-                                 f"{self.BURN_READ_MIN_INTERVAL_S - (now - last):.0f} seconds")
+                                 f"{self.BURN_READ_MIN_INTERVAL_S - (now - last):.0f} seconds",
+                                 code=OpeningRefusalCode.BUSY)
             self._burn_read_times = {key: at for key, at in self._burn_read_times.items()
                                      if now - at < self.BURN_READ_MIN_INTERVAL_S}
             self._burn_read_times[hotkey] = now
         # One read at a time, given up after OPENING_LOCK_WAIT_S so a slow node never piles up requests
         if not self._burn_read_lock.acquire(timeout=self.OPENING_LOCK_WAIT_S):
-            raise RetryLater("Other burns are being read; send the request again in a minute (nothing more is burned)")
+            raise RetryLater("Other burns are being read; send the request again in a minute (nothing more is burned)",
+                             code=OpeningRefusalCode.BUSY)
         endpoint = ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS[bool(self.is_testnet)][0]
         try:
             burned_rao = miner_burn.read_burns(hotkey, netuid, self._burn_web3() if tx_hashes else None,
@@ -981,13 +1014,15 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 if not isinstance(e.__cause__, TimeoutError):  # past the deadline the connection itself is fine
                     self._drop_burn_reader()
                 self._note_chain_read("miners' burns", False, e.__cause__, endpoint)
-            raise (RetryLater if e.retry else OpeningRejected)(str(e)) from e
+            raise (RetryLater if e.retry else OpeningRejected)(
+                str(e), code=OpeningRefusalCode.BURN_NOT_READY if e.retry
+                else OpeningRefusalCode.BURN_NOT_COUNTED) from e
         except Exception as e:  # the connection itself failed
             self._drop_burn_reader()
             self._note_chain_read("miners' burns", False, e, endpoint)
             logger.warning(f"The burns of {hotkey} could not be read: {e}")
             raise RetryLater("The burns could not be read from the chain; send the request again shortly (nothing "
-                             "more is burned)") from e
+                             "more is burned)", code=OpeningRefusalCode.CHAIN_READ_FAILED) from e
         finally:
             self._burn_read_lock.release()
         return burned_rao / 10 ** 9, {"burn_tx_hashes": tuple(tx_hashes) or None,
@@ -1088,6 +1123,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return True, message, record.to_dict()
 
     BURN_TOLERANCE_THETA = 1e-6
+    # A miner's burns short of the account by at most this share of them (a price move since the burn) are refused with
+    # retry: the same request may pass if the price comes back
+    BURN_SHORTFALL_RETRY = 0.05
     # How long an opening waits for its burn to settle before answering the miner to send the request again; with the
     # lock waits, signing and the last poll it stays well inside ValiConfig.STANDARD_MINER_OPENING_RPC_TIMEOUT_S
     BURN_WAIT_S = 90.0
@@ -1395,8 +1433,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                              f"It is never dropped on a timer: check it on chain (an archive node or explorer), then set "
                              f"\"landed\": true or remove it in {self._burn_intents_file()} with the contract server "
                              f"stopped")
-        raise OpeningRejected("The burn of the collateral is still being confirmed. Send the request again in a few "
-                              "minutes: nothing more is taken")
+        raise RetryLater("This hotkey's opening on its deposited collateral is still being confirmed, and the account "
+                         "opens on that burn once it lands. Send the request again in a few minutes: nothing more is "
+                         "taken", code=OpeningRefusalCode.DEPOSIT_OPENING_PENDING)
 
     def close_standard_miner_account(self, hotkey: str, netuid: Optional[int] = None) -> tuple[bool, str, Optional[dict]]:
         """Mothership only: close, at its miner's signed request, an account that burned its collateral: ACCOUNT_CLOSED
@@ -1483,7 +1522,9 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         for_burn (a terminal or permissionless entity miner sizing a burn; vanta-cli never sends it, so its quote is
         unchanged): under the burn rules the quote goes on when the deposit balance cannot be read, and for a hotkey not
         in the metagraph yet (registered with the burn, in one batch) it is given as for a new hotkey
-        (registered: false), with the launch discount of coldkey, the coldkey that will own it and sign the opening."""
+        (registered: false), with the launch discount of coldkey, the coldkey that will own it and sign the opening.
+        Each size's can_open then says whether burning its burn_theta opens it now, whatever the deposit; a hotkey whose
+        opening on deposited collateral is being completed gets can_open: false and pending_opening: true."""
         if not self.running_unit_tests and not self.is_mothership:
             return {"error": "Opening quotes are only given by the mothership validator"}
         now_ms = TimeUtil.now_in_millis()
@@ -1509,6 +1550,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         if existing is not None:
             return {"already_opened": True, "drawdown_tier": existing.drawdown_tier,
                     "needs_completion": not self._challenge_period_client.has_miner(hotkey)}
+        if for_burn and hotkey in self._burn_intents:
+            # The account opens on the collateral deposited for it once that burn lands: a burn now pays for nothing
+            return {"can_open": False, "pending_opening": True,
+                    "reason": "This hotkey's opening on its deposited collateral is being confirmed, and the account "
+                              "opens on it: do not burn for it"}
         active = self._tiers_active(now_ms)
         open_accounts = self._cached_open_account_count(now_ms)
         owner = self._owner_coldkey(hotkey) if registered else coldkey
@@ -1516,9 +1562,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                  else {"promo_discount": 0.0, "promo_ends_ms": None, "promo_openings_left": None,
                            "promo_coldkey_used": False})
 
-        def quoted(drawdown_tier: str, percentage: float, account_size: Optional[int] = None) -> StandardMinerAccount:
-            return open_account(collateral_theta, price_usd, leverage_tier, MinerAssetClass.ALL_MARKETS.value, now_ms,
-                                drawdown_tier=drawdown_tier, percentage=percentage, account_size=account_size)
+        def quoted(drawdown_tier: str, percentage: float, account_size: Optional[int] = None,
+                   collateral: Optional[float] = None) -> StandardMinerAccount:
+            return open_account(collateral_theta if collateral is None else collateral, price_usd, leverage_tier,
+                                MinerAssetClass.ALL_MARKETS.value, now_ms, drawdown_tier=drawdown_tier,
+                                percentage=percentage, account_size=account_size)
 
         def quoted_size(drawdown_tier: str, percentage: float, account_size: int) -> dict:
             # burn_theta: what a miner that burns the theta itself (miner_burn) burns for this size at today's price,
@@ -1526,9 +1574,14 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             size = {"account_size": account_size, "deposit_usd": round(account_size * percentage, 2),
                     "locked_theta": None, "can_open": False, "reason": None,
                     "burn_theta": account_size * percentage / price_usd if price_usd else None}
-            if not registered:
-                size["reason"] = ("This hotkey is not in the metagraph yet: burn burn_theta with its registration, "
-                                  "then open on the burn")
+            if for_burn:
+                # Sizing a burn: whether burning burn_theta opens this size now, whatever the deposit or the
+                # registration (a hotkey not registered yet burns with its registration)
+                try:
+                    size.update(locked_theta=quoted(drawdown_tier, percentage, account_size,
+                                                    collateral=size["burn_theta"]).locked_theta, can_open=True)
+                except OpeningRejected as e:
+                    size["reason"] = str(e)
                 return size
             if collateral_theta is None:
                 size["reason"] = ("The collateral balance could not be read; try again shortly, or open on a burn "
@@ -1643,22 +1696,26 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         only while fewer than the slot cap are open, at one of the fixed sizes and the drawdown tier's percentage less
         promo_discount, paid the miner share."""
         if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
-            raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
+            raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}",
+                                  code=OpeningRefusalCode.INVALID_TERMS)
         if not self._tiers_active(now_ms):
             if drawdown_tier is not None and drawdown_tier != "standard":
-                raise OpeningRejected("Only the standard drawdown tier is open for now")
+                raise OpeningRejected("Only the standard drawdown tier is open for now",
+                                      code=OpeningRefusalCode.INVALID_TERMS)
             return dict(drawdown_tier="standard",
                         percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier], account_sizes=None,
                         miner_share=1.0, promo_discount=0.0)
         # Refused rather than changed: the leverage tier is one of the terms the miner signed
         boost_ii = ValiConfig.STANDARD_MINER_LEVERAGE_TIER
         if leverage_tier != boost_ii:
-            raise OpeningRejected(f"New accounts open on leverage tier {boost_ii} (Boost II) only")
+            raise OpeningRejected(f"New accounts open on leverage tier {boost_ii} (Boost II) only",
+                                  code=OpeningRefusalCode.INVALID_TERMS)
         if not isinstance(drawdown_tier, str) or drawdown_tier not in ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER:
-            raise OpeningRejected(f"The drawdown tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}")
+            raise OpeningRejected(f"The drawdown tier must be one of {list(ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS)}",
+                                  code=OpeningRefusalCode.INVALID_TERMS)
         if open_accounts >= ValiConfig.STANDARD_MINER_SLOT_CAP:
             raise RetryLater(f"All {ValiConfig.STANDARD_MINER_SLOT_CAP:,} standard account slots are taken; try "
-                                  f"again once an account closes")
+                                  f"again once an account closes", code=OpeningRefusalCode.SLOTS_FULL)
         return dict(drawdown_tier=drawdown_tier,
                     percentage=ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER[drawdown_tier]
                     * (1 - promo_discount),
@@ -1671,9 +1728,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         must be one of the fixed sizes."""
         if account_sizes is None:
             if account_size is not None:
-                raise OpeningRejected("The account size cannot be chosen yet; it follows the collateral")
+                raise OpeningRejected("The account size cannot be chosen yet; it follows the collateral",
+                                      code=OpeningRefusalCode.INVALID_TERMS)
         elif not isinstance(account_size, int) or isinstance(account_size, bool) or account_size not in account_sizes:
-            raise OpeningRejected(f"The account size must be one of {list(account_sizes)}")
+            raise OpeningRejected(f"The account size must be one of {list(account_sizes)}",
+                                  code=OpeningRefusalCode.INVALID_TERMS)
 
     def _open_standard_account_count(self) -> int:
         """Standard accounts holding a slot: opened, not closed and not eliminated, those from before the tiers too,
@@ -1712,7 +1771,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             # The miner is told the burn went through, not only the refusal, which alone reads as nothing taken
             raise OpeningRejected(f"Your burn of {record.burned_theta:.4f} theta went through, but the account cannot "
                                   f"open: {e}. The burn is kept on record (never taken again) and the operator has been "
-                                  f"alerted to resolve it") from e
+                                  f"alerted to resolve it", code=OpeningRefusalCode.BURN_LANDED_ACCOUNT_REFUSED) from e
         return (existing, True) if existing is not None else (record, False)
 
     def _opening_checks(self, hotkey: str) -> Optional[StandardMinerAccount]:
@@ -1723,23 +1782,28 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             raise NotInMetagraph("This hotkey is not in the last metagraph sync; try again shortly")
         if after_cutoff is False:
             raise OpeningRejected("Only a hotkey registered after the cutoff block opens an account this way; this "
-                                  "one trades under the existing rules")
+                                  "one trades under the existing rules", code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         if self._elimination_client.is_hotkey_eliminated(hotkey):
-            raise OpeningRejected("An eliminated hotkey cannot open a trading account")
+            raise OpeningRejected("An eliminated hotkey cannot open a trading account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         account = self._miner_account_client.get_account(hotkey)
         existing = account.standard_account if account else None
         if existing is not None:
             if existing.is_closed:
-                raise OpeningRejected("This account is closed and cannot reopen")
+                raise OpeningRejected("This account is closed and cannot reopen",
+                                      code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
             return existing
         hotkeys, stake_weights = self._metagraph_client.get_hotkeys(), self._metagraph_client.get_stake_weight()
         index = hotkeys.index(hotkey) if hotkey in hotkeys else -1
         if 0 <= index < len(stake_weights) and is_validator_stake_weight(stake_weights[index]):
-            raise OpeningRejected("A validator hotkey cannot open a trading account")
+            raise OpeningRejected("A validator hotkey cannot open a trading account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         if self._entity_client.get_entity_data(hotkey) is not None:
-            raise OpeningRejected("An entity hotkey cannot open a trading account")
+            raise OpeningRejected("An entity hotkey cannot open a trading account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         if self._challenge_period_client.has_miner(hotkey):
-            raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account")
+            raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         return None
 
     def _opening_checks_off_metagraph(self, hotkey: str) -> Optional[StandardMinerAccount]:
@@ -1747,17 +1811,21 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         need it. An eliminated hotkey, one whose account closed, an entity or a miner on the existing rules stays
         refused when registered again."""
         if self._elimination_client.is_hotkey_eliminated(hotkey):
-            raise OpeningRejected("An eliminated hotkey cannot open a trading account")
+            raise OpeningRejected("An eliminated hotkey cannot open a trading account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         account = self._miner_account_client.get_account(hotkey)
         existing = account.standard_account if account else None
         if existing is not None:
             if existing.is_closed:
-                raise OpeningRejected("This account is closed and cannot reopen")
+                raise OpeningRejected("This account is closed and cannot reopen",
+                                      code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
             return existing
         if self._entity_client.get_entity_data(hotkey) is not None:
-            raise OpeningRejected("An entity hotkey cannot open a trading account")
+            raise OpeningRejected("An entity hotkey cannot open a trading account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         if self._challenge_period_client.has_miner(hotkey):
-            raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account")
+            raise OpeningRejected("This hotkey already trades under the existing rules and cannot open an account",
+                                  code=OpeningRefusalCode.HOTKEY_INELIGIBLE)
         return None
 
     def _opening_inputs(self, hotkey: str, for_quote: bool = False, collateral_theta: Optional[float] = None,
@@ -1817,19 +1885,21 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             return existing, True
         if referral_hotkey is not None:
             if referral_hotkey == hotkey:
-                raise OpeningRejected("An account cannot be its own referral; nothing more is taken")
+                raise OpeningRejected("An account cannot be its own referral; nothing more is taken",
+                                      code=OpeningRefusalCode.REFERRAL_INVALID)
             if not self._entity_client.is_permissionless_entity_miner(referral_hotkey):
                 raise OpeningRejected(f"The referral {referral_hotkey} is not a registered permissionless entity "
-                                      f"miner; nothing more is taken")
+                                      f"miner; nothing more is taken", code=OpeningRefusalCode.REFERRAL_INVALID)
             if not self._entity_client.is_permissionless_entity_miner(referral_hotkey, active_only=True):
                 raise OpeningRejected(f"The referral {referral_hotkey} has closed or been blacklisted; nothing more "
-                                      f"is taken")
+                                      f"is taken", code=OpeningRefusalCode.REFERRAL_INVALID)
             if self._elimination_client.is_hotkey_eliminated(referral_hotkey):
-                raise OpeningRejected(f"The referral {referral_hotkey} has been eliminated; nothing more is taken")
+                raise OpeningRejected(f"The referral {referral_hotkey} has been eliminated; nothing more is taken",
+                                      code=OpeningRefusalCode.REFERRAL_INVALID)
         now_ms = TimeUtil.now_in_millis()  # one clock for the switch and the opening time
         active = self._tiers_active(now_ms)
         if active and None in (drawdown_tier, account_size, confirmed_collateral_pct):
-            raise OpeningRejected(UPGRADE_MESSAGE)
+            raise OpeningRejected(UPGRADE_MESSAGE, code=OpeningRefusalCode.UPGRADE_REQUIRED)
         open_accounts = self._open_standard_account_count() if active else 0
         promo_discount = (self._promo_terms(coldkey, self._promo_usage(), now_ms, open_accounts)["promo_discount"]
                           if active else 0.0)

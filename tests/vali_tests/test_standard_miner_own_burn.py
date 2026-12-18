@@ -23,9 +23,10 @@ from tests.vali_tests.test_standard_miner_burned_collateral import (HOTKEY, LOCK
                                                                     burned, record)
 from tests.vali_tests.test_standard_miner_open_endpoint import NO_BURN_NO_REFERRAL, _client, _quote_client
 from time_util.time_util import TimeUtil
-from vali_objects.contract import miner_burn
+from vali_objects.contract import miner_burn, opening_burn
+from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
 from vali_objects.contract.validator_contract_manager import NotInMetagraph
-from vali_objects.miner_account.standard_miner import OpeningRejected, StandardMinerAccount
+from vali_objects.miner_account.standard_miner import OpeningRejected, StandardMinerAccount, open_account
 from vali_objects.vali_config import ValiConfig
 from vanta_api import validator_rest_server
 
@@ -379,6 +380,38 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertEqual(self.m._burn_intents, {})
         self.assertEqual(self.m._opening_generation, 1)
 
+    def test_an_opening_on_deposited_collateral_in_progress_comes_before_the_miners_burns(self):
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+        self.m._burn_intents[HOTKEY] = {"record": burned().to_dict(), "landed": False, "created_ms": NOW_MS,
+                                        "burn": {"tx_hash": "0xdeposit", "raw_tx": "0x", "nonce": 1, "amount_rao": 1}}
+        self.m._await_opening_burn = MagicMock(return_value=opening_burn.PENDING)
+        self.m._burn_slashed_alpha = MagicMock()
+        # Its burn still pending: the same request may be sent again, and the miner's burns are not read
+        opened, message, answer = self._open(tx(1))
+        self.assertFalse(opened)
+        self.assertEqual(answer, {"retry": True, "code": OpeningRefusalCode.DEPOSIT_OPENING_PENDING})
+        self.assertIn("deposited collateral is still being confirmed", message)
+        self.m._burn_web3.assert_not_called()
+        # It landed: the account opens on it, and the reply and the operator are told the miner's burns were not used
+        self.m._burn_intents[HOTKEY]["landed"] = True
+        opened, message, account = self._open(tx(1))
+        self.assertTrue(opened, message)
+        self.assertIn("the burns this request names were not used", message)
+        self.assertIsNone(account["burn_tx_hashes"])
+        self.m._burn_web3.assert_not_called()
+        self.m._standard_miner_opening.assert_not_called()
+        self.assertIn("were not used", self.m._alert.call_args.args[0])
+        # Its burn was dropped: the opening goes on, on the miner's burns
+        self.m._alert.reset_mock()
+        self.m._burn_intents[HOTKEY] = {"record": burned().to_dict(), "landed": False, "created_ms": NOW_MS,
+                                        "burn": {"tx_hash": "0xdeposit", "raw_tx": "0x", "nonce": 1, "amount_rao": 1}}
+        self.m._await_opening_burn.return_value = opening_burn.NEVER
+        opened, message, account = self._open(tx(1))
+        self.assertTrue(opened, message)
+        self.assertEqual(list(account["burn_tx_hashes"]), [tx(1)])
+        self.assertNotIn("were not used", message)
+        self.m._alert.assert_not_called()
+
     def test_an_account_opens_on_a_burn_the_coldkey_signed(self):
         one = self.chain.extrinsic(1, alpha_burned(2, int(LOCKED * RAO)))
         opened, message, account = self._open(extrinsics=[one.upper().replace("0X", "0x")],
@@ -418,12 +451,32 @@ class TestOpeningOnTheMinersBurn(TestBase):
         opened, message, answer = self._open(tx(1))
         self.assertFalse(opened)
         self.assertIn("slots are taken", message)
-        self.assertEqual(answer, {"retry": False})  # the fake refusal is a plain OpeningRejected
-        self.assertIn(f"Your burn of {LOCKED:.4f} theta stays this hotkey's", message)
+        # The fake refusal is a plain OpeningRejected
+        self.assertEqual(answer, {"retry": False, "code": OpeningRefusalCode.REFUSED})
+        self.assertIn(f"Your burn of {LOCKED:.4f} theta stays this hotkey's for its opening: sign a new opening "
+                      f"naming the same burns", message)
+        self.assertNotIn("same request", message)
         self.m._miner_account_client.open_standard_account.assert_not_called()
         opened, message, account = self._open(tx(1))
         self.assertTrue(opened, message)
         self.assertEqual(list(account["burn_tx_hashes"]), [tx(1)])
+
+    def test_a_burn_short_after_a_price_move_may_be_sent_again_and_a_larger_shortfall_needs_a_top_up(self):
+        size = 50_000
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms, collateral_theta=None: (
+            open_account(collateral_theta, PRICE, 3, "all_markets", NOW_MS, percentage=LOCKED * PRICE / size,
+                         account_size=size), False)
+        for n, (share, retry) in enumerate(((0.98, True), (0.8, False)), start=1):
+            with self.subTest(share=share):
+                self.chain.burn(tx(n), alpha_burned(3, int(LOCKED * share * RAO)), block=BLOCK + n)
+                self.m._burn_read_times.clear()
+                opened, message, answer = self._open(tx(n))
+                self.assertFalse(opened)
+                self.assertEqual((answer["retry"], answer["code"]), (retry, OpeningRefusalCode.COLLATERAL_SHORT))
+                self.assertAlmostEqual(answer["shortfall_theta"], LOCKED * (1 - share), places=6)
+                self.assertIn(f"fall {LOCKED * (1 - share):.4f} theta short", message)
+                self.assertIn("top-up burn", message)
+                self.assertEqual("send the same request again" in message, retry)
 
     def test_a_burn_that_does_not_count_is_refused_before_the_opening_turn(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO), hotkey=OTHER_HOTKEY))
@@ -431,10 +484,12 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertFalse(opened)
         self.assertIn("burned no theta on hotkey", message)
         self.assertNotIn("stays this hotkey's", message)
-        self.assertEqual(answer, {"retry": False})  # never passes: the same request is not taken again
+        # Never passes: the same request is not taken again
+        self.assertEqual(answer, {"retry": False, "code": OpeningRefusalCode.BURN_NOT_COUNTED})
         opened, message, answer = self._open(tx(9))
         self.assertIn("not on chain", message)
-        self.assertEqual(answer, {"retry": True})  # may pass once it is mined
+        # May pass once it is mined
+        self.assertEqual(answer, {"retry": True, "code": OpeningRefusalCode.BURN_NOT_READY})
         self.m._standard_miner_opening.assert_not_called()
 
     def test_the_request_must_sign_this_subnet_and_carry_hashes_it_can_read(self):
@@ -516,18 +571,22 @@ class TestOpeningOnTheMinersBurn(TestBase):
     def test_what_may_pass_later_says_so(self):
         one = self.chain.extrinsic(1, alpha_burned(2, int(LOCKED * RAO)), block=self.chain.finalized + 1)
         self.chain.extrinsic(5, alpha_burned(2, RAO))  # block BLOCK, without the burn
-        cases = (({"extrinsics": [one]}, "Send the block each burn extrinsic landed in", True),
-                 ({"extrinsics": [one], "blocks": {one: block_hash(self.chain.finalized + 1)}}, "not final yet", True),
-                 ({"extrinsics": [one], "blocks": {one: block_hash(BLOCK)}}, "is not in block", True),
-                 ({"extrinsics": [one], "blocks": {one: block_hash(BLOCK)}, "netuid": 9}, "must sign the subnet", False))
-        for kwargs, reason, retry in cases:
+        cases = (({"extrinsics": [one]}, "Send the block each burn extrinsic landed in", True,
+                  OpeningRefusalCode.BURN_BLOCKS_MISSING),
+                 ({"extrinsics": [one], "blocks": {one: block_hash(self.chain.finalized + 1)}}, "not final yet", True,
+                  OpeningRefusalCode.BURN_NOT_READY),
+                 ({"extrinsics": [one], "blocks": {one: block_hash(BLOCK)}}, "is not in block", True,
+                  OpeningRefusalCode.BURN_NOT_READY),
+                 ({"extrinsics": [one], "blocks": {one: block_hash(BLOCK)}, "netuid": 9}, "must sign the subnet", False,
+                  OpeningRefusalCode.INVALID_REQUEST))
+        for kwargs, reason, retry, code in cases:
             with self.subTest(reason=reason):
                 opened, message, answer = self._open(**kwargs)
                 self.assertFalse(opened)
                 self.assertIn(reason, message)
-                self.assertEqual(answer, {"retry": retry})
+                self.assertEqual(answer, {"retry": retry, "code": code})
         self.m._opening_checks.side_effect = NotInMetagraph("This hotkey is not in the last metagraph sync")
-        self.assertEqual(self._open(tx(1))[2], {"retry": True})
+        self.assertEqual(self._open(tx(1))[2], {"retry": True, "code": OpeningRefusalCode.NOT_IN_METAGRAPH})
         # The deposit route's refusals are answered as before
         self.m._opening_checks.side_effect = None
         self.refusal = "All 2,300 standard account slots are taken"
@@ -539,7 +598,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.assertIn("not final yet", self._open(tx(1))[1])
         opened, message, answer = self._open(tx(1))
         self.assertIn("were read moments ago", message)
-        self.assertEqual(answer, {"retry": True})
+        self.assertEqual(answer, {"retry": True, "code": OpeningRefusalCode.BUSY})
         self.m._burn_read_times[HOTKEY] -= 60.0
         self.assertIn("not final yet", self._open(tx(1))[1])
 
@@ -698,6 +757,16 @@ class TestTheOpeningEndpointTakesTheBurns(unittest.TestCase):
         self.assertEqual(self._post(other)[0], 400)
         self.assertEqual(self._post(other)[0], 401)
 
+    def test_a_refusal_carries_its_code_and_any_shortfall(self):
+        body = self._body(signed={"burn_extrinsics": [ext(1)], "netuid": 8}, burn_blocks={ext(1): block_hash(BLOCK)})
+        self.opening.return_value = (False, "Your burns fall 0.1000 theta short at today's price",
+                                     {"retry": True, "code": OpeningRefusalCode.COLLATERAL_SHORT.value,
+                                      "shortfall_theta": 0.1})
+        status, reply = self._post(body)
+        self.assertEqual(status, 400)
+        self.assertEqual((reply["retry"], reply["code"], reply["shortfall_theta"]),
+                         (True, OpeningRefusalCode.COLLATERAL_SHORT.value, 0.1))
+
     def test_a_newer_opening_replaces_an_older_one(self):
         burns, located = {"burn_extrinsics": [ext(1)], "netuid": 8}, {"burn_blocks": {ext(1): block_hash(BLOCK)}}
         older = self._body(signed=burns, age_ms=10 * MINUTE_MS, **located)
@@ -711,6 +780,16 @@ class TestTheOpeningEndpointTakesTheBurns(unittest.TestCase):
         self.assertIn("newer opening", reply["error"])
         self.assertEqual(self._post(newer)[0], 400)
         self.assertEqual(self.opening.call_count, 3)
+
+    def test_only_an_opening_within_the_time_window_counts_as_the_newest(self):
+        burns, located = {"burn_extrinsics": [ext(1)], "netuid": 8}, {"burn_blocks": {ext(1): block_hash(BLOCK)}}
+        ahead = self._body(signed=burns, age_ms=-10 * MINUTE_MS, **located)
+        status, reply = self._post(ahead)
+        self.assertEqual(status, 401)
+        self.assertIn("future", reply["error"])
+        self.assertNotIn(self.hotkey.ss58_address, self.server._burn_open_newest)
+        self.assertEqual(self._post(self._body(signed=burns, **located))[0], 200)
+        self.assertEqual(self.opening.call_count, 1)
 
     def test_a_signature_may_carry_0x(self):
         body = self._body(signed={"burn_extrinsics": [ext(1)], "netuid": 8}, burn_blocks={ext(1): block_hash(BLOCK)})
@@ -762,7 +841,7 @@ class TestTheRecordAndTheQuote(unittest.TestCase):
         return m
 
     def test_the_quote_gives_each_size_the_theta_to_burn_even_without_the_balance(self):
-        for collateral, reason in ((0.0, "No collateral is posted"), (None, "could not be read; try again shortly")):
+        for collateral in (0.0, None):  # nothing deposited, or the balance could not be read
             with self.subTest(collateral=collateral), \
                     patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
                 m = self._quote_manager(collateral)
@@ -771,12 +850,38 @@ class TestTheRecordAndTheQuote(unittest.TestCase):
                 self.assertTrue(quote["registered"])
                 self.assertTrue(quote["miner_burn_accepted"])
                 self.assertEqual(quote["collateral_theta"], collateral)
+                self.assertTrue(quote["can_open"])  # on the burn, whatever the deposit
                 for terms in quote["tiers"].values():
+                    self.assertTrue(terms["can_open"])
                     for size in terms["sizes"]:
-                        self.assertFalse(size["can_open"])  # by deposit
-                        self.assertIn(reason, size["reason"])
+                        self.assertTrue(size["can_open"])
+                        self.assertIsNone(size["reason"])
                         self.assertAlmostEqual(size["burn_theta"],
                                                size["account_size"] * terms["collateral_pct"] / PRICE)
+                        self.assertAlmostEqual(size["locked_theta"], size["burn_theta"])
+                # vanta-cli's quote of the same hotkey still prices the deposit
+                for terms in m.quote_standard_miner_opening(HOTKEY, 3)["tiers"].values():
+                    self.assertFalse(any(size["can_open"] for size in terms["sizes"]))
+
+    def test_a_burn_quote_says_when_no_burn_opens_an_account_now(self):
+        with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
+            m = self._quote_manager(0.0)
+            m._cached_open_account_count.return_value = ValiConfig.STANDARD_MINER_SLOT_CAP
+            quote = m.quote_standard_miner_opening(HOTKEY, 3, for_burn=True)
+        self.assertTrue(quote["over_cap"])
+        self.assertFalse(quote["can_open"])
+        for terms in quote["tiers"].values():
+            self.assertFalse(terms["can_open"])
+            self.assertIn("slots are taken", terms["reason"])
+
+    def test_a_burn_quote_stops_while_an_opening_on_deposited_collateral_is_completed(self):
+        with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
+            m = self._quote_manager(0.0)
+            m._burn_intents[HOTKEY] = {"record": burned().to_dict(), "landed": False, "created_ms": NOW_MS}
+            quote = m.quote_standard_miner_opening(HOTKEY, 3, for_burn=True)
+            self.assertEqual((quote["can_open"], quote["pending_opening"]), (False, True))
+            self.assertIn("do not burn", quote["reason"])
+            self.assertNotIn("pending_opening", m.quote_standard_miner_opening(HOTKEY, 3))  # vanta-cli's quote
         # vanta-cli's quote (no for_burn) still stops on an unread balance; before the burn rules for_burn changes
         # nothing
         with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
@@ -807,9 +912,10 @@ class TestTheRecordAndTheQuote(unittest.TestCase):
         with patch.object(ValiConfig, "STANDARD_MINER_BURN_START_MS", NOW_MS):
             self.assertEqual(m.quote_standard_miner_opening(HOTKEY, 3, for_burn=True, coldkey="5NewColdkey"),
                              {"can_open": False, "reason": "An eliminated hotkey cannot open a trading account"})
+        self.assertTrue(quote["can_open"])  # it registers with the burn
         for terms in quote["tiers"].values():
             for size in terms["sizes"]:
-                self.assertIn("not in the metagraph yet", size["reason"])
+                self.assertTrue(size["can_open"])
                 self.assertAlmostEqual(size["burn_theta"], size["account_size"] * terms["collateral_pct"] / PRICE)
 
     def test_off_the_metagraph_a_hotkey_is_refused_for_what_follows_it(self):

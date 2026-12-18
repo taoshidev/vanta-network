@@ -2015,8 +2015,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # coldkey signed, so a replay changes nothing); any other, 5 minutes and once
             bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
             nonces = self.burn_open_nonce_manager if bound_to_burns else self.nonce_manager
-            if bound_to_burns and not self._newest_burn_open(data['miner_hotkey'], timestamp):
-                return jsonify({'error': 'A newer opening was signed for this hotkey; send that one'}), 401
             nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
@@ -2024,6 +2022,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             )
             if not nonce_ok:
                 return jsonify({'error': f'{nonce_error}'}), 401
+            # Only a request whose timestamp and nonce passed counts as the hotkey's newest opening
+            if bound_to_burns and not self._newest_burn_open(data['miner_hotkey'], timestamp):
+                return jsonify({'error': 'A newer opening was signed for this hotkey; send that one'}), 401
         except Exception as e:
             logger.error(f"Error validating account opening request: {e}")
             return jsonify({'error': 'Internal server error processing account opening'}), 500
@@ -2050,6 +2051,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             reply = {'successfully_processed': False, 'error_message': message}
             if bound_to_burns:
                 reply['retry'] = retry
+                if isinstance(account, dict):
+                    reply.update({field: account[field] for field in ('code', 'shortfall_theta') if field in account})
             return jsonify(reply), 400
         return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
 

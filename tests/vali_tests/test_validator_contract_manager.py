@@ -806,6 +806,7 @@ class TestCollateralTransactionSafety(TestBase):
 
     def _make_manager(self, balance_theta=500.0):
         import os
+        import threading
         from unittest.mock import MagicMock
         from vali_objects.contract.validator_contract_manager import ValidatorContractManager
 
@@ -821,6 +822,8 @@ class TestCollateralTransactionSafety(TestBase):
         m._set_miner_account_size = MagicMock(return_value=True)
         m.get_miner_collateral_balance = MagicMock(return_value=balance_theta)
         m._journal_path = os.path.join(self._tmp.name, "collateral_operations.jsonl")
+        m._chain_read_lock = threading.Lock()
+        m._chain_read_failures = {}
         return m
 
     def _journal_events(self, m):

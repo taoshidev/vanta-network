@@ -18,6 +18,7 @@ from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.vali_config import ValiConfig
+from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
 
 
 @dataclass(frozen=True)
@@ -247,13 +248,21 @@ class PipelineAccountInfo:
 
 class OpeningRejected(ValueError):
     """An opening request the network cannot honor; the message is for the miner. retry: whether the same request may
-    succeed if sent again later (RetryLater), rather than only a different one."""
+    succeed if sent again later (RetryLater), rather than only a different one. code: a stable name for the refusal,
+    for clients to act on instead of the wording (docs/validator_rest_server.md#opening-refusal-codes)."""
     retry = False
+    code = OpeningRefusalCode.REFUSED
+
+    def __init__(self, message: str = "", code: Optional[OpeningRefusalCode] = None):
+        super().__init__(message)
+        if code is not None:
+            self.code = code
 
 
 class RetryLater(OpeningRejected):
     """A refusal the same request may get past later: the chain or this validator is not ready for it yet."""
     retry = True
+    code = OpeningRefusalCode.RETRY_LATER
 
 
 # The answer, from the tiers' start, to a request without the drawdown tier, the account size or the confirmed
@@ -281,15 +290,19 @@ def check_confirmed_collateral_pct(confirmed: float, percentage: float) -> None:
     """Refuse an opening whose collateral percentage is now higher than the one the miner confirmed from the quote."""
     if not is_valid_confirmed_collateral_pct(confirmed):
         raise OpeningRejected(f"The confirmed collateral percentage must be a fraction above 0 and at most "
-                              f"{highest_quoted_collateral_pct():g}")
+                              f"{highest_quoted_collateral_pct():g}", code=OpeningRefusalCode.INVALID_TERMS)
     if percentage > confirmed * (1 + 1e-9):
         raise OpeningRejected(f"The collateral percentage is now {percentage:.2%}, above the {confirmed:.2%} you "
-                              f"confirmed; run the command again to see the new price")
+                              f"confirmed; run the command again to see the new price",
+                              code=OpeningRefusalCode.COLLATERAL_PCT_CHANGED)
 
 
 def _collateral_short_error(collateral_usd: float, account_size: float, percentage: float) -> OpeningRejected:
-    return OpeningRejected(f"The collateral is worth ${collateral_usd:,.2f}; a ${account_size:,.0f} account needs "
-                           f"${account_size * percentage:,.2f} at {percentage:.2%} collateral")
+    error = OpeningRejected(f"The collateral is worth ${collateral_usd:,.2f}; a ${account_size:,.0f} account needs "
+                            f"${account_size * percentage:,.2f} at {percentage:.2%} collateral",
+                            code=OpeningRefusalCode.COLLATERAL_SHORT)
+    error.collateral_usd, error.needed_usd = collateral_usd, account_size * percentage
+    return error
 
 
 def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, opened_at_ms: int, *,
@@ -306,9 +319,10 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
     if percentage is None:
         percentage = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier]
     if price_usd is None or not math.isfinite(price_usd) or price_usd <= 0:
-        raise RetryLater("The collateral price is not available; try again shortly")
+        raise RetryLater("The collateral price is not available; try again shortly",
+                         code=OpeningRefusalCode.PRICE_UNAVAILABLE)
     if collateral_theta is None or collateral_theta <= 0:
-        raise OpeningRejected("No collateral is posted for this hotkey")
+        raise OpeningRejected("No collateral is posted for this hotkey", code=OpeningRefusalCode.NO_COLLATERAL)
     collateral_usd = collateral_theta * price_usd
     if account_size is None:
         account_size = min(ValiConfig.STANDARD_MINER_MAX_ACCOUNT_SIZE, collateral_usd / percentage)
