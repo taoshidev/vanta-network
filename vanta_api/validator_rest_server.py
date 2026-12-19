@@ -5,7 +5,7 @@ import secrets
 import threading
 from string import hexdigits
 
-from typing import Optional
+from typing import Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import jsonify, request, Response, send_file, make_response
@@ -30,6 +30,7 @@ from shared_objects.subtensor_ops.subtensor_ops_client import SubtensorOpsClient
 from shared_objects.locks.position_lock_client import PositionLockClient
 from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient
 from vali_objects.contract.contract_client import ContractClient
+from vali_objects.contract.miner_burn import normalize_tx_hash
 from vali_objects.miner_account.standard_miner import highest_quoted_collateral_pct, is_valid_confirmed_collateral_pct
 from vali_objects.data_export.core_outputs_client import CoreOutputsClient
 from vali_objects.enums.miner_bucket_enum import EXISTING_RULES_BUCKETS, MinerBucket
@@ -85,6 +86,27 @@ from vanta_api.base_rest_server import BaseRestServer
 from vanta_api.nonce_manager import NonceManager
 import logging
 from shared_objects.log import logger
+
+
+def _read_build() -> dict:
+    """The code this process runs, read once as it starts: the git commit and meta/meta.json's subnet_version, so a
+    client can tell which build answered (GET /api/health). None for what cannot be read."""
+    import subprocess
+    build = {"commit": None, "subnet_version": None}
+    try:
+        build["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ValiConfig.BASE_DIR, capture_output=True,
+                                         text=True, timeout=5).stdout.strip() or None
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(ValiConfig.BASE_DIR, "meta", "meta.json")) as f:
+            build["subnet_version"] = json.load(f).get("subnet_version")
+    except Exception:
+        pass
+    return build
+
+
+BUILD = _read_build()
 
 
 # current_equity and current_balance are recomputed from the account on every refresh, so they are
@@ -155,6 +177,13 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.netuid = netuid if netuid is not None else (8 if is_mainnet else 116)
         self.network = "finney" if self.netuid == 8 else "test"
         self.nonce_manager = NonceManager()
+        # Openings bound to the miner's own burns: valid longer and across a restart, since replaying one is harmless
+        # hotkey -> the newest signed timestamp of an opening bound to burns seen for it: an older one is refused, so a
+        # trader's newer opening replaces one it abandoned (in memory: a restart forgets it)
+        self._burn_open_newest: Dict[str, int] = {}
+        self._burn_open_newest_lock = threading.Lock()
+        self.burn_open_nonce_manager = NonceManager(ttl_ms=ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS,
+                                                    refuse_signed_before_start=False)
         self.market_order_client = MarketOrderClient()
         self.data_path = ValiConfig.BASE_DIR
 
@@ -583,13 +612,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         {
             "status": "healthy",
             "service": "ValidatorRestServer",
-            "timestamp_ms": 1234567890123
+            "timestamp_ms": 1234567890123,
+            "commit": "<the git commit this process started on>",
+            "subnet_version": "8.18.0",
+            "started_ms": 1234567000000
         }
+
+        started_ms is when this server started: a request signed before it is refused (sign it again), except an
+        opening bound to the miner's own burns.
         """
         return jsonify({
             'status': 'healthy',
             'service': 'ValidatorRestServer',
-            'timestamp_ms': TimeUtil.now_in_millis()
+            'timestamp_ms': TimeUtil.now_in_millis(),
+            'commit': BUILD["commit"],
+            'subnet_version': BUILD["subnet_version"],
+            'started_ms': getattr(getattr(self, 'nonce_manager', None), 'started_ms', None),
         }), 200
 
     def rpc_health_endpoint(self):
@@ -1665,6 +1703,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Example:
         curl "http://localhost:48888/account/quote/5GhDr...?leverage_tier=3"
 
+        for_burn=true (a terminal or permissionless entity miner sizing the miner's own burn; vanta-cli never sends it):
+        the quote goes on when the deposit balance cannot be read, and is given for a hotkey not in the metagraph yet
+        (registered: false), with the launch discount of coldkey=<ss58>, the coldkey that will own it.
+
         A missing or invalid leverage_tier is a 400. A validator other than the mothership, or a service that did not
         answer, is a 503.
         """
@@ -1673,8 +1715,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         leverage_tier = request.args.get("leverage_tier", type=int)
         if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
             return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
+        for_burn = request.args.get("for_burn", "").lower() in ("1", "true")
+        coldkey = request.args.get("coldkey") or None
         try:
-            quote = self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier)
+            quote = (self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier, True, coldkey)
+                     if for_burn else self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier))
         except Exception as e:
             logger.error(f"Opening quote for {hotkey} could not be computed: {e}")
             return jsonify({'error': 'A validator service did not answer; try again shortly'}), 503
@@ -1790,7 +1835,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     def open_account(self):
         """
         Open the trading account of a miner registered after the standard miner cutoff block, by the mothership, on all
-        markets, locking collateral at today's theta price. The miner deposits collateral first.
+        markets, at today's theta price. The miner deposits collateral first; from the burn start it may instead burn
+        the theta itself on this hotkey and subnet, with its coldkey (SubtensorModule.add_stake_burn or burn_alpha,
+        sent as burn_extrinsics with burn_blocks) or from an EVM wallet through the staking precompile (sent as
+        burn_tx_hashes).
 
         Example:
         curl -X POST http://localhost:48888/account/open \\
@@ -1816,15 +1864,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and an
         opening while the launch promotion runs takes its discount, once per miner_coldkey;
         whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher.
-        burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its collateral and the
-        subnet the request is for (an opening under the burn rules needs both: burn_collateral true and the
-        validator's netuid); referral_hotkey, when sent, is the permissionless entity miner that referred the miner,
-        recorded on the account for good. The signature is the coldkey's over the sorted JSON of an action,
+        burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its deposited
+        collateral and the subnet the request is for (an opening under the burn rules from a deposit needs both:
+        burn_collateral true and the validator's netuid). burn_extrinsics (substrate extrinsic hashes) and
+        burn_tx_hashes (EVM transaction hashes), at most ValiConfig.STANDARD_MINER_MAX_BURN_TXS in all, with netuid,
+        are the burns of a miner that burned the theta itself instead: the account opens on what they burned on
+        miner_hotkey and this subnet, read from the chain once final (vali_objects/contract/miner_burn.py), with
+        nothing deposited; a burn that does not open an account now stays the hotkey's and can be sent again.
+        burn_blocks, not signed, maps each of burn_extrinsics to the block it landed in, so the opening can be signed
+        with the burn before it is submitted. An opening carrying burns stays valid
+        ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS (an hour) after its timestamp and across a restart of this server. referral_hotkey, when sent, is the permissionless entity miner that
+        referred the miner, recorded on the account for good. The signature is the coldkey's over the sorted JSON of an
+        action,
         "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
         whichever of the optional fields the request carries; a request carrying none of them may be signed without
         the action (vanta-cli before 3.4.0). nonce and timestamp are single use within the NonceManager window, so
-        every request is freshly signed. Sending the request again for an opened account finishes an opening that did
-        not finish and returns the account, whatever terms it carries.
+        every request is freshly signed; an opening bound to burns (burn_extrinsics or burn_tx_hashes) is valid an hour
+        and across a restart, its nonce is used only once it opens or is refused for good (the 400 says "retry"), and
+        one signed before the newest received for its hotkey is refused. Sending the request again for an opened
+        account finishes an opening that did not finish and returns the account, whatever terms it carries.
         A rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
         """
         if not self.contract_manager:
@@ -1876,7 +1934,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             try:
                 keypair = Keypair(ss58_address=data['miner_coldkey'])
                 Keypair(ss58_address=data['miner_hotkey'])
-                signature = bytes.fromhex(data['signature'])
+                signature = bytes.fromhex(str(data['signature']).removeprefix('0x'))
                 timestamp = int(data['timestamp'])
             except Exception:
                 return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
@@ -1908,10 +1966,33 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 except Exception:
                     return jsonify({'error': 'referral_hotkey must be an SS58 address'}), 400
                 signed_fields["referral_hotkey"] = data['referral_hotkey']
+            # The burns the miner made itself, which its account opens on, signed with the rest: EVM transactions
+            # (burn_tx_hashes) and substrate extrinsics (burn_extrinsics, by extrinsic hash, so the opening can be
+            # signed before the burn is submitted)
+            for field in ('burn_tx_hashes', 'burn_extrinsics'):
+                if field in data:
+                    burns = data[field]
+                    if (not isinstance(burns, list) or not burns
+                            or len(burns) > ValiConfig.STANDARD_MINER_MAX_BURN_TXS
+                            or any(normalize_tx_hash(burn) is None for burn in burns)):
+                        return jsonify({'error': f'{field} must be a list of 1 to '
+                                                 f'{ValiConfig.STANDARD_MINER_MAX_BURN_TXS} hashes '
+                                                 f'(0x and 64 hex digits)'}), 400
+                    signed_fields[field] = burns
+            # Where each burn extrinsic landed. Not signed: it only says where to look, and the extrinsic found there
+            # must be the signed one
+            if 'burn_blocks' in data:
+                blocks = data['burn_blocks']
+                if (not isinstance(blocks, dict) or 'burn_extrinsics' not in data
+                        or any(normalize_tx_hash(key) is None or normalize_tx_hash(value) is None
+                               for key, value in blocks.items())):
+                    return jsonify({'error': 'burn_blocks must map each of burn_extrinsics to the hash of the block it '
+                                             'landed in (0x and 64 hex digits)'}), 400
             # The signature covers the action, account_open, too; a request with none of the optional fields (vanta-cli
             # before 3.4.0) may be signed without it
             optional_sent = bool(chosen_terms) or any(
-                field in data for field in ("burn_collateral", "netuid", "referral_hotkey"))
+                field in data for field in ("burn_collateral", "netuid", "referral_hotkey", "burn_tx_hashes",
+                                            "burn_extrinsics"))
             messages = [{**signed_fields, "action": "account_open"}] + ([] if optional_sent else [signed_fields])
             is_valid = False
             for message in messages:
@@ -1929,13 +2010,21 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
 
             nonce_key = f"{data['miner_coldkey']}::{data['miner_hotkey']}"
-            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+            # An opening bound to the miner's own burns stays valid for STANDARD_MINER_BURN_OPEN_TTL_MS and across a
+            # restart, and one refused may be sent again as it is (a hotkey opens one account for good, on terms its
+            # coldkey signed, so a replay changes nothing); any other, 5 minutes and once
+            bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
+            nonces = self.burn_open_nonce_manager if bound_to_burns else self.nonce_manager
+            nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
                 timestamp=timestamp
             )
             if not nonce_ok:
                 return jsonify({'error': f'{nonce_error}'}), 401
+            # Only a request whose timestamp and nonce passed counts as the hotkey's newest opening
+            if bound_to_burns and not self._newest_burn_open(data['miner_hotkey'], timestamp):
+                return jsonify({'error': 'A newer opening was signed for this hotkey; send that one'}), 401
         except Exception as e:
             logger.error(f"Error validating account opening request: {e}")
             return jsonify({'error': 'Internal server error processing account opening'}), 500
@@ -1944,14 +2033,41 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             opened, message, account = self.contract_manager.open_standard_miner_account(
                 data['miner_hotkey'], leverage_tier, coldkey=data['miner_coldkey'],
                 burn_consent=data.get('burn_collateral') is True, netuid=data.get('netuid'),
-                referral_hotkey=data.get('referral_hotkey'), **chosen_terms)
+                referral_hotkey=data.get('referral_hotkey'), **chosen_terms,
+                **{field: data[field] for field in ('burn_tx_hashes', 'burn_extrinsics', 'burn_blocks')
+                   if field in data})
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
+            opened, message = False, None
+        retry = message is None or (isinstance(account, dict) and account.get('retry') is True)
+        if not opened and bound_to_burns and retry:
+            # Refused before anything was taken (the burns are only read), by what may pass later: the same request may
+            # be sent again, for example once its burns are final or its hotkey is in the metagraph
+            nonces.release(nonce_key, str(data['nonce']))
+        if message is None:
             return jsonify({'successfully_processed': False,
                             'error_message': 'A validator service did not answer; try again shortly'}), 503
         if not opened:
-            return jsonify({'successfully_processed': False, 'error_message': message}), 400
+            reply = {'successfully_processed': False, 'error_message': message}
+            if bound_to_burns:
+                reply['retry'] = retry
+                if isinstance(account, dict):
+                    reply.update({field: account[field] for field in ('code', 'shortfall_theta', 'retry_after_s')
+                                  if field in account})
+            return jsonify(reply), 400
         return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
+
+    def _newest_burn_open(self, hotkey: str, timestamp: int) -> bool:
+        """Whether an opening bound to burns signed at timestamp is the hotkey's newest seen, recording it if so."""
+        now_ms = TimeUtil.now_in_millis()
+        with self._burn_open_newest_lock:
+            if self._burn_open_newest.get(hotkey, timestamp) > timestamp:
+                return False
+            self._burn_open_newest[hotkey] = timestamp
+            if len(self._burn_open_newest) > 10_000:
+                self._burn_open_newest = {key: at for key, at in self._burn_open_newest.items()
+                                          if now_ms - at < ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS}
+        return True
 
     def update_profile(self):
         """

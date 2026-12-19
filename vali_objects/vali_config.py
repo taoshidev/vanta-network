@@ -669,6 +669,20 @@ class ValiConfig:
     STANDARD_MINER_BURN_START_MS_TESTNET = 1796490000000  # 2026-12-05 17:00:00 UTC
     # A refund is paid over this many days: a day pays at most this share of it
     STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
+    # Under the burn rules a miner may burn the theta itself, from its EVM wallet (vali_objects/contract/miner_burn.py),
+    # instead of depositing it for the mothership to burn, and send at most this many burn transactions with its opening
+    STANDARD_MINER_MAX_BURN_TXS = 5
+    # An opening that carries the miner's own burns stays valid this long after it is signed, and across a restart of
+    # the REST server, and a refused one may be sent again, so it can be signed with the burn, before the hotkey is
+    # even registered, and sent while they land: a hotkey opens one account for good, on terms its coldkey signed
+    STANDARD_MINER_BURN_OPEN_TTL_MS = 60 * 60 * 1000
+    # The miners' own burns are read from nodes that keep old state (substrate websocket, EVM JSON-RPC): a pruning node
+    # drops a block's events within minutes (256 blocks by default), and a burn may be sent with an opening an hour
+    # later, or again after a refusal
+    STANDARD_MINER_BURN_READ_ENDPOINTS = {
+        False: ("wss://archive.chain.opentensor.ai:443", "https://archive.chain.opentensor.ai"),
+        True: ("wss://test.chain.opentensor.ai:443", "https://test.chain.opentensor.ai"),
+    }
     # An opening burn settles from its own signed transaction, on the finalized block only, and is never given up while
     # it can still be mined; one still unsettled this long after it was signed alerts the operator (again every hour)
     STANDARD_MINER_BURN_ALERT_MS = 30 * 60 * 1000

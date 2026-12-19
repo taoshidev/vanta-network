@@ -204,7 +204,7 @@ class TestOpening(TestBase):
                                                                                                 bad)
                 self.assertFalse(opened)
                 self.assertIn(refusal, message)
-                self.assertIn("nothing was taken", message)
+                self.assertIn("nothing more is taken", message)
                 self.assertIsNone(self.account_client.get_standard_account(NEW))
         self.elimination_client.append_elimination_row(referral, EliminationReason.MAX_TOTAL_DRAWDOWN)
         opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER, referral_hotkey=referral)
@@ -746,8 +746,10 @@ class TestOpeningTransport(TestBase):
         self.assertGreater(ContractClient.RPC_CALL_TIMEOUT_S, RPCClientBase.RPC_CALL_TIMEOUT_S)
 
     def test_an_opening_request_reaches_the_manager_with_every_field_in_order(self):
-        # hotkey, leverage tier, drawdown tier, confirmed %, account size, signing coldkey, burn consent, netuid, referral
-        fields = (NEW, 3, "medium", 0.014, 50_000, "coldkey", True, 116, "referral")
+        # hotkey, leverage tier, drawdown tier, confirmed %, account size, signing coldkey, burn consent, netuid,
+        # referral, EVM burn transactions, substrate burn extrinsics, the blocks the burns landed in
+        fields = (NEW, 3, "medium", 0.014, 50_000, "coldkey", True, 116, "referral", ["0xevm"], ["0xext"],
+                  {"0xext": "0xblock"})
         client = ContractClient(running_unit_tests=True)
         client._invoke_rpc = Mock(return_value=(False, "refused", None))
         client.open_standard_miner_account(*fields)

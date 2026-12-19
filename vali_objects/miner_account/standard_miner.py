@@ -18,6 +18,7 @@ from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.vali_config import ValiConfig
+from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,11 @@ class StandardMinerAccount:
     # The permissionless entity miner the miner signed as its referral at opening: paid its referral share of the
     # account's payouts while it is active, whichever relay the miner's orders come through. Fixed for good
     referral_hotkey: Optional[str] = None
+    # The burns the miner made itself and opened on (vali_objects/contract/miner_burn.py), for anyone to check on chain:
+    # EVM transaction hashes, and substrate extrinsics as "<block hash>:<extrinsic hash>". None for an account whose
+    # burn the mothership sent, or that burned nothing
+    burn_tx_hashes: Optional[tuple] = None
+    burn_extrinsics: Optional[tuple] = None
 
     def __post_init__(self):
         # Checked here, so a bad record fails where it is made rather than where it is used
@@ -100,6 +106,15 @@ class StandardMinerAccount:
             raise ValueError(f"closed_reason must be a string, not {self.closed_reason!r}")
         if self.referral_hotkey is not None and (not isinstance(self.referral_hotkey, str) or not self.referral_hotkey):
             raise ValueError(f"referral_hotkey must be a hotkey, not {self.referral_hotkey!r}")
+        for name in ("burn_tx_hashes", "burn_extrinsics"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            # Saved as a JSON list, loaded back as a tuple so the frozen record stays hashable
+            if (isinstance(value, str) or not isinstance(value, (list, tuple)) or not value
+                    or not all(isinstance(h, str) and h for h in value)):
+                raise ValueError(f"{name} must be a non-empty list of burns, not {value!r}")
+            object.__setattr__(self, name, tuple(value))
         if None in (self.opened_at_ms, self.opening_leverage_tier, self.asset_class, self.account_size,
                     self.locked_theta, self.opening_price_usd):
             raise ValueError("a required field of the record is None")
@@ -128,6 +143,11 @@ class StandardMinerAccount:
         """Whether the account burned its collateral at opening (no collateral at risk in the contract: its cost is
         refunded or not when it ends)."""
         return self.burned_theta is not None
+
+    @property
+    def burned_by_miner(self) -> bool:
+        """Whether the account opened on burns the miner made itself rather than a deposit the mothership burned."""
+        return bool(self.burn_tx_hashes or self.burn_extrinsics)
 
     @property
     def cost_usd(self) -> Optional[float]:
@@ -227,7 +247,25 @@ class PipelineAccountInfo:
 
 
 class OpeningRejected(ValueError):
-    """An opening request the network cannot honor; the message is for the miner."""
+    """An opening request the network cannot honor; the message is for the miner. retry: whether the same request may
+    succeed if sent again later (RetryLater), rather than only a different one. code: a stable name for the refusal,
+    for clients to act on instead of the wording (docs/validator_rest_server.md#opening-refusal-codes). retry_after_s:
+    how long to wait before sending it again, when known."""
+    retry = False
+    code = OpeningRefusalCode.REFUSED
+
+    def __init__(self, message: str = "", code: Optional[OpeningRefusalCode] = None,
+                 retry_after_s: Optional[float] = None):
+        super().__init__(message)
+        if code is not None:
+            self.code = code
+        self.retry_after_s = retry_after_s
+
+
+class RetryLater(OpeningRejected):
+    """A refusal the same request may get past later: the chain or this validator is not ready for it yet."""
+    retry = True
+    code = OpeningRefusalCode.RETRY_LATER
 
 
 # The answer, from the tiers' start, to a request without the drawdown tier, the account size or the confirmed
@@ -255,15 +293,19 @@ def check_confirmed_collateral_pct(confirmed: float, percentage: float) -> None:
     """Refuse an opening whose collateral percentage is now higher than the one the miner confirmed from the quote."""
     if not is_valid_confirmed_collateral_pct(confirmed):
         raise OpeningRejected(f"The confirmed collateral percentage must be a fraction above 0 and at most "
-                              f"{highest_quoted_collateral_pct():g}")
+                              f"{highest_quoted_collateral_pct():g}", code=OpeningRefusalCode.INVALID_TERMS)
     if percentage > confirmed * (1 + 1e-9):
         raise OpeningRejected(f"The collateral percentage is now {percentage:.2%}, above the {confirmed:.2%} you "
-                              f"confirmed; run the command again to see the new price")
+                              f"confirmed; run the command again to see the new price",
+                              code=OpeningRefusalCode.COLLATERAL_PCT_CHANGED)
 
 
 def _collateral_short_error(collateral_usd: float, account_size: float, percentage: float) -> OpeningRejected:
-    return OpeningRejected(f"The collateral is worth ${collateral_usd:,.2f}; a ${account_size:,.0f} account needs "
-                           f"${account_size * percentage:,.2f} at {percentage:.2%} collateral")
+    error = OpeningRejected(f"The collateral is worth ${collateral_usd:,.2f}; a ${account_size:,.0f} account needs "
+                            f"${account_size * percentage:,.2f} at {percentage:.2%} collateral",
+                            code=OpeningRefusalCode.COLLATERAL_SHORT)
+    error.collateral_usd, error.needed_usd = collateral_usd, account_size * percentage
+    return error
 
 
 def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, opened_at_ms: int, *,
@@ -280,9 +322,10 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
     if percentage is None:
         percentage = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_TIER[leverage_tier]
     if price_usd is None or not math.isfinite(price_usd) or price_usd <= 0:
-        raise OpeningRejected("The collateral price is not available; try again shortly")
+        raise RetryLater("The collateral price is not available; try again shortly",
+                         code=OpeningRefusalCode.PRICE_UNAVAILABLE)
     if collateral_theta is None or collateral_theta <= 0:
-        raise OpeningRejected("No collateral is posted for this hotkey")
+        raise OpeningRejected("No collateral is posted for this hotkey", code=OpeningRefusalCode.NO_COLLATERAL)
     collateral_usd = collateral_theta * price_usd
     if account_size is None:
         account_size = min(ValiConfig.STANDARD_MINER_MAX_ACCOUNT_SIZE, collateral_usd / percentage)
