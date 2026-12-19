@@ -789,6 +789,12 @@ class TestEntityManagerNotification(TestBase):
         }
         manager._miner_account_client = MagicMock()
         manager._miner_account_client.set_miner_account_size.return_value = True
+        manager._miner_account_client.get_standard_account.return_value = None
+        # Registration asks the contract server whether an account opening is pending, and reads the collateral
+        manager._contract_client = MagicMock()
+        manager._contract_client.has_pending_burn.return_value = False
+        manager._contract_client.get_miner_collateral_balance.return_value = 1_000_000.0
+        manager._contract_client.slash_miner_collateral.return_value = True
 
         entity_hotkey = "5TestEntity"
 

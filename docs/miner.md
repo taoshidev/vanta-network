@@ -73,13 +73,26 @@ A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standar
 
 The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages).
 
-**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated.
+**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated. Openings are counted and priced one at a time; a request that cannot get its turn within 15 seconds is refused with nothing taken, and can be sent again.
 
 **Launch promotion.** An account opened from 2026-12-18 00:00 UTC until 2026-12-25 00:00 UTC locks 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once (one it had from 2026-12-12 counts): its later accounts lock the full percentage, even if the discounted account is later closed or eliminated. A refused opening uses up nothing. The quote shows whether your opening gets the discount and when the promotion ends.
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
 An account opened before 2026-12-12 00:00 UTC keeps the terms it opened with: its leverage tier and that tier's collateral percentage (0.7% Base, 1.1% Boost I, 1.5% Boost II), its size (from $5,000, set by its collateral), the Standard drawdown tier, and all of every payout.
+
+#### Accounts opened under the burn rules
+
+From the burn start date (`ValiConfig.STANDARD_MINER_BURN_START_MS`: 2026-12-14 00:00 UTC on mainnet, 2026-12-05 17:00 UTC on the testnet; the quote's `burns_collateral` says whether an opening now burns), an account that opens burns its collateral instead of locking it. Accounts opened before that date keep the locked theta rules above, and entity subaccounts are unchanged.
+
+1. **At opening** the collateral the account is sized on (the same amount that would have been locked) is burned from the collateral contract before the account exists. The opening request signs your consent to the burn and the subnet it is for (`vanta account open` does this when you confirm). Its value at the opening price is the account's **cost**: account size × the collateral percentage the opening is priced at (the drawdown tier's, less the launch discount when it applies), for example $1,000 for a $100,000 account at the Standard drawdown tier without the discount. One burn takes at most 1,000 theta, so an account that would need more is refused. The burn is a single transaction, and the account opens only once it is confirmed on chain. If it is not confirmed within about a minute and a half, the opening is refused for now, and the account opens on its own as soon as the burn is confirmed (sending the request again is harmless: it sends the same transaction, so nothing more is taken). While its burn is pending the opening holds its account slot and, if discounted, its coldkey's launch discount, until the account is written. A burn that did not go through (for example because the collateral was withdrawn meanwhile) takes nothing, and the next request starts afresh.
+
+   Instead of depositing, the theta can be burned before the request on your hotkey and this subnet: with your coldkey (`add_stake_burn` or `burn_alpha`, sent as `burn_extrinsics` with `burn_blocks`), or from an EVM wallet through the staking precompile (`burn_tx_hashes`), yours or a terminal's or permissionless entity miner's for you. The mothership reads the burns from the chain once final and opens the account at once, with nothing deposited; the cost is what the account needed, so burn about 1% above the quote's `burn_theta` and no more. See [Burning the theta yourself](validator_rest_server.md#burning-the-theta-yourself). `vanta account open` keeps the deposit route.
+2. **The rest of your deposit** stays in the contract and can be withdrawn at any time, open or closed, without a slash. A withdrawal never closes the account.
+3. **Trading and payouts** are the same as for any standard account.
+4. **The account ends** when you close it with `vanta account close` (signed by your coldkey), when it goes 60 days without an order (inactivity counts as closing it), or when it is eliminated. Close every position first: the close itself trades nothing. An account at or past a loss limit, or under plagiarism review, cannot be closed. After closing, the hotkey cannot open another account, and payouts not yet received are forfeited.
+5. **The refund**: when the account is closed or goes inactive, and its net PnL since it was first funded (Funded, Grow and Pro together: realized PnL less fees, plus dividend credits, counted once every position is closed; a position opened after the close request was checked counts only if it lost) is above its cost, the cost is refunded in dollars. It is paid as emission over about 7 days at each day's price, starting at the next 00:00 or 12:00 UTC, while the hotkey stays registered; in a week whose emissions do not cover everything owed it is cut pro rata like every other payout and the rest follows. Otherwise nothing is refunded. It is all or nothing, and a refund once granted is never reopened.
+6. **Any elimination forfeits the refund**: a daily loss, drawdown or other breach, plagiarism, or a hotkey that left the metagraph (deregistration). Nothing is slashed, since the collateral was already burned.
 
 ### Stages
 
@@ -90,19 +103,54 @@ The tier's limits are a 3% daily loss limit and a 5% drawdown limit for Standard
 | Challenge | `SUBACCOUNT_CHALLENGE` | the tier's | the tier's, below the starting balance | standard tier tables at the opening tier | nothing |
 | Funded | `SUBACCOUNT_FUNDED` | the tier's | the tier's, below the starting balance | standard tier tables at tier 3, set on passing | PnL |
 | Transition to the pro challenge (pass-through: closed out on entry, moved on at the next refresh) | `PRO_CHALLENGE_TRANSITION` | the tier's | the tier's, below the starting balance | standard tier tables at tier 3 | PnL |
-| Pro challenge (Grow) | `PRO_CHALLENGE_FROM_STANDARD` | 3% | 5% below the EOD high-water mark | pro tables | PnL × 1.3, 1.5 or 2.0 on the standard size, by the auto-promotion |
+| Pro challenge (Grow) | `PRO_CHALLENGE_FROM_STANDARD` | 3% | 5% below the EOD high-water mark | pro tables | PnL × 1.0, 1.5 or 2.0 on the standard size, by the auto-promotion |
 | Pro funded | `PRO_FUNDED` | 5% | 8% below the EOD high-water mark | pro tables | PnL on the pro size |
 
 - The challenge is passed on cumulative returns of 10%, measured on equity (unrealized PnL included) and held for 3 minutes; there is no rank and no time limit. Passing moves the account to funded on the same size.
-- A funded account is promoted into the pro challenge automatically, on the fast or the steady track described in the [entity miner guide](entity_miner.md#auto-promotion), with the pro size the network grants: there is no promotion fee, no extra collateral and no self-service promotion. Its fast track asks for less: equity, unrealized PnL included, 3% above the account size at any time in the first week from the account's first order as a funded account, then 5% in the second week and 10% after that (`ValiConfig.AUTO_PROMOTION_FAST_TRACK_WEEKLY_RETURNS`), and 3% in any week once the account's leverage use has reached 50% at any time as a funded account: the whole account at half its portfolio cap, or any asset class at half its class cap (`ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE`, `peak_leverage_use` in the account data). Equity has to stay above the target for 3 minutes. Entering the transition stage closes every position and cancels every limit order on the standard account, and the next refresh moves the account on to the pro challenge, where it trades the pro size in the pro challenge, paid on the standard size at the multiplier fixed with the pro size: 1.3× PnL after the fast track (3x), 1.5× after the steady track at 5x and 2.0× at 10x (`ValiConfig.AUTO_PROMOTION_PAYOUT_MULTIPLIERS`), until the account reaches `PRO_FUNDED`, where it is paid on the pro size. The pro challenge is passed on a 6% return read on the lower of balance and equity, also held for 3 minutes; reaching `PRO_FUNDED` closes every position and cancels every limit order but keeps the account.
+- A funded account is promoted into the pro challenge automatically, on the fast or the steady track described in the [entity miner guide](entity_miner.md#auto-promotion), with the pro size the network grants: there is no promotion fee, no extra collateral and no self-service promotion. Its fast track asks for less: equity, unrealized PnL included, 5% above the account size (`ValiConfig.STANDARD_MINER_FAST_TRACK_RETURN`), or 3% once the account's [risk score](#risk-score) has reached 2 at any time as a funded account (`ValiConfig.STANDARD_MINER_FAST_TRACK_RISKY_RETURN`, `ValiConfig.STANDARD_MINER_FAST_TRACK_RISK_SCORE`; `peak_risk_score` in the auto-promotion progress). Equity has to stay above the target for 3 minutes. Entering the transition stage closes every position and cancels every limit order on the standard account, and the next refresh moves the account on to the pro challenge, where it trades the pro size in the pro challenge, paid on the standard size at the multiplier fixed with the pro size: 1.0× PnL after the fast track (3x, `ValiConfig.STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER`), 1.5× after the steady track at 5x and 2.0× at 10x (`ValiConfig.AUTO_PROMOTION_PAYOUT_MULTIPLIERS`), until the account reaches `PRO_FUNDED`, where it is paid on the pro size. The pro challenge is passed on a 6% return read on the lower of balance and equity, also held for 3 minutes; reaching `PRO_FUNDED` closes every position and cancels every limit order but keeps the account.
 - Until the pro challenge the account runs static rules: equity, unrealized PnL included, may never be more than its tier's drawdown limit (5%, 7% or 8%) below the starting balance (the account size, from which a funded account starts again). This is checked continuously, and there is no end-of-day limit. From the pro challenge on, the limits are the same whatever the tier: in the pro challenge (Grow) a 3% daily loss limit and 5% below the highest-ever end-of-day equity, checked once a day, and in pro funded a 5% daily loss limit and 8% from the high-water mark. The daily loss is measured from the day-open balance in the challenge, funded and transition stages and from the day-open equity after that. The leverage tables are in the entity miner guide: [Leverage Limits](entity_miner.md#leverage-limits) and [Pro account leverage](entity_miner.md#pro-account-leverage).
 - Instant Funded accounts and Hyperliquid-linked accounts are not available on this track, and the only choice of drawdown limits is the drawdown tier, which covers the stages before the pro challenge.
 
+### Risk score
+
+Every fill that opens or adds to a position also measures the account's risk score, which does not depend on whether
+the trade wins or loses:
+
+```
+risk score = Σ (position leverage × risk weight) / daily loss limit
+```
+
+A position's leverage is its entry value over the account balance, and its risk weight is its trade pair's, listed in
+`vali_objects/utils/risk_parameters/risk_weights.json` (`ValiConfig.RISK_WEIGHTS_FILE`), which lists every tradable
+pair:
+
+| Risk weight | Trade pairs |
+| --- | --- |
+| 2% | Forex |
+| 5% | SP500 and XYZ100 index perps, SPY, QQQ, DIA, gold, and lower-volatility equities and ETFs |
+| 10% | Most equities, BTC, ETH, SOL, BNB, LTC, HBAR, TRX, and the other commodities |
+| 13% | EWY, XRP, DOGE, ADA, AVAX, BCH, LINK, DOT, XLM, AAVE, CRV, kSHIB |
+| 20% | The other crypto pairs, and higher-volatility equities |
+
+Long and short positions both count and never offset each other, and price moves between fills do not change it.
+Closing or reducing a position frees its weighted value but is not measured, since it can only lower the score.
+A $100,000 balance long $50,000 of BTC (0.5x, 10%) and short $200,000 of EUR/USD (2x, 2%) on a 5% daily loss
+limit scores `(0.5 × 10% + 2 × 2%) / 5% = 1.8`. The highest value after any opening fill is `peak_risk_leverage` in the
+account data (before the division) and `peak_risk_score` in the
+[auto-promotion progress](validator_rest_server.md#auto-promotion-progress); it starts over with every new account.
+
+A standard account whose risk score has reached 2 at any time as a funded account is promoted on the fast track at
+a 3% return instead of 5% (see [Stages](#stages)). In the example above, opening another $50,000 of SOL (0.5x, 10%)
+raises the score to `(0.5 × 10% + 2 × 2% + 0.5 × 10%) / 5% = 2.8`, so from then on its fast track asks 3%, even
+after the positions are closed. Entity subaccounts are measured too, but their fast track does not depend on it.
+
 ### Payouts
 
-A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from 2026-12-12 00:00 UTC on is paid 80% of that amount, and the other 20% goes to the other miners. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL.
+A standard account is paid exactly what it is owed: its realized PnL above the account's high-water mark for the week, scaled as in the table, with a pro funded week withheld by the weekly penalty the way a subaccount's is. An account opened from 2026-12-12 00:00 UTC on is paid 80% of that amount, and the other 20% goes to the other miners. Its weight is capped at that amount, so it takes no share of the surplus emissions that the other miners split, and it receives no dust weight in any stage. When the week's emissions do not cover everything owed, every miner, standard accounts included, receives the same fraction of the payout it is owed. Emissions are projected from the miners' half of the subnet's emission; when no projection is available (for example, the pool reserves cannot be read), a standard account receives no weight for that weight setting rather than a share of the surplus, and what it is still owed is paid over the following days once the projection is back. Payouts stop when the account is eliminated or closed: anything not yet received is not paid, including the current week's PnL. An account opened through a permissionless entity miner shares its weekly payout, before the 80% miner share, with it: the referral named at opening is paid its take less 1%, 1% goes to the PEMs that relayed the week's profitable orders (the part of orders sent directly goes to the other miners), and you keep the rest, at most 80% (all of it for an account opened before 2026-12-12 00:00 UTC) and at most 1 − take; see [Profit share](entity_miner.md#profit-share). That PEM, and any PEM that relayed one of your orders, can read your account's data on the validators' one-hotkey endpoints, as you can.
 
 ### Withdrawals, closing and elimination
+
+The rules below are for accounts that lock their collateral. An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) withdraws everything left in the contract freely, is never slashed, and closes with `vanta account close`.
 
 - Withdrawing unlocked collateral never slashes and never touches the account.
 - A withdrawal that goes into the locked theta **closes the account for good**: every position must be closed first, all of the collateral comes out, and the locked theta is slashed by min(1, max(today's loss ÷ the daily loss limit, the drawdown ÷ the drawdown limit)) at the stage's limits: the drawdown tier's until the pro challenge, with the drawdown from the starting balance, and the same for every tier after that, with the drawdown from the EOD high-water mark (3% and 5% in the pro challenge). `vanta collateral withdraw` shows this before asking you to confirm, the confirmation is signed with the request, and a closed hotkey can never trade again or be reopened. Payouts not yet received are forfeited. For example:
@@ -110,6 +158,10 @@ A standard account is paid exactly what it is owed: its realized PnL above the a
   - A Medium account down 2% today under its 4% limit and 3.5% below the starting balance under its 7% limit slashes 50%.
   - In the pro challenge, an account of any tier down 1.5% today under the 3% limit and 4% below its high-water mark under the 5% limit slashes 80%.
 - An elimination for a daily loss, static drawdown or EOD drawdown breach, or for a breach of the [Network Terms](../README.md#network-terms) (`SERVICE_VIOLATION`), slashes the whole locked theta. An elimination for inactivity (60 days without an order) or for a hotkey that left the metagraph slashes by the closing formula above, so with no drawdown everything comes back on withdrawal. Any other reason slashes the locked theta in proportion to the drawdown at elimination, as for every miner.
+
+### Trading through a permissionless entity miner
+
+A trader can also run a standard account through a permissionless entity miner (PEM): a venue with its own interface that creates the keys on the trader's device, prepares the registration, deposit and opening for the trader to sign, and relays the orders the trader signs to the validators. The account is the same standard account under the trader's own hotkey, with the rules above, and the network pays the trader directly. Orders placed through a PEM record it as `relay_hotkey`, for its profit share of the PnL made through it. See [Permissionless Entity Miners](entity_miner.md#permissionless-entity-miners).
 
 ## Market Hours and Order Types
 
@@ -167,6 +219,7 @@ Validators' prices reach them a moment after the market moves. Trading on that l
 - An order that fills then uses no real-time price more than 3 seconds old, fetching one from the data provider instead. A market order is rejected if it gets none, or if its stop loss or take profit no longer fits the fill price.
 - Fills the market triggers (stop losses, take profits, trailing stops, resting limit orders) are not delayed.
 - Each order records when it was processed (`processed_ms`) and when its request arrived (`received_ms`).
+- An order a permissionless entity miner relays for you is held by your speed bump, not the PEM's.
 
 It stays on until the Taoshi team turns it off, and the score then starts again. The dashboard and `/statistics` show only whether it is on (`speed_bump`).
 
@@ -376,6 +429,20 @@ The following pairs are defined in the system but currently disabled:
 | FTSE         | Indices     | Disabled indices                                  |
 | GDAXI        | Indices     | Disabled indices                                  |
 | NSA          | Equities    | De-listed 2026-07-22                              |
+| AES          | Equities    | De-listed                                         |
+| AVB          | Equities    | De-listed                                         |
+| DV           | Equities    | De-listed                                         |
+| EA           | Equities    | De-listed                                         |
+| EQR          | Equities    | De-listed                                         |
+| KVUE         | Equities    | De-listed                                         |
+| LBRDA        | Equities    | De-listed                                         |
+| LBRDK        | Equities    | De-listed                                         |
+| MSGS         | Equities    | De-listed                                         |
+| QRVO         | Equities    | De-listed                                         |
+| ROKU         | Equities    | De-listed                                         |
+| TECH         | Equities    | De-listed                                         |
+| WBD          | Equities    | De-listed                                         |
+| WBS          | Equities    | De-listed                                         |
 
 ## Scoring Details
 
@@ -855,21 +922,28 @@ To manage collateral on the testnet add the `--subtensor.network test` flag
 
 ### Opening the trading account
 
-A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets, on leverage tier 3 (Boost II). Omit `--drawdown-tier` or `--account-size` to pick from a prompt.
+A miner on the [standard account track](#standard-account-track) opens its account once its collateral is deposited; the account trades all markets, on leverage tier 3 (Boost II). Omit `--drawdown-tier` or `--account-size` to pick from a prompt. `--referral <pem_hotkey>` names the permissionless entity miner that referred you.
 
 Before asking for confirmation the command shows the quote:
 - each drawdown tier's limits and collateral percentage
 - the deposit for each account size, and which sizes your collateral covers
 - the share of every payout you are paid
 - whether all 2,300 account slots are taken, in which case nothing can open
+- whether an opening now burns its collateral ([burn rules](#accounts-opened-under-the-burn-rules))
 
-The request carries the percentage you confirmed, so a price that rose in between is refused rather than charged. Once the account is open, the command prints its size, its drawdown tier, the locked theta and the theta price at opening.
+The request carries the percentage you confirmed, so a price that rose in between is refused rather than charged. Once the account is open, the command prints its size, its drawdown tier, the locked theta (or, under the burn rules, the collateral burned, its dollar cost and when it is refunded) and the theta price at opening.
 
 ```bash
 vanta account open --drawdown-tier medium --account-size 50000
 ```
 
 Before 2026-12-12 00:00 UTC the command asks for the leverage tier instead (`--tier`), and the account size follows your collateral.
+
+An account opened under the [burn rules](#accounts-opened-under-the-burn-rules) is closed for good with the command below, once every position is closed; it says whether the cost is refunded. An account that locks its collateral closes by withdrawing into the locked theta instead.
+
+```bash
+vanta account close
+```
 
 # Miner Dashboard
 

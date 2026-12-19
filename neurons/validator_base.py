@@ -8,6 +8,7 @@ import bittensor as bt
 import logging
 from starlette.requests import Request
 from shared_objects.log import logger
+from shared_objects.pem_envelope import parse_payload
 logger.setLevel(logging.INFO)
 
 import template
@@ -101,12 +102,17 @@ class ValidatorBase:
 
     def _has_speed_bump(self, synapse: template.protocol.SendSignal) -> bool:
         """Whether the speed bump of the account sending the request is on: the subaccount's, for an entity's request
-        for one. Read from the local cache; if that fails, the request is not held."""
+        for one, and the trader's, for an order a permissionless entity miner relays (its envelope's origin_hotkey; an
+        envelope the trader did not sign is refused after the hold). Read from the local cache; if that fails, the
+        request is not held."""
         try:
             hotkey = synapse.dendrite.hotkey if synapse.dendrite else None
             if not hotkey:
                 return False
-            if synapse.subaccount_id is not None:
+            origin_payload = getattr(synapse, "origin_payload", None)
+            if origin_payload is not None:
+                hotkey = parse_payload(origin_payload).origin_hotkey
+            elif synapse.subaccount_id is not None:
                 hotkey = f"{hotkey}_{synapse.subaccount_id}"
             return self._miner_account_client.has_speed_bump_local_cache(hotkey)
         except Exception as e:
@@ -131,6 +137,10 @@ class ValidatorBase:
     async def receive_asset_selection(self, synapse: template.protocol.AssetSelection) -> template.protocol.AssetSelection:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread_pool, self._asset_selection_client.receive_asset_selection, synapse)
+
+    async def receive_entity_registration(self, synapse: template.protocol.EntityRegistration) -> template.protocol.EntityRegistration:
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(self._thread_pool, self._entity_client.receive_entity_registration, synapse)
 
     async def receive_subaccount_registration(self, synapse: template.protocol.SubaccountRegistration) -> template.protocol.SubaccountRegistration:
         loop = asyncio.get_running_loop()
@@ -333,6 +343,9 @@ class ValidatorBase:
         def sr_blacklist_fn(synapse: template.protocol.SubaccountRegistration) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
+        def er_blacklist_fn(synapse: template.protocol.EntityRegistration) -> Tuple[bool, str]:
+            return self.broadcast_blacklist_fn(synapse)
+
         def eeu_blacklist_fn(synapse: template.protocol.EntityEndpointUpdate) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
@@ -363,6 +376,9 @@ class ValidatorBase:
             await self.verify_fn(synapse)
 
         async def sr_verify_fn(synapse: template.protocol.SubaccountRegistration) -> None:
+            await self.verify_fn(synapse)
+
+        async def er_verify_fn(synapse: template.protocol.EntityRegistration) -> None:
             await self.verify_fn(synapse)
 
         async def eeu_verify_fn(synapse: template.protocol.EntityEndpointUpdate) -> None:
@@ -404,6 +420,11 @@ class ValidatorBase:
             forward_fn=self.receive_subaccount_registration,
             blacklist_fn=sr_blacklist_fn,
             verify_fn=sr_verify_fn
+        )
+        self.axon.attach(
+            forward_fn=self.receive_entity_registration,
+            blacklist_fn=er_blacklist_fn,
+            verify_fn=er_verify_fn
         )
         self.axon.attach(
             forward_fn=self._entity_client.receive_entity_endpoint_synapse,

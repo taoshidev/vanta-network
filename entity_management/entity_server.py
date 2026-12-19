@@ -11,6 +11,7 @@ Follows the same pattern as ChallengePeriodServer.
 from typing import Optional, Tuple, Dict, List
 
 from vali_objects.enums.miner_bucket_enum import MinerBucket
+from vali_objects.enums.entity_role_enum import EntityRole
 
 import template.protocol
 from entity_management.entity_manager import EntityManager
@@ -134,18 +135,22 @@ class EntityServer(RPCServerBase):
 
     def register_entity_rpc(
         self,
-        entity_hotkey: str
+        entity_hotkey: str,
+        role: str = EntityRole.ENTITY_MINER.value,
+        pem_take: Optional[float] = None
     ) -> Tuple[bool, str]:
         """
-        Register a new entity.
+        Register a new entity, or add a role to a registered one.
 
         Args:
             entity_hotkey: The VANTA_ENTITY_HOTKEY
+            role: EntityRole value to register
+            pem_take: Profit share, required for the permissionless_entity_miner role
 
         Returns:
             (success: bool, message: str)
         """
-        return self._manager.register_entity(entity_hotkey)
+        return self._manager.register_entity(entity_hotkey, role=role, pem_take=pem_take)
 
     def create_subaccount_rpc(
         self,
@@ -381,6 +386,39 @@ class EntityServer(RPCServerBase):
         """
         return self._manager.get_subaccount_status(synthetic_hotkey)
 
+    def get_entity_whitelist_rpc(self) -> Dict[str, dict]:
+        """Hotkeys whose registration fee is waived, per role."""
+        return self._manager.get_entity_whitelist()
+
+    def set_entity_whitelist_entry_rpc(self, hotkey: str, roles: List[str], note: Optional[str] = None) -> Tuple[bool, str]:
+        """Add a hotkey to the entity whitelist, or replace its entry."""
+        return self._manager.set_entity_whitelist_entry(hotkey, roles, note)
+
+    def remove_entity_whitelist_entry_rpc(self, hotkey: str) -> Tuple[bool, str]:
+        """Remove a hotkey from the entity whitelist."""
+        return self._manager.remove_entity_whitelist_entry(hotkey)
+
+    def is_permissionless_entity_miner_rpc(self, hotkey: str, active_only: bool = False) -> bool:
+        """True if `hotkey` is a registered entity with the permissionless_entity_miner role; with active_only, one that
+        has neither closed nor been blacklisted."""
+        return self._manager.is_permissionless_entity_miner(hotkey, active_only)
+
+    def get_active_pem_takes_rpc(self) -> Dict[str, float]:
+        """The take of each active permissionless entity miner."""
+        return self._manager.get_active_pem_takes()
+
+    def get_pem_blacklist_rpc(self) -> Dict[str, dict]:
+        """Blacklisted permissionless entity miners."""
+        return self._manager.get_pem_blacklist()
+
+    def set_pem_blacklisted_rpc(self, hotkey: str, blacklisted: bool = True) -> Tuple[bool, str]:
+        """Blacklist a permissionless entity miner, or lift its blacklist."""
+        return self._manager.set_pem_blacklisted(hotkey, blacklisted)
+
+    def close_permissionless_entity_miner_rpc(self, hotkey: str) -> Tuple[bool, str]:
+        """Close a permissionless entity miner at its own request, for good."""
+        return self._manager.close_permissionless_entity_miner(hotkey)
+
     def get_entity_data_rpc(self, entity_hotkey: str) -> Optional[dict]:
         """
         Get full entity data.
@@ -535,6 +573,26 @@ class EntityServer(RPCServerBase):
             bool: True if successful, False otherwise
         """
         return self._manager.receive_subaccount_registration_update(subaccount_data, sender_hotkey)
+
+    def receive_entity_registration_update_rpc(self, entity_data: dict, sender_hotkey: str = None) -> bool:
+        """Process an incoming entity registration from the mothership (data-level RPC method)."""
+        return self._manager.receive_entity_registration_update(entity_data, sender_hotkey)
+
+    def receive_entity_registration_rpc(
+        self,
+        synapse: template.protocol.EntityRegistration
+    ) -> template.protocol.EntityRegistration:
+        """Receive an EntityRegistration synapse (RPC method for the axon handler)."""
+        try:
+            sender_hotkey = synapse.dendrite.hotkey
+            success = self.receive_entity_registration_update_rpc(synapse.entity_data, sender_hotkey)
+            synapse.successfully_processed = bool(success)
+            synapse.error_message = "" if success else "Failed to process entity registration"
+        except Exception as e:
+            synapse.successfully_processed = False
+            synapse.error_message = f"Error processing entity registration: {e}"
+            logger.error(f"[ENTITY_SERVER] Error processing EntityRegistration synapse: {e}")
+        return synapse
 
     def receive_subaccount_registration_rpc(
         self,

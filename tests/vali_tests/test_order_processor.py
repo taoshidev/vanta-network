@@ -387,7 +387,7 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         self.assertEqual(result.execution_type, ExecutionType.FLAT_ALL)
         self.market_order_client.close_positions.assert_called_once_with(
             hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS,
-            received_ms=None, max_price_age_ms=None,
+            received_ms=None, max_price_age_ms=None, relay_hotkey=None,
         )
         self.assert_brackets_cancelled_on(self.BTC, self.ETH, self.SOL)
 
@@ -395,7 +395,7 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         self.flat_all("pos1,pos2", [self.ETH.trade_pair_id, self.SOL.trade_pair_id])
         self.market_order_client.close_positions.assert_called_once_with(
             hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=["pos1", "pos2"], close_all=False, now_ms=self.DEFAULT_NOW_MS,
-            received_ms=None, max_price_age_ms=None,
+            received_ms=None, max_price_age_ms=None, relay_hotkey=None,
         )
         self.assert_brackets_cancelled_on(self.ETH, self.SOL)
 
@@ -408,7 +408,7 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         self.flat_all("", [])
         self.market_order_client.close_positions.assert_called_once_with(
             hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=[], close_all=False, now_ms=self.DEFAULT_NOW_MS,
-            received_ms=None, max_price_age_ms=None,
+            received_ms=None, max_price_age_ms=None, relay_hotkey=None,
         )
         self.limit_order_client.cancel_limit_order.assert_not_called()
 
@@ -427,7 +427,7 @@ class TestProcessFlatAll(OrderProcessorTestBase):
         self.flat_all("all", [self.BTC.trade_pair_id])
         self.market_order_client.close_positions.assert_called_once_with(
             hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS,
-            received_ms=None, max_price_age_ms=None,
+            received_ms=None, max_price_age_ms=None, relay_hotkey=None,
         )
         self.assert_brackets_cancelled_on(self.BTC)
 
@@ -889,7 +889,7 @@ class TestReceivedMs(OrderProcessorTestBase):
         )
         self.market_order_client.close_positions.assert_called_once_with(
             hotkey=self.DEFAULT_MINER_HOTKEY, position_uuids=None, close_all=True, now_ms=self.DEFAULT_NOW_MS,
-            received_ms=self.RECEIVED_MS, max_price_age_ms=None,
+            received_ms=self.RECEIVED_MS, max_price_age_ms=None, relay_hotkey=None,
         )
 
     def test_unfilled_orders_record_received_ms(self):

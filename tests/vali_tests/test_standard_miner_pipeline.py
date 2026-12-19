@@ -190,7 +190,10 @@ class TestPipelineOnARealHotkey(TestBase):
 
     def test_the_mothership_fixes_the_multiplier_of_the_multiple_it_grants(self):
         stats = AutoPromotionStats(calmar=2.0, daily_consistency=0.3, max_drawdown=0.97, trading_days=60)
-        for path, multiple in (("fast_track", 3), ("steady_track", 5), ("steady_track", 10)):
+        for path, multiple, multiplier in (
+                ("fast_track", 3, ValiConfig.STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER),
+                ("steady_track", 5, ValiConfig.grow_payout_multiplier(5)),
+                ("steady_track", 10, ValiConfig.grow_payout_multiplier(10))):
             with self.subTest(multiple=multiple):
                 hotkey = f"standard_miner_{multiple}x"
                 self.records[hotkey] = record()
@@ -198,7 +201,16 @@ class TestPipelineOnARealHotkey(TestBase):
                 self.assertTrue(self.manager._move_to_auto_promotion(
                     hotkey, account(hotkey, standard_account=record()), stats, (path, multiple), NOW_MS))
                 self.assertEqual((self.records[hotkey].pro_account_size, self.records[hotkey].payout_scale),
-                                 (multiple * SIZE, ValiConfig.grow_payout_multiplier(multiple)))
+                                 (multiple * SIZE, multiplier))
+
+    def test_the_auto_promotion_records_the_peak_risk_score(self):
+        stats = AutoPromotionStats(calmar=2.0, daily_consistency=0.3, max_drawdown=0.97, trading_days=60)
+        state = self._in(HOTKEY, MinerBucket.SUBACCOUNT_FUNDED)
+        risky = account(standard_account=record())
+        risky.peak_risk_leverage = 2.5 * state.intraday_drawdown_threshold
+        self.assertTrue(self.manager._move_to_auto_promotion(HOTKEY, risky, stats, ("steady_track", 10), NOW_MS))
+        self.assertEqual(self.records[HOTKEY].payout_scale, ValiConfig.grow_payout_multiplier(10))
+        self.assertAlmostEqual(state.auto_promotion.peak_risk_score, 2.5)
 
     def test_leaving_the_transition_trades_the_pro_size_on_all_markets(self):
         self.records[HOTKEY] = record(pro_account_size=PRO_SIZE)
@@ -314,9 +326,13 @@ class TestRecordBroadcast(TestBase):
         closed = record(pro_account_size=PRO_SIZE, closed_at_ms=NOW_MS)
         self.assertTrue(self._receive({"hotkey": HOTKEY, "record": closed.to_dict()}))
         self.assertEqual(self.peer.get_standard_account(HOTKEY), closed)
-        # Even one at an earlier stage: the mothership's write is the latest word
+        # One at an earlier stage was overtaken by a later broadcast (each is sent on its own thread): the later stands
         self.assertTrue(self._receive({"hotkey": HOTKEY, "record": record().to_dict()}))
-        self.assertEqual(self.peer.get_standard_account(HOTKEY), record())
+        self.assertEqual(self.peer.get_standard_account(HOTKEY), closed)
+        # Unless the account was reopened since: the reopened record outranks any stage
+        reopened = record(reopened_at_ms=NOW_MS + 1)
+        self.assertTrue(self._receive({"hotkey": HOTKEY, "record": reopened.to_dict()}))
+        self.assertEqual(self.peer.get_standard_account(HOTKEY), reopened)
         # An account the peer did not have yet gets the opening tier and bucket, and trades the opening size
         live = record(opening_leverage_tier=2, pro_account_size=PRO_SIZE, trading_account_size=PRO_SIZE)
         self.assertTrue(self._receive({"hotkey": OTHER, "record": live.to_dict()}))
@@ -442,6 +458,7 @@ class TestPipelineThroughTheServers(TestBase):
         self.contract_client.clear_test_collateral_balances()
         # This opening carries no drawdown tier terms, which only the rules before the start take
         self.contract_client.set_test_tiers_start_ms(None)
+        self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
         self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
@@ -451,6 +468,7 @@ class TestPipelineThroughTheServers(TestBase):
 
     def tearDown(self):
         self.contract_client.set_test_tiers_start_ms(None, use_config=True)
+        self.contract_client.set_test_burn_start_ms(None, use_config=True)
         self.contract_client.clear_test_collateral_balances()
         self.orchestrator.clear_all_test_data()
         super().tearDown()

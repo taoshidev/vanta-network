@@ -178,7 +178,11 @@ PRO_DAILY_STOCK_BORROW_RATE = DAILY_STOCK_BORROW_RATE
 PRO_DAILY_MARGIN_INTEREST_RATE = DAILY_MARGIN_INTEREST_RATE
 
 # Trade-pair id sets used by TradePair.is_blocked / is_flat_only.
-FLAT_ONLY_TRADE_PAIR_IDS = {}
+FLAT_ONLY_TRADE_PAIR_IDS = {
+    # de-listed equities
+    'AES', 'AVB', 'DV', 'EA', 'EQR', 'KVUE', 'LBRDA',
+    'LBRDK', 'MSGS', 'QRVO', 'ROKU', 'TECH', 'WBD', 'WBS',
+}
 BLOCKED_TRADE_PAIR_IDS = {
     'SPX', 'DJI', 'NDX', 'VIX', 'FTSE', 'GDAXI',  # Indices
     'USDMXN',
@@ -193,7 +197,7 @@ BLOCKED_TRADE_PAIR_IDS = {
     'ZECUSD', 'BCHUSD', 'LINKUSD', 'XMRUSD',
     'LTCUSD',
     
-    'NSA'  # de-listed on 2026-07-22 NOTE could potentially delete trade pair
+    'NSA',  # de-listed on 2026-07-22 NOTE could potentially delete trade pair
 }
 
 
@@ -313,7 +317,7 @@ class TradePair(Enum):
     ADT    = ["ADT",    "ADT",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_DISCRETIONARY, False]
     AEE    = ["AEE",    "AEE",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.UTILITIES, True]
     AEP    = ["AEP",    "AEP",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.UTILITIES, True]
-    AES    = ["AES",    "AES",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.UTILITIES, True]
+    AES    = ["AES",    "AES",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.UTILITIES, False]
     AFG    = ["AFG",    "AFG",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, False]
     AFL    = ["AFL",    "AFL",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, True]
     AFRM   = ["AFRM",   "AFRM",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, True]
@@ -370,7 +374,7 @@ class TradePair(Enum):
     ATR    = ["ATR",    "ATR",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.MATERIALS, False]
     AU     = ["AU",     "AU",     0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.MATERIALS, True]
     AUR    = ["AUR",    "AUR",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]
-    AVB    = ["AVB",    "AVB",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, True]
+    AVB    = ["AVB",    "AVB",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, False]
     AVT    = ["AVT",    "AVT",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, False]
     AVTR   = ["AVTR",   "AVTR",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, False]
     AVY    = ["AVY",    "AVY",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.MATERIALS, True]
@@ -570,7 +574,7 @@ class TradePair(Enum):
     DVN    = ["DVN",    "DVN",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.ENERGY, True]
     DXC    = ["DXC",    "DXC",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, False]
     DXCM   = ["DXCM",   "DXCM",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, True]
-    EA     = ["EA",     "EA",     0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.COMMUNICATION, True]
+    EA     = ["EA",     "EA",     0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.COMMUNICATION, False]
     EBAY   = ["EBAY",   "EBAY",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_DISCRETIONARY, True]
     ECG    = ["ECG",    "ECG",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, False]
     ECL    = ["ECL",    "ECL",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.MATERIALS, True]
@@ -596,7 +600,7 @@ class TradePair(Enum):
     EPR    = ["EPR",    "EPR",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, False]
     EQH    = ["EQH",    "EQH",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, True]
     EQIX   = ["EQIX",   "EQIX",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, True]
-    EQR    = ["EQR",    "EQR",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, True]
+    EQR    = ["EQR",    "EQR",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, False]
     EQT    = ["EQT",    "EQT",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.ENERGY, True]
     ES     = ["ES",     "ES",     0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.UTILITIES, True]
     ESAB   = ["ESAB",   "ESAB",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, False]
@@ -789,7 +793,7 @@ class TradePair(Enum):
     KR     = ["KR",     "KR",     0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_STAPLES, True]
     KRC    = ["KRC",    "KRC",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, False]
     KRMN   = ["KRMN",   "KRMN",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, True]
-    KVUE   = ["KVUE",   "KVUE",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_STAPLES, True]
+    KVUE   = ["KVUE",   "KVUE",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_STAPLES, False]
     L      = ["L",      "L",      0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, False]
     LAD    = ["LAD",    "LAD",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_DISCRETIONARY, False]
     LAMR   = ["LAMR",   "LAMR",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.REAL_ESTATE, False]
@@ -1040,7 +1044,7 @@ class TradePair(Enum):
     RNR    = ["RNR",    "RNR",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, False]
     ROIV   = ["ROIV",   "ROIV",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, True]
     ROK    = ["ROK",    "ROK",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, True]
-    ROKU   = ["ROKU",   "ROKU",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.COMMUNICATION, True]
+    ROKU   = ["ROKU",   "ROKU",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.COMMUNICATION, False]
     ROL    = ["ROL",    "ROL",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, True]
     ROP    = ["ROP",    "ROP",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]
     ROST   = ["ROST",   "ROST",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.CONSUMER_DISCRETIONARY, True]
@@ -1120,7 +1124,7 @@ class TradePair(Enum):
     TDG    = ["TDG",    "TDG",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, True]
     TDY    = ["TDY",    "TDY",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]
     TEAM   = ["TEAM",   "TEAM",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]
-    TECH   = ["TECH",   "TECH",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, True]
+    TECH   = ["TECH",   "TECH",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, False]
     TEM    = ["TEM",    "TEM",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, True]
     TER    = ["TER",    "TER",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]
     TFC    = ["TFC",    "TFC",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, True]
@@ -1211,8 +1215,8 @@ class TradePair(Enum):
     WAB    = ["WAB",    "WAB",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, True]
     WAL    = ["WAL",    "WAL",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, False]
     WAT    = ["WAT",    "WAT",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.HEALTH_CARE, True]
-    WBD    = ["WBD",    "WBD",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.COMMUNICATION, True]
-    WBS    = ["WBS",    "WBS",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, True]
+    WBD    = ["WBD",    "WBD",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.COMMUNICATION, False]
+    WBS    = ["WBS",    "WBS",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.FINANCIALS, False]
     WCC    = ["WCC",    "WCC",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INDUSTRIALS, True]
     WDAY   = ["WDAY",   "WDAY",   0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]
     WDC    = ["WDC",    "WDC",    0.00009, EQUITIES_MIN_LEVERAGE, EQUITIES_MAX_LEVERAGE, TradePairCategory.EQUITIES, InstrumentType.SPOT, SubaccountTierBaseLeverage(0.5), ExposureGroup.INFORMATION_TECHNOLOGY, True]

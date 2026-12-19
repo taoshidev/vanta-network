@@ -94,17 +94,23 @@ class OrderUuidDedupClient:
             return False
         return uuid in self._local
 
-    def check_and_add(self, uuid) -> bool:
+    def check_and_add(self, uuid, fail_open: bool = True, not_before_ms=None) -> bool:
         """
         Authoritative atomic claim. True => newly claimed (apply the order); False => duplicate
         (reject). Warms the local cache either way (the uuid is now known). Falsy uuid => True
         (nothing to dedup on).
+
+        fail_open=False raises instead of claiming when the dedup server is unreachable, for a key whose
+        reuse must never be let through (a trader-signed order envelope). not_before_ms: refused with None
+        when earlier than the dedup server's start (see CommonDataServer.check_and_add_order_uuid_rpc).
         """
         if not uuid:
             return True
         try:
-            claimed = self._client.check_and_add_order_uuid(uuid)
+            claimed = self._client.check_and_add_order_uuid(uuid, not_before_ms)
         except Exception as e:
+            if not fail_open:
+                raise
             # FAIL-OPEN (mirrors OrderSyncClient's R2.3): if the dedup server is unreachable (the
             # state tier blipping during a deploy), do NOT let this RPC raise out of the order
             # handler — that would mask the handler's crafted response (dropping should_retry and

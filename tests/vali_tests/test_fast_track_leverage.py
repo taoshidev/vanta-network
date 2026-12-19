@@ -5,6 +5,8 @@ the account's leverage use has reached ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVE
 of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each
 on the balance; its peak is taken after every fill and fee and starts over with every new account.
 """
+import os
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -27,6 +29,9 @@ from vali_objects.challenge_period.challengeperiod_manager import AutoPromotionS
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount, MinerAccountManager
+from vali_objects.enums.order_type_enum import OrderType
+from vali_objects.trade_pair import TradePair
+from vali_objects.utils.leverage_utils import _risk_weights
 from vali_objects.vali_config import RPCConnectionMode, TradePairCategory, ValiConfig
 
 SUBACCOUNT = "entity_hotkey_0"
@@ -131,6 +136,90 @@ class TestPeakLeverageUse(_MinerAccountFilesInTempDir):
         self.assertEqual(self._peak(), 0.0)
 
 
+# ── Risk leverage: each pair's entry value at its risk weight, on the balance ──
+
+def _risky(risk_capital_used: float, realized_pnl: float = 0.0) -> MinerAccount:
+    account = _funded(MinerAssetClass.ALL_MARKETS, 3, realized_pnl=realized_pnl)
+    account.risk_capital_used = risk_capital_used
+    return account
+
+
+def test_risk_leverage_is_the_weighted_entry_value_on_the_balance():
+    assert _risky(9_000.0).risk_leverage() == pytest.approx(0.09)
+    assert _risky(9_000.0, realized_pnl=-10_000.0).risk_leverage() == pytest.approx(0.1)
+    assert _risky(9_000.0, realized_pnl=-SIZE).risk_leverage() == 0.0
+    assert _risky(0.0).risk_leverage() == 0.0
+
+
+class TestPeakRiskLeverage(TestPeakLeverageUse):
+
+    def _peak(self) -> float:
+        return self.accounts.accounts[SUBACCOUNT].peak_risk_leverage
+
+    def _buy(self, value: float, trade_pair: TradePair = TradePair.BTCUSDC):
+        self.accounts.process_order_buy(SUBACCOUNT, value, 0.0, 0.0, trade_pair.trade_pair_category,
+                                        trade_pair, OrderType.LONG)
+
+    def _sell(self, entry_value: float, realized_pnl: float):
+        self.accounts.process_order_sell(SUBACCOUNT, entry_value, realized_pnl, 0.0, 0.0, TradePairCategory.CRYPTO,
+                                         0.0, TradePair.BTCUSDC, OrderType.LONG)
+
+    def test_a_fill_raises_the_peak_and_a_close_never_lowers_it(self):
+        self._buy(60_000.0)  # 0.6x BTC at 10%
+        self.assertAlmostEqual(self._peak(), 0.06)
+        self._sell(60_000.0, 0.0)
+        self.assertAlmostEqual(self._peak(), 0.06)
+        self._buy(30_000.0)
+        self.assertAlmostEqual(self._peak(), 0.06)
+
+    def test_a_realized_loss_raises_the_use_of_what_stays_open(self):
+        # Unlike leverage use, a close is not measured
+        self._buy(60_000.0)
+        self._sell(6_000.0, -30_000.0)
+        self.assertAlmostEqual(self._peak(), 0.06)
+
+    def test_a_fee_raises_the_use_of_what_is_open(self):
+        # Only a fill moves it
+        self._buy(60_000.0)
+        self.accounts.process_fees({SUBACCOUNT: 200.0})
+        self.assertAlmostEqual(self._peak(), 0.06)
+
+    def test_each_pair_has_its_own_weight(self):
+        self._buy(50_000.0)                     # BTC at 10%
+        self._buy(50_000.0, TradePair.EURUSD)   # 2%
+        self._buy(50_000.0, TradePair.HYPEUSDC)  # 20%
+        self.assertAlmostEqual(self._peak(), 0.16)
+
+    def test_a_close_frees_its_weighted_value(self):
+        self._buy(60_000.0)
+        self._sell(60_000.0, 0.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].risk_capital_used, 0.0)
+
+    def test_the_peak_survives_saves_reloads_and_rebuilds_and_a_new_account_starts_over(self):
+        self._buy(75_000.0)
+        self.accounts.rebuild_account_state_from_positions(SUBACCOUNT, [])
+        self.assertAlmostEqual(self._peak(), 0.075)
+        reloaded = MinerAccountManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
+        self.assertAlmostEqual(reloaded.accounts[SUBACCOUNT].peak_risk_leverage, 0.075)
+        self.assertAlmostEqual(self.accounts.accounts[SUBACCOUNT].to_dashboard()["peak_risk_leverage"], 0.075)
+        self.accounts.reset_account(SUBACCOUNT, MinerBucket.SUBACCOUNT_FUNDED)
+        self.assertEqual(self._peak(), 0.0)
+
+    def test_a_failure_to_measure_never_fails_the_fill(self):
+        with patch.object(MinerAccount, "risk_leverage", side_effect=RuntimeError("no weights")):
+            self._buy(30_000.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].capital_used, 30_000.0)
+        self.assertEqual(self._peak(), 0.0)
+
+    def test_an_unreadable_weights_file_weighs_nothing_and_never_fails_the_fill(self):
+        _risk_weights.cache_clear()
+        self.addCleanup(_risk_weights.cache_clear)
+        with patch.object(ValiConfig, "RISK_WEIGHTS_FILE", os.path.join(tempfile.mkdtemp(), "missing.json")):
+            self._buy(30_000.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].capital_used, 30_000.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].risk_capital_used, 0.0)
+
+
 # ── The fast track's line ─────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -148,12 +237,18 @@ def _with_peak(account: MinerAccount, peak: float) -> MinerAccount:
     return account
 
 
-@pytest.mark.parametrize("make_account", [_standard_miner, _account], ids=["standard miner", "new subaccount"])
-def test_half_its_leverage_lowers_the_line_to_three_percent_in_any_week(manager, on_the_rules, make_account):
+def test_half_its_leverage_lowers_the_line_to_three_percent_in_any_week(manager, on_the_rules):
     _seed(manager)
-    assert not _holds(manager, _with_peak(make_account(), HALF - 0.0001), 1.0999, WEEK_THREE_MS)
-    assert _holds(manager, _with_peak(make_account(), HALF), 1.03 + 1e-9, WEEK_THREE_MS)
-    assert not _holds(manager, _with_peak(make_account(), 1.0), 1.0299, WEEK_THREE_MS)
+    assert not _holds(manager, _with_peak(_account(), HALF - 0.0001), 1.0999, WEEK_THREE_MS)
+    assert _holds(manager, _with_peak(_account(), HALF), 1.03 + 1e-9, WEEK_THREE_MS)
+    assert not _holds(manager, _with_peak(_account(), 1.0), 1.0299, WEEK_THREE_MS)
+
+
+def test_a_new_subaccounts_line_ignores_its_risk_score(manager, on_the_rules):
+    _seed(manager)
+    account = _account()
+    account.peak_risk_leverage = 1.0
+    assert not _holds(manager, account, 1.0999, WEEK_THREE_MS)
 
 
 @pytest.mark.parametrize("days,line", [(None, 0.10), (0, 0.03), (6.99, 0.03), (7, 0.05), (13.99, 0.05), (14, 0.10)])
@@ -187,7 +282,7 @@ def test_a_standard_miner_is_a_candidate_without_asking_the_network(manager):
     manager._entity_client.is_testnet.side_effect = RuntimeError("entity server not up yet")
     _seed(manager)
     assert manager._is_auto_promotion_candidate(HOTKEY, _standard_miner())
-    assert _holds(manager, _with_peak(_standard_miner(), HALF), 1.04, WEEK_THREE_MS)
+    assert _holds(manager, _standard_miner(), 1.05, WEEK_THREE_MS)
     manager._entity_client.is_testnet.assert_not_called()
 
 
@@ -206,9 +301,9 @@ def test_a_testnet_validator_reads_the_testnet_switch_and_asks_its_network_once(
     manager._entity_client.is_testnet.assert_called_once()
 
 
-def test_a_hold_begun_under_ten_percent_carries_on_once_the_leverage_line_applies(manager):
+def test_a_hold_begun_under_ten_percent_carries_on_once_the_leverage_line_applies(manager, on_the_rules):
     _seed(manager)
-    account = _standard_miner()
+    account = _account()
     assert _holds(manager, account, 1.10, WEEK_THREE_MS)
     assert _holds(manager, _with_peak(account, HALF), 1.04, WEEK_THREE_MS, now_ms=NOW_MS + 60_000)
     assert manager._fast_track_since_ms[HOTKEY] == NOW_MS
@@ -229,12 +324,10 @@ def test_the_dashboard_shows_a_new_subaccounts_weekly_line_and_its_first_order(m
     assert section["as_of_ms"] == NOW_MS
 
 
-@pytest.mark.parametrize("make_account", [_standard_miner, _account], ids=["standard miner", "new subaccount"])
 @pytest.mark.parametrize("peak,line", [(HALF - 0.0001, 0.10), (HALF, 0.03), (1.0, 0.03)])
-def test_the_dashboard_shows_the_leverage_line_and_the_peak_it_was_read_from(manager, on_the_rules, make_account,
-                                                                             peak, line):
+def test_the_dashboard_shows_the_leverage_line_and_the_peak_it_was_read_from(manager, on_the_rules, peak, line):
     _seed(manager)
-    _holds(manager, _with_peak(make_account(), peak), 1.0, WEEK_THREE_MS)
+    _holds(manager, _with_peak(_account(), peak), 1.0, WEEK_THREE_MS)
 
     section = manager.get_auto_promotion(HOTKEY)
     assert section["on_promotion_rules"] is True
