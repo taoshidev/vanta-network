@@ -178,7 +178,11 @@ PRO_DAILY_STOCK_BORROW_RATE = DAILY_STOCK_BORROW_RATE
 PRO_DAILY_MARGIN_INTEREST_RATE = DAILY_MARGIN_INTEREST_RATE
 
 # Trade-pair id sets used by TradePair.is_blocked / is_flat_only.
-FLAT_ONLY_TRADE_PAIR_IDS = {}
+FLAT_ONLY_TRADE_PAIR_IDS = {
+    # de-listed equities
+    'AES', 'AVB', 'DV', 'EA', 'EQR', 'KVUE', 'LBRDA',
+    'LBRDK', 'MSGS', 'QRVO', 'ROKU', 'TECH', 'WBD', 'WBS',
+}
 BLOCKED_TRADE_PAIR_IDS = {
     'SPX', 'DJI', 'NDX', 'VIX', 'FTSE', 'GDAXI',  # Indices
     'USDMXN',
@@ -194,10 +198,6 @@ BLOCKED_TRADE_PAIR_IDS = {
     'LTCUSD',
     
     'NSA',  # de-listed on 2026-07-22 NOTE could potentially delete trade pair
-
-    # de-listed NOTE could potentially delete trade pairs
-    'AES', 'AVB', 'DV', 'EA', 'EQR', 'KVUE', 'LBRDA',
-    'LBRDK', 'MSGS', 'QRVO', 'ROKU', 'TECH', 'WBD', 'WBS',
 }
 
 

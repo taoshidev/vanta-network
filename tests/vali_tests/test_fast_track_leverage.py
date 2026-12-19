@@ -5,6 +5,8 @@ the account's leverage use has reached ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVE
 of the open positions' entry value over the portfolio cap and the highest asset class's over that class's cap, each
 on the balance; its peak is taken after every fill and fee and starts over with every new account.
 """
+import os
+import tempfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,6 +31,7 @@ from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount, MinerAccountManager
 from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.trade_pair import TradePair
+from vali_objects.utils.leverage_utils import _risk_weights
 from vali_objects.vali_config import RPCConnectionMode, TradePairCategory, ValiConfig
 
 SUBACCOUNT = "entity_hotkey_0"
@@ -207,6 +210,14 @@ class TestPeakRiskLeverage(TestPeakLeverageUse):
             self._buy(30_000.0)
         self.assertEqual(self.accounts.accounts[SUBACCOUNT].capital_used, 30_000.0)
         self.assertEqual(self._peak(), 0.0)
+
+    def test_an_unreadable_weights_file_weighs_nothing_and_never_fails_the_fill(self):
+        _risk_weights.cache_clear()
+        self.addCleanup(_risk_weights.cache_clear)
+        with patch.object(ValiConfig, "RISK_WEIGHTS_FILE", os.path.join(tempfile.mkdtemp(), "missing.json")):
+            self._buy(30_000.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].capital_used, 30_000.0)
+        self.assertEqual(self.accounts.accounts[SUBACCOUNT].risk_capital_used, 0.0)
 
 
 # ── The fast track's line ─────────────────────────────────────────────────────

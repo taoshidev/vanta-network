@@ -21,7 +21,6 @@ from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount
 from vali_objects.trade_pair import (
-    BLOCKED_TRADE_PAIR_IDS,
     StandardLeverageGroup,
     TradePair,
     TradePairCategory,
@@ -68,7 +67,7 @@ SINGLE_CLASS_ASSET_CLASSES = (
 
 
 def _tradable_pairs():
-    return [tp for tp in TradePair if tp.trade_pair_id not in BLOCKED_TRADE_PAIR_IDS]
+    return [tp for tp in TradePair if not tp.is_blocked and not tp.is_flat_only]
 
 
 class TestTableCompleteness(unittest.TestCase):

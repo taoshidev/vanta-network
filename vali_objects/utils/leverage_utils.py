@@ -8,6 +8,7 @@ from vali_objects.miner_account.miner_account_manager import MinerAccount
 from vali_objects.vali_config import ValiConfig
 from vali_objects.trade_pair import ExposureGroup, StandardLeverageGroup, TradePair, TradePairCategory
 from vali_objects.vali_dataclasses.position import Position
+from shared_objects.log import logger
 
 
 def get_order_leverage_bounds() -> tuple[float, float]:
@@ -94,8 +95,13 @@ def get_standard_leverage_group(trade_pair: TradePair) -> StandardLeverageGroup:
 
 @functools.lru_cache(maxsize=1)
 def _risk_weights() -> dict[str, float]:
-    with open(ValiConfig.RISK_WEIGHTS_FILE) as f:
-        return {pair_id: float(weight) for pair_id, weight in json.load(f).items()}
+    # A bad file must never fail a fill: every pair then weighs 0
+    try:
+        with open(ValiConfig.RISK_WEIGHTS_FILE) as f:
+            return {pair_id: float(weight) for pair_id, weight in json.load(f).items()}
+    except Exception as e:
+        logger.error(f"Unreadable risk weights file {ValiConfig.RISK_WEIGHTS_FILE}, every risk weight is 0: {e}")
+        return {}
 
 
 def get_risk_weight(trade_pair: TradePair) -> float:
