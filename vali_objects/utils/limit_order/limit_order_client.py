@@ -170,6 +170,10 @@ class LimitOrderClient(RPCClientBase):
     def get_dashboard(self, hotkey: str, limit_orders_time_ms: int) -> dict | None:
         return self._server.get_dashboard_rpc(hotkey, limit_orders_time_ms)
 
+    def get_open_brackets(self, hotkey: str) -> dict[str, dict[str, dict]]:
+        """All open bracket orders of a hotkey in dashboard form: {trade_pair: {order_uuid: order}}."""
+        return self._server.get_open_brackets_rpc(hotkey)
+
     # ==================== Mutation Methods ====================
 
     def delete_all_limit_orders_for_hotkey(self, miner_hotkey: str) -> int:

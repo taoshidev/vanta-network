@@ -205,6 +205,9 @@ class LimitOrderServer(RPCServerBase):
     def get_dashboard_rpc(self, hotkey: str, limit_orders_time_ms: int) -> dict | None:
         return self._manager.get_dashboard(hotkey, limit_orders_time_ms)
 
+    def get_open_brackets_rpc(self, hotkey: str) -> dict[str, dict[str, dict]]:
+        return self._manager.get_open_brackets(hotkey)
+
     def get_all_limit_orders_rpc(self):
         """
         RPC method to get all limit orders across all trade pairs and hotkeys.

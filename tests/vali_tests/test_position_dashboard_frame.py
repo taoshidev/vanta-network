@@ -46,7 +46,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
             net_value=123456.78,
         )
 
-        frame = position.to_dashboard(0, filled_orders={}, unfilled_orders={})
+        frame = position.to_dashboard(0, filled_orders={})
 
         self.assertIn("nv", frame)
         self.assertEqual(frame["nv"], 123456.78)
@@ -71,7 +71,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
             net_leverage=net_value / position_account_size,
         )
 
-        frame = position.to_dashboard(0, filled_orders={}, unfilled_orders={})
+        frame = position.to_dashboard(0, filled_orders={})
 
         reconstructed = 100_000 * frame["nl"]
         self.assertNotAlmostEqual(reconstructed, net_value, delta=1.0)
@@ -85,7 +85,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
         """
         position = _position(net_leverage=0.0, net_quantity=0.0, net_value=0.0)
 
-        frame = position.to_dashboard(0, filled_orders={}, unfilled_orders={})
+        frame = position.to_dashboard(0, filled_orders={})
 
         self.assertNotIn("nv", frame)
         self.assertNotIn("nl", frame)
@@ -104,7 +104,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
             net_leverage=-0.5,
         )
 
-        frame = position.to_dashboard(0, filled_orders={}, unfilled_orders={})
+        frame = position.to_dashboard(0, filled_orders={})
 
         self.assertEqual(frame["nv"], -50_000.0)
         self.assertEqual(abs(frame["nv"]), 50_000.0)
@@ -124,7 +124,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
             net_value=123456.78,
         )
 
-        frame = position.to_dashboard(0, filled_orders={}, unfilled_orders={})
+        frame = position.to_dashboard(0, filled_orders={})
 
         self.assertEqual(frame["nq"], 2.0)
         self.assertEqual(frame["nv"], 123456.78)
@@ -140,7 +140,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
         position = _position(net_leverage=0.1, net_quantity=0.75, net_value=45_000.0)
 
         frame = position.to_dashboard(
-            positions_time_ms=1_700_000_500_000, filled_orders={}, unfilled_orders={}
+            positions_time_ms=1_700_000_500_000, filled_orders={}
         )
 
         self.assertNotIn("fo", frame)
@@ -159,7 +159,7 @@ class TestPositionDashboardFrame(unittest.TestCase):
             net_value=55_000.0,
         )
 
-        frame = position.to_dashboard(0, filled_orders={}, unfilled_orders={})
+        frame = position.to_dashboard(0, filled_orders={})
 
         self.assertEqual(frame["nq"], 0.5)
         self.assertEqual(position.trade_pair.lot_size, 100_000)
