@@ -3,6 +3,7 @@ MinerAccountManager - Manages per-miner account state and account size tracking.
 
 This manager is the source of truth for miner account state including:
 - Account size (via CollateralRecord tracking)
+- Asset class selection (MinerAccount.asset_class)
 - balance-based buying power model (balance = account_size + total_realized_pnl,
   buying_power = balance * multiplier - capital_used)
 - Margin loans (equities only)
@@ -11,6 +12,7 @@ This manager is the source of truth for miner account state including:
 This module contains ALL account size functionality, previously split across
 ValidatorContractManager. The contract manager now delegates to this module.
 """
+import os
 import threading
 import time
 from dataclasses import dataclass, field, replace
@@ -32,7 +34,6 @@ from vali_objects.miner_account.standard_miner import END_FIELDS, StandardMinerA
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.exceptions.signal_exception import SignalException
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from vali_objects.enums.miner_bucket_enum import EXISTING_RULES_BUCKETS, MinerBucket
 from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.vali_dataclasses.position import Position
@@ -364,6 +365,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
     - balance and buying power (derived from account_size + total_realized_pnl)
     - Capital used (leveraged value of open positions)
     - Margin loans (total_borrowed_amount, equities only)
+    - Asset class selections (asset_class)
     - Disk persistence of account data
 
     The ValidatorContractManager delegates all account size operations here.
@@ -386,7 +388,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
             collateral_balance_getter: Callable to get collateral balance for a hotkey.
                                        Signature: (hotkey: str) -> Optional[float]
                                        Returns balance in theta tokens, or None.
-            connection_mode: RPC or LOCAL mode for asset selection client
+            connection_mode: RPC or LOCAL mode for the broadcast base's clients
             config: Bittensor config (for ValidatorBroadcastBase)
             is_testnet: Whether running on testnet (for ValidatorBroadcastBase)
             validator_hotkey: Optional hotkey ss58 string for the wallet-less path (vanta-state).
@@ -424,17 +426,11 @@ class MinerAccountManager(ValidatorBroadcastBase):
         self._snapshot_seq = 0
         self._persisted_seq = 0
 
-        # Asset selection client for determining miner's trading category
-        self._asset_selection_client = AssetSelectionClient(
-            connection_mode=connection_mode,
-            running_unit_tests=running_unit_tests
-        )
-
         # Initialize miner accounts file location
         self.MINER_ACCOUNTS_FILE = ValiBkpUtils.get_miner_account_sizes_file_location(
             running_unit_tests=running_unit_tests
         )
-        self.ASSET_SELECTIONS_FILE = ValiBkpUtils.get_asset_selections_file_location(
+        self.LEGACY_ASSET_SELECTIONS_FILE = ValiBkpUtils.get_legacy_asset_selections_file_location(
             running_unit_tests=running_unit_tests
         )
         self.REGISTERED_AFTER_CUTOFF_FILE = ValiBkpUtils.get_registered_after_cutoff_file_location(
@@ -450,13 +446,15 @@ class MinerAccountManager(ValidatorBroadcastBase):
         self._live_price_client = None  # for the mid at a fill's horizon, made when first needed
 
         # Load from disk
-        self._load_accounts_from_disk()
+        if self._load_accounts_from_disk():
+            self._import_legacy_asset_selections()
         self._registered_after_cutoff = self._load_registered_after_cutoff()
 
     # ==================== Disk Persistence ====================
 
-    def _load_accounts_from_disk(self):
-        """Load miner accounts from disk (at init and on re_init_account_sizes).
+    def _load_accounts_from_disk(self) -> bool:
+        """Load miner accounts from disk (at init and on re_init_account_sizes). Returns whether they were read; no
+        file counts as read.
 
         Takes _accounts_lock then _disk_lock, the one lock order, and holds both from the read to
         the swap so no save can land in between.
@@ -465,8 +463,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
             with self._accounts_lock, self._disk_lock:
                 accounts_data = ValiUtils.get_vali_json_file_dict(self.MINER_ACCOUNTS_FILE)
                 accounts_data.pop("_cost_per_theta", None)  # ignore legacy field
-                asset_selection_data = dict(ValiUtils.get_vali_json_file(self.ASSET_SELECTIONS_FILE))
-                parsed_accounts = self._parse_accounts_dict(accounts_data, asset_selection_data)
+                parsed_accounts = self._parse_accounts_dict(accounts_data)
                 self.accounts.clear()
                 self.accounts.update(parsed_accounts)
                 # Memory matches the file again. A snapshot cut before this reload is older than
@@ -474,8 +471,32 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 self._persisted_seq = self._snapshot_seq
 
             logger.info(f"Loaded {len(self.accounts)} miner accounts from disk")
+            return True
         except Exception as e:
             logger.warning(f"Failed to load miner accounts from disk: {e}")
+            return False
+
+    def _import_legacy_asset_selections(self) -> None:
+        """One-time import of asset_selections.json, where the selections were kept before they moved onto the
+        accounts. It wins over the accounts' own asset class, as it did then. Once the accounts are saved the file is
+        renamed to *.bak, so it is never imported again; on any failure it stays, to be retried at the next start."""
+        if not os.path.exists(self.LEGACY_ASSET_SELECTIONS_FILE):
+            return
+        try:
+            selections = self._parse_asset_selections(
+                ValiUtils.get_vali_json_file_dict(self.LEGACY_ASSET_SELECTIONS_FILE))
+            with self._accounts_lock:
+                for hotkey, asset_class in selections.items():
+                    self.get_or_create(hotkey).asset_class = asset_class
+                self._save_accounts_to_disk()
+                saved = self._persisted_seq == self._snapshot_seq
+            if not saved:
+                logger.error("Imported the legacy asset selections but could not save the accounts; keeping the file")
+                return
+            os.replace(self.LEGACY_ASSET_SELECTIONS_FILE, f"{self.LEGACY_ASSET_SELECTIONS_FILE}.bak")
+            logger.info(f"Imported {len(selections)} asset selections from {self.LEGACY_ASSET_SELECTIONS_FILE}")
+        except Exception as e:
+            logger.error(f"Failed to import the legacy asset selections: {e}")
 
     def re_init_account_sizes(self):
         """Public method to reload accounts from disk (useful for tests)"""
@@ -534,7 +555,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
             return json_dict
 
     @staticmethod
-    def _parse_accounts_dict(data_dict: Dict[str, Any], asset_selection_dict: Optional[Dict[str, str]] = None) -> Dict[str, MinerAccount]:
+    def _parse_accounts_dict(data_dict: Dict[str, Any]) -> Dict[str, MinerAccount]:
         """Parse miner accounts from disk format back to MinerAccount objects.
 
         Format: {"hotkey": [list of CollateralRecord dicts]}
@@ -543,7 +564,6 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
         Args:
             data_dict: Dict of hotkey -> list of collateral record dicts
-            asset_selection_dict: Optional dict of hotkey -> asset class string (for initial sync)
         """
         parsed_accounts = {}
 
@@ -563,6 +583,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     total_borrowed = last_record.get("total_borrowed_amount", 0.0)
                     total_fees_paid = last_record.get("total_fees_paid", 0.0)
                     total_dividend_income = last_record.get("total_dividend_income", 0.0)
+                    asset_class_str = last_record.get("asset_class")
                     miner_bucket_str = last_record.get("miner_bucket")
                     hl_address = last_record.get("hl_address")
                     leverage_tier = last_record.get("leverage_tier")
@@ -584,6 +605,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     total_borrowed = 0.0
                     total_fees_paid = 0.0
                     total_dividend_income = 0.0
+                    asset_class_str = None
                     miner_bucket_str = None
                     hl_address = None
                     leverage_tier = None
@@ -635,15 +657,12 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 else:
                     account_size = ValiConfig.MIN_CAPITAL
 
-                # Get asset_class from asset_selections file (source of truth during migration)
                 asset_class = None
-                if asset_selection_dict:
-                    asset_class_str = asset_selection_dict.get(hotkey)
-                    if asset_class_str:
-                        try:
-                            asset_class = MinerAssetClass(asset_class_str)
-                        except ValueError:
-                            logger.warning(f"Unknown asset_class '{asset_class_str}' for {hotkey}")
+                if asset_class_str:
+                    try:
+                        asset_class = MinerAssetClass(asset_class_str)
+                    except ValueError:
+                        logger.warning(f"Unknown asset_class '{asset_class_str}' for {hotkey}")
 
                 # Parse miner_bucket from disk (None for legacy data, filled on first CP refresh)
                 miner_bucket = None
@@ -726,8 +745,8 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     self._save_accounts_to_disk()
                     return
 
-                asset_data = dict(ValiUtils.get_vali_json_file(self.ASSET_SELECTIONS_FILE))
-                parsed_accounts = self._parse_accounts_dict(account_sizes_data, asset_data)
+                parsed_accounts = self._parse_accounts_dict(account_sizes_data)
+                self._keep_asset_classes_of(parsed_accounts)
                 self._keep_standard_accounts_ahead_of(parsed_accounts)
                 self._keep_account_size_locks_of(parsed_accounts)
                 self._keep_speed_bumps_of(parsed_accounts)
@@ -739,9 +758,18 @@ class MinerAccountManager(ValidatorBroadcastBase):
         except Exception as e:
             logger.error(f"Failed to sync miner accounts data: {e}")
 
+    def _keep_asset_classes_of(self, incoming: Dict[str, MinerAccount]) -> None:
+        """A synced snapshot that carries no asset class for an account never clears the one selected here. Caller
+        holds _accounts_lock."""
+        for hotkey, account in incoming.items():
+            local = self.accounts.get(hotkey)
+            if account.asset_class is None and local is not None:
+                account.asset_class = local.asset_class
+
     def _keep_standard_accounts_ahead_of(self, incoming: Dict[str, MinerAccount]) -> None:
         """A snapshot may predate an opening, pro sizing or close seen here: it fills a missing or older record and the
-        opening's tier and bucket, but never undoes one unless reopened after it. Caller holds _accounts_lock."""
+        opening's tier, bucket and asset class, but never undoes one unless reopened after it. Caller holds
+        _accounts_lock."""
         for hotkey, local in self.accounts.items():
             record = local.standard_account
             if record is None:
@@ -751,6 +779,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
                 incoming[hotkey] = local
             elif account.standard_account is None or record.supersedes(account.standard_account):
                 account.standard_account = record
+                account.asset_class = local.asset_class
                 if account.leverage_tier is None:
                     account.leverage_tier = local.leverage_tier
                 if account.miner_bucket is None:
@@ -1492,20 +1521,24 @@ class MinerAccountManager(ValidatorBroadcastBase):
             raise ValueError(f"{hotkey} is a subaccount; a standard miner account needs a real hotkey")
 
     def open_standard_account(self, hotkey: str, record: StandardMinerAccount) -> StandardMinerAccount:
-        """Open a standard miner's account in one step: the record, the opening tier and the SUBACCOUNT_CHALLENGE
-        bucket, saved together. An account already opened is returned as it is, with a missing tier restored."""
+        """Open a standard miner's account in one step: the record, the opening tier, the SUBACCOUNT_CHALLENGE bucket
+        and all markets (whatever the hotkey selected before), saved together. An account already opened is returned as
+        it is, with a missing tier and all markets restored."""
         self._check_standard_record(hotkey, record)
         with self._accounts_lock:
             account = self.get_or_create(hotkey)
             existing = account.standard_account
             if existing is not None:
-                if account.leverage_tier is None:
-                    account.leverage_tier = existing.opening_leverage_tier
+                if account.leverage_tier is None or account.asset_class != MinerAssetClass.ALL_MARKETS:
+                    if account.leverage_tier is None:
+                        account.leverage_tier = existing.opening_leverage_tier
+                    account.asset_class = MinerAssetClass.ALL_MARKETS
                     self._save_accounts_to_disk()
                 return existing
             account.standard_account = record
             account.leverage_tier = record.opening_leverage_tier
             account.miner_bucket = MinerBucket.SUBACCOUNT_CHALLENGE
+            account.asset_class = MinerAssetClass.ALL_MARKETS
             self._save_accounts_to_disk()
             return record
 
@@ -1602,7 +1635,8 @@ class MinerAccountManager(ValidatorBroadcastBase):
 
     def receive_standard_miner_record_update(self, record_data: dict, sender_hotkey: str = None) -> bool:
         """The mothership's record always wins, except for the size traded, which each validator sets at its own bucket
-        move (taking it early would read as a drawdown). An account not seen before gets the opening tier and bucket."""
+        move (taking it early would read as a drawdown). An account not seen before gets the opening tier, bucket and
+        all markets."""
         def adopt(data: dict):
             hotkey, fields = data.get("hotkey"), data.get("record")
             if not hotkey or not isinstance(fields, dict):
@@ -1618,6 +1652,8 @@ class MinerAccountManager(ValidatorBroadcastBase):
                     return
                 record = replace(record, trading_account_size=held.trading_account_size if held else None)
                 account.standard_account = record
+                if held is None:
+                    account.asset_class = MinerAssetClass.ALL_MARKETS
                 if account.leverage_tier is None:
                     account.leverage_tier = record.opening_leverage_tier
                 if account.miner_bucket is None:
@@ -1909,11 +1945,7 @@ class MinerAccountManager(ValidatorBroadcastBase):
         logger.info(f"Recorded snapshots for {count} miners at {timestamp_ms} in {elapsed_ms}ms")
         return count
 
-    # ==================== Asset Selection / Withdrawal Methods ====================
-
-    def set_asset_selection_client(self, client: AssetSelectionClient) -> None:
-        """Set the asset selection client (for testing or lazy initialization)."""
-        self._asset_selection_client = client
+    # ==================== Rebuild From Positions ====================
 
     @staticmethod
     def compute_account_state_from_positions(positions: list, hotkey: str = "") -> 'MinerAccount':
@@ -1973,17 +2005,99 @@ class MinerAccountManager(ValidatorBroadcastBase):
             f"balance=${account.balance:.2f}"
         )
 
-    def update_asset_selection(self, hotkey: str, asset_selection: MinerAssetClass) -> bool:
+    # ==================== Asset Selection ====================
 
+    @staticmethod
+    def _parse_asset_selections(data: Dict[str, str]) -> Dict[str, MinerAssetClass]:
+        """Hotkey -> asset class string, as in the legacy file, to enums; unknown and empty values are skipped."""
+        selections = {}
+        for hotkey, asset_class_str in data.items():
+            if not asset_class_str:
+                continue
+            try:
+                selections[hotkey] = MinerAssetClass(asset_class_str)
+            except ValueError:
+                logger.warning(f"Unknown asset_class '{asset_class_str}' for {hotkey}; skipping")
+        return selections
+
+    def get_asset_selection(self, hotkey: str) -> Optional[MinerAssetClass]:
+        """The asset class a miner selected, or None."""
         with self._accounts_lock:
-            account = self.get_or_create(hotkey)
-            account.asset_class = asset_selection
+            account = self.accounts.get(hotkey)
+            return account.asset_class if account else None
 
-            # Save to disk
-            self._save_accounts_to_disk()
+    def get_asset_selections(self) -> Dict[str, MinerAssetClass]:
+        """The asset class of every miner that selected one, by hotkey."""
+        with self._accounts_lock:
+            return {hotkey: account.asset_class for hotkey, account in self.accounts.items()
+                    if account.asset_class is not None}
 
-            logger.info(
-                f"[{hotkey}] Set asset class to {asset_selection.value}: "
-                f"balance: ${account.balance:.2f}, buying_power: ${account.buying_power:.2f}"
-            )
-            return True
+    def process_asset_selection_request(self, asset_selection: str, miner: str, overwrite: bool = False) -> Dict[str, Any]:
+        """
+        Select a miner's asset class. The other validators take it with the account from the mothership's checkpoint;
+        a subaccount's also comes with its registration, and a standard account's with its opening.
+
+        Args:
+            asset_selection: The asset class to select (case insensitive)
+            miner: The miner's hotkey
+            overwrite: Replace an existing selection if True; otherwise a selection is immutable
+
+        Returns:
+            Dict with successfully_processed and a success_message or error_message
+        """
+        try:
+            if not MinerAssetClass.is_valid(asset_selection):
+                valid_classes = [c.value for c in MinerAssetClass]
+                return {
+                    'successfully_processed': False,
+                    'error_message': f'Invalid asset class. Valid options are: {", ".join(valid_classes)}'
+                }
+            asset_class = MinerAssetClass(asset_selection.lower())
+
+            with self._accounts_lock:
+                current = self.get_asset_selection(miner)
+                if current is not None and not overwrite:
+                    return {
+                        'successfully_processed': False,
+                        'error_message': f'Asset class already selected: {current.value}. Cannot change selection.'
+                    }
+                account = self.get_or_create(miner)
+                account.asset_class = asset_class
+                self._save_accounts_to_disk()
+                # The asset class sets the multiplier, so the buying power moves with it
+                balance, buying_power = account.balance, account.buying_power
+
+            if current is not None:
+                message = f'Miner {miner} successfully updated asset class from {current.value} to {asset_selection}'
+            else:
+                message = f'Miner {miner} successfully selected asset class: {asset_selection}'
+            logger.info(f"{message} (balance: ${balance:.2f}, buying_power: ${buying_power:.2f})")
+
+            return {'successfully_processed': True, 'success_message': message}
+
+        except Exception as e:
+            logger.error(f"Error processing asset selection request for miner {miner}: {e}")
+            return {
+                'successfully_processed': False,
+                'error_message': 'Internal server error processing asset selection request'
+            }
+
+    def delete_asset_selection(self, hotkey: str) -> Dict[str, Any]:
+        """Clear a miner's asset class so it can select again, as when a subaccount creation is rolled back. The
+        account itself stays; nothing selected counts as done."""
+        try:
+            with self._accounts_lock:
+                if self.get_asset_selection(hotkey) is not None:
+                    self.accounts[hotkey].asset_class = None
+                    self._save_accounts_to_disk()
+                    logger.info(f"Deleted the asset selection of {hotkey}")
+            return {
+                'successfully_processed': True,
+                'success_message': f'Successfully deleted asset selection for miner {hotkey}'
+            }
+        except Exception as e:
+            logger.error(f"Error deleting the asset selection of {hotkey}: {e}")
+            return {
+                'successfully_processed': False,
+                'error_message': 'Internal server error deleting asset selection'
+            }

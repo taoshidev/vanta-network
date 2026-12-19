@@ -24,7 +24,6 @@ from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from shared_objects.cache_controller import CacheController
 from vali_objects.scoring.scoring import Scoring
 from vali_objects.utils.metrics import Metrics
@@ -490,7 +489,6 @@ class ChallengePeriodManager(CacheController):
         self._plagiarism_client = PlagiarismClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._miner_account_client = MinerAccountClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._common_data_client = CommonDataClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
-        self._asset_selection_client = AssetSelectionClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._debt_ledger_client = DebtLedgerClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._entity_client = EntityClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
 
@@ -547,7 +545,6 @@ class ChallengePeriodManager(CacheController):
         # Before any input is read: a hotkey reset after this point is left to the next refresh
         resets_at_start = dict(self._drawdown_resets)
 
-        asset_selections = self._asset_selection_client.get_asset_selections()
         # Only first order times here; full positions are fetched below for rank-based miners only
         hk_to_first_order_time = self._position_client.get_first_order_times()
         hotkeys_elimination_sync = list(self._elimination_client.get_eliminated_hotkeys())
@@ -599,7 +596,7 @@ class ChallengePeriodManager(CacheController):
         # Latch before any bucket move below: soft_breach reads the bucket the miner traded today
         self._latch_soft_breaches(evaluation_hotkeys, current_time_ms)
         timer.lap("latch_soft_breaches")
-        self._refresh_rank_cache(rank_hotkeys, ledgers, rank_positions, accounts, asset_selections, current_time_ms)
+        self._refresh_rank_cache(rank_hotkeys, ledgers, rank_positions, accounts, current_time_ms)
         timer.lap("rank_cache")
 
         eliminations: dict[str, EliminationReason] = {}
@@ -667,11 +664,10 @@ class ChallengePeriodManager(CacheController):
                 promotions[hotkey] = state.current_bucket
                 continue
 
-            _asset = asset_selections.get(hotkey)
-            if _asset is None:
+            asset_class = accounts[hotkey].asset_class if hotkey in accounts else None
+            if asset_class is None:
                 logger.warning(f"[CHALLENGE] {hotkey} no asset selection, skipping evaluation")
                 continue
-            asset_class = MinerAssetClass(_asset)
 
             returns_threshold = state.current_bucket.returns_threshold(asset_class)
             if hotkey == "5EPeU7Y8bqokEVf31ZWPZkP3F7Kv1v3ALuhnpp5T5Fvfjp85_87": # remove once eliminated or promoted
@@ -1263,7 +1259,7 @@ class ChallengePeriodManager(CacheController):
         """Write a standard miner's sizing for target_bucket, moving a pro account onto all_markets first. The record
         goes last, just before the account reset, as the drawdown is measured against the size it sets."""
         if target_bucket.is_pro:
-            self._asset_selection_client.process_asset_selection_request(
+            self._miner_account_client.process_asset_selection_request(
                 MinerAssetClass.ALL_MARKETS.value, hotkey, overwrite=True)
         if sized != record:
             self._miner_account_client.set_standard_account(hotkey, sized)
@@ -1841,9 +1837,9 @@ class ChallengePeriodManager(CacheController):
         ledgers: dict[str,PerfLedger],
         positions: dict[str,list[Position]],
         accounts: dict[str, MinerAccount],
-        asset_selections: dict[str,MinerAssetClass],
         current_time_ms: int
     ):
+        asset_selections = {hk: account.asset_class for hk, account in accounts.items() if account.asset_class}
         asset_classes = list(set(asset_selections.values()))
         asset_class_min_days = LedgerUtils.calculate_dynamic_minimum_days_for_asset_classes(ledgers, asset_classes)
 
@@ -2314,7 +2310,7 @@ class ChallengePeriodManager(CacheController):
         if not state or not state.current_bucket.is_pro_track:
             return None
 
-        asset_class = self._asset_selection_client.get_asset_selection(synthetic_hotkey)
+        asset_class = self._miner_account_client.get_asset_selection(synthetic_hotkey)
         returns_threshold = (state.current_bucket.returns_threshold(asset_class)
                                   if state.current_bucket != MinerBucket.PRO_CHALLENGE_TRANSITION else None)
         return {

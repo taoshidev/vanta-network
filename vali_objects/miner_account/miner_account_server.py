@@ -69,8 +69,8 @@ class MinerAccountServer(RPCServerBase):
             from shared_objects.rpc.test_mock_factory import TestMockFactory
             config = TestMockFactory.create_mock_config_if_needed(config, netuid=116, network="test")
 
-        # Derive is_testnet from netuid (116/171 = testnet), matching entity_manager and
-        # asset_selection_manager. netuid is always present (in-core, and in the wallet-less
+        # Derive is_testnet from netuid (116/171 = testnet), matching entity_manager.
+        # netuid is always present (in-core, and in the wallet-less
         # vanta-state app which forwards --netuid). The old `subtensor.network == "test"` check
         # silently mis-derived is_testnet in vanta-state — run.sh forwards --netuid but not
         # --subtensor.* — which flipped is_mothership to the wrong network's mothership hotkey.
@@ -475,15 +475,6 @@ class MinerAccountServer(RPCServerBase):
         position_objects = [Position(**p) if isinstance(p, dict) else p for p in positions]
         self._manager.rebuild_account_state_from_positions(hotkey, position_objects)
 
-    def update_asset_selection(
-        self, hotkey: str, asset_selection: MinerAssetClass
-    ) -> bool:
-        """
-        Returns:
-            True if cash balance was updated, False otherwise
-        """
-        return self._manager.update_asset_selection(hotkey, asset_selection)
-
     def process_fees(self, hotkey_to_fee: dict) -> None:
         """Batch update total_fees_paid for multiple hotkeys. Saves to disk once."""
         self._manager.process_fees(hotkey_to_fee)
@@ -491,3 +482,21 @@ class MinerAccountServer(RPCServerBase):
     def process_dividend_income(self, hotkey_to_credit: dict) -> None:
         """Batch update total_dividend_income for multiple hotkeys. Saves to disk once."""
         self._manager.process_dividend_income(hotkey_to_credit)
+
+    # ==================== Asset Selection Methods ====================
+
+    def get_asset_selection(self, hotkey: str) -> Optional[MinerAssetClass]:
+        """The asset class a miner selected, or None."""
+        return self._manager.get_asset_selection(hotkey)
+
+    def get_asset_selections(self) -> Dict[str, MinerAssetClass]:
+        """The asset class of every miner that selected one, by hotkey."""
+        return self._manager.get_asset_selections()
+
+    def process_asset_selection_request(self, asset_selection: str, miner: str, overwrite: bool = False) -> Dict[str, Any]:
+        """Select a miner's asset class."""
+        return self._manager.process_asset_selection_request(asset_selection, miner, overwrite=overwrite)
+
+    def delete_asset_selection(self, hotkey: str) -> Dict[str, Any]:
+        """Clear a miner's asset class so it can select again."""
+        return self._manager.delete_asset_selection(hotkey)

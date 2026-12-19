@@ -329,7 +329,6 @@ class TestOpeningOnTheMinersBurn(TestBase):
         m._opening_checks = MagicMock(return_value=None)
         m._challenge_period_client = MagicMock()
         m._challenge_period_client.has_miner.return_value = False
-        m._trade_all_markets = MagicMock()
         m._miner_account_client = MagicMock()
         m._miner_account_client.open_standard_account.side_effect = lambda hotkey, rec: rec
         m._broadcast_standard_miner_opening = MagicMock()
@@ -376,7 +375,6 @@ class TestOpeningOnTheMinersBurn(TestBase):
         # Written under the opening turn, so the slot is held, and again (idempotent) as the opening completes
         written = self.m._miner_account_client.open_standard_account.call_args_list
         self.assertEqual([call.args[1].burn_tx_hashes for call in written], [(tx(1),), (tx(1),)])
-        self.m._trade_all_markets.assert_called_with(HOTKEY)
         self.assertEqual(self.m._burn_intents, {})
         self.assertEqual(self.m._opening_generation, 1)
 

@@ -60,7 +60,7 @@ REAL_TESTNET_MOTHERSHIP = ValiConfig.MOTHERSHIP_HOTKEY_TESTNET  # what the test 
 CLIENT_PATHS = [
     "vali_objects.challenge_period.challengeperiod_manager." + name for name in (
         "PerfLedgerClient", "PositionManagerClient", "EliminationClient", "PlagiarismClient", "MinerAccountClient",
-        "CommonDataClient", "AssetSelectionClient", "DebtLedgerClient", "LimitOrderClient", "EntityClient")
+        "CommonDataClient", "DebtLedgerClient", "LimitOrderClient", "EntityClient")
 ]
 
 
@@ -162,7 +162,6 @@ class TestOpening(TestBase):
         cls.challenge_period_client = cls.orchestrator.get_client('challenge_period')
         cls.entity_client = cls.orchestrator.get_client('entity')
         cls.elimination_client = cls.orchestrator.get_client('elimination')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
 
     def setUp(self):
         super().setUp()
@@ -173,7 +172,7 @@ class TestOpening(TestBase):
         self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
-        self.account_client.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW, overwrite=True)
         self.contract_client.set_test_collateral_balance(NEW, int(5.5 * RAO))
 
     def tearDown(self):
@@ -309,28 +308,28 @@ class TestOpening(TestBase):
                                                   standard_miner_cutoff_block=CUTOFF)
                 self.contract_client.set_test_collateral_balance(NEW, int(5.5 * RAO))
                 if selected is not None:
-                    self.asset_selection_client.process_asset_selection_request(selected.value, NEW)
+                    self.account_client.process_asset_selection_request(selected.value, NEW)
                 opened, message, record_dict = self._open()
                 self.assertTrue(opened, message)
                 self.assertEqual(record_dict["asset_class"], MinerAssetClass.ALL_MARKETS.value)
-                self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.ALL_MARKETS)
+                self.assertEqual(self.account_client.get_asset_selection(NEW), MinerAssetClass.ALL_MARKETS)
                 self.assertEqual(self.account_client.get_account(NEW).asset_class, MinerAssetClass.ALL_MARKETS)
         # A rejected opening leaves the selection alone
-        self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, LEGACY)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, LEGACY)
         self.assertIn("existing rules", self._rejection(LEGACY))
-        self.assertEqual(self.asset_selection_client.get_asset_selection(LEGACY), MinerAssetClass.CRYPTO)
+        self.assertEqual(self.account_client.get_asset_selection(LEGACY), MinerAssetClass.CRYPTO)
 
     def test_a_closed_eliminated_or_already_trading_hotkey_cannot_open(self):
         self.account_client.set_standard_account(NEW, record(closed_at_ms=NOW_MS))
         self.assertIn("closed", self._rejection())
         self.account_client.sync_miner_account_sizes_data({})
-        self.account_client.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW, overwrite=True)
         self.challenge_period_client.set_miner_bucket(NEW, MinerBucket.CHALLENGE, NOW_MS)
         self.assertIn("existing rules", self._rejection())
         self.orchestrator.clear_all_test_data()
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
-        self.account_client.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW, overwrite=True)
         self.elimination_client.append_elimination_row(NEW, EliminationReason.INACTIVE)
         self.assertIn("eliminated", self._rejection())
 
@@ -369,9 +368,8 @@ class TestAssetSelectionEndpoint(TestBase):
         from vanta_api.validator_rest_server import ValidatorRestServer
         self.coldkey, self.hotkey = Keypair.create_from_uri("//Alice"), Keypair.create_from_uri("//Bob")
         server = object.__new__(ValidatorRestServer)
-        server._asset_selection_client = MagicMock()
-        server._asset_selection_client.process_asset_selection_request.return_value = {"successfully_processed": True}
         server._miner_account_client = MagicMock()
+        server._miner_account_client.process_asset_selection_request.return_value = {"successfully_processed": True}
         server._miner_account_client.get_standard_account.return_value = None
         server._miner_account_client.get_account.return_value = None
         server._miner_account_client.is_registered_after_cutoff.return_value = False
@@ -400,7 +398,7 @@ class TestAssetSelectionEndpoint(TestBase):
 
     def test_only_a_hotkey_on_the_existing_rules_selects(self):
         self.assertTrue(self._select()["successfully_processed"])
-        self.server._asset_selection_client.process_asset_selection_request.assert_called_once()
+        self.server._miner_account_client.process_asset_selection_request.assert_called_once()
         accounts = self.server._miner_account_client
         for after_cutoff, standard_account, refusal in ((True, None, "standard account track"),
                                                          (None, None, "not known yet"),
@@ -411,7 +409,7 @@ class TestAssetSelectionEndpoint(TestBase):
                 answer = self._select()
                 self.assertFalse(answer["successfully_processed"])
                 self.assertIn(refusal, answer["error_message"])
-        self.server._asset_selection_client.process_asset_selection_request.assert_called_once()
+        self.server._miner_account_client.process_asset_selection_request.assert_called_once()
         # A post-cutoff hotkey already on the existing rules selects as any other miner there
         accounts.is_registered_after_cutoff.return_value = True
         accounts.get_standard_account.return_value = None
@@ -454,7 +452,7 @@ class TestOrdersBeforeAndAfterTheOpening(TestBase):
             self.assertFalse(ok)
             self.assertIn("not yet initialized", message)  # the existing path: no account yet, not the gate
 
-        self.manager.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
+        self.manager.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW, overwrite=True)
         self.manager.set_standard_account(NEW, record())
         ok, message, _ = self._validate(NEW)
         self.assertTrue(ok, message)
@@ -471,7 +469,7 @@ class TestOrdersBeforeAndAfterTheOpening(TestBase):
 
     def test_a_hotkey_already_on_the_existing_rules_keeps_trading(self):
         # A state from before its validator knew the cutoff, or a registration answer lost to a cutoff change
-        self.manager.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
+        self.manager.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW, overwrite=True)
         self.assertIsNone(self.manager.get_miner_account_size(NEW))
         self.manager.accounts[NEW].miner_bucket = MinerBucket.CHALLENGE
         ok, message, _ = self._validate(NEW)
@@ -482,7 +480,7 @@ class TestOrdersBeforeAndAfterTheOpening(TestBase):
         self.assertNotIn("not known yet", message)
 
     def test_a_closed_fixed_size_account_only_closes_what_it_holds(self):
-        self.manager.update_asset_selection(LEGACY, MinerAssetClass.CRYPTO)
+        self.manager.process_asset_selection_request(MinerAssetClass.CRYPTO.value, LEGACY, overwrite=True)
         self.manager.accounts[LEGACY].size_lock = AccountSizeLock(NOW_MS, 150_000.0, 300.0)
         ok, message, _ = self._validate(LEGACY)
         self.assertTrue(ok, message)
@@ -496,7 +494,7 @@ class TestOrdersBeforeAndAfterTheOpening(TestBase):
             self.assertNotIn("closed", message)
 
     def test_closing_orders_pass_while_the_answer_is_pending_or_the_account_unopened(self):
-        self.manager.update_asset_selection(LEGACY, MinerAssetClass.CRYPTO)
+        self.manager.process_asset_selection_request(MinerAssetClass.CRYPTO.value, LEGACY, overwrite=True)
         for hotkey in (NEW, "unregistered_hotkey", LEGACY):
             with self.subTest(hotkey=hotkey):
                 ok, message, _ = self._validate(hotkey, ExecutionType.FLAT_ALL, None)
@@ -602,7 +600,7 @@ class TestOpeningTransport(TestBase):
         self.orchestrator.clear_all_test_data()
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
-        self.account_client.update_asset_selection(NEW, MinerAssetClass.CRYPTO)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW, overwrite=True)
         mothership_hotkey = patch.object(ValiConfig, "MOTHERSHIP_HOTKEY_TESTNET", MOTHERSHIP)
         mothership_hotkey.start()
         self.addCleanup(mothership_hotkey.stop)
@@ -819,7 +817,6 @@ class TestTieredOpening(TestBase):
         cls.metagraph_client = cls.orchestrator.get_client('metagraph')
         cls.challenge_period_client = cls.orchestrator.get_client('challenge_period')
         cls.elimination_client = cls.orchestrator.get_client('elimination')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
 
     def setUp(self):
         super().setUp()
@@ -938,12 +935,12 @@ class TestTieredOpening(TestBase):
                           for record_dict in (newer, older)], ["coldkey_a", None])
 
     def test_a_price_above_the_confirmed_one_opens_nothing(self):
-        self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
         self.assertEqual(self._open(NEW, "high", 0.015)[:2],
                          (False, "The collateral percentage is now 1.90%, above the 1.50% you confirmed; run the "
                                  "command again to see the new price"))
         self.assertIsNone(self.account_client.get_standard_account(NEW))
-        self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.CRYPTO)
+        self.assertEqual(self.account_client.get_asset_selection(NEW), MinerAssetClass.CRYPTO)
         self.mothership._broadcast_to_validators.assert_not_called()
         # At the confirmed price it opens; a repeat request is answered from the record, whatever it confirms
         self.assertTrue(self._open(NEW, "high", TIERED_PCT["high"])[0])
@@ -978,13 +975,13 @@ class TestTieredOpening(TestBase):
         refused = (False, "All 3 standard account slots are taken; try again once an account closes", None)
         with patch.object(ValiConfig, "STANDARD_MINER_SLOT_CAP", 3):
             self.assertTrue(self._open(NEW)[0])  # the last slot
-            self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, SECOND)
+            self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, SECOND)
             self.mothership._broadcast_to_validators.reset_mock()
             # Refused whatever tier or size it asks for, and nothing is written or broadcast
             self.assertEqual(self._open(SECOND), refused)
             self.assertEqual(self._open(SECOND, "high", TIERED_PCT["high"], account_size=25_000), refused)
             self.assertIsNone(self.account_client.get_standard_account(SECOND))
-            self.assertEqual(self.asset_selection_client.get_asset_selection(SECOND), MinerAssetClass.CRYPTO)
+            self.assertEqual(self.account_client.get_asset_selection(SECOND), MinerAssetClass.CRYPTO)
             self.mothership._broadcast_to_validators.assert_not_called()
             # Once an account closes its slot is free again, at the usual price
             self.account_client.set_standard_account("first_open_miner", record(closed_at_ms=NOW_MS))
@@ -1236,7 +1233,7 @@ class TestTieredOpening(TestBase):
     # ── The quote ─────────────────────────────────────────────────────────────
 
     def test_the_quote_gives_each_tiers_terms_and_writes_nothing(self):
-        self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
         quote = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)
         self.assertEqual({key: quote[key] for key in ("can_open", "rules_active", "theta_price_usd", "collateral_theta",
                                                       "open_accounts", "slot_cap", "over_cap")},
@@ -1264,7 +1261,7 @@ class TestTieredOpening(TestBase):
                         self.assertEqual(size["reason"], f"The collateral is worth $1,000.00; a $100,000 account needs "
                                                          f"${deposit:,.2f} at {TIERED_PCT[tier]:.2%} collateral")
         self.assertIsNone(self.account_client.get_standard_account(NEW))
-        self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.CRYPTO)
+        self.assertEqual(self.account_client.get_asset_selection(NEW), MinerAssetClass.CRYPTO)
         self.assertIsNone(self.challenge_period_client.get_miner_bucket(NEW))
         # The quoted percentage is what the opening accepts
         self.assertTrue(self._open(NEW, "medium", quote["tiers"]["medium"]["collateral_pct"])[0])

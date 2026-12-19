@@ -287,7 +287,6 @@ class TestTheOpeningBurn(TestBase):
         m._opening_checks = MagicMock(return_value=None)
         m._challenge_period_client = MagicMock()
         m._challenge_period_client.has_miner.return_value = False
-        m._trade_all_markets = MagicMock()
         m._miner_account_client = MagicMock()
         m._miner_account_client.open_standard_account.side_effect = lambda hotkey, rec: rec
         m._broadcast_standard_miner_opening = MagicMock()

@@ -9,7 +9,7 @@ import requests
 from shared_objects.rpc.common_data_server import CommonDataServer
 from shared_objects.rpc.metagraph_server import MetagraphServer
 from time_util.time_util import TimeUtil
-from vali_objects.utils.asset_selection.asset_selection_server import AssetSelectionServer
+from vali_objects.miner_account.miner_account_server import MinerAccountServer
 from vali_objects.challenge_period.challengeperiod_server import ChallengePeriodServer
 from vali_objects.contract.contract_server import ContractServer
 from vali_objects.utils.elimination.elimination_server import EliminationServer
@@ -31,7 +31,7 @@ class PositionSyncer(ValidatorSyncBase):
     def __init__(self, order_sync=None, running_unit_tests=False,
                  auto_sync_enabled=False, enable_position_splitting=False, verbose=False,
                  connection_mode=RPCConnectionMode.RPC, is_mothership=False):
-        # ValidatorSyncBase creates its own LivePriceFetcherClient, PerfLedgerClient, AssetSelectionClient,
+        # ValidatorSyncBase creates its own LivePriceFetcherClient, PerfLedgerClient, MinerAccountClient,
         # LimitOrderClient, and ContractClient internally (forward compatibility)
         super().__init__(order_sync=order_sync,
                          running_unit_tests=running_unit_tests,
@@ -167,7 +167,7 @@ if __name__ == "__main__":
     ps = PositionManagerServer()
     pls = PerfLedgerServer()
     vs = ContractServer()
-    ass = AssetSelectionServer()
+    mas = MinerAccountServer()
     ent_server = EntityServer()
     # ValidatorSyncBase creates its own ContractClient and LimitOrderClient internally (forward compatibility)
     position_syncer = PositionSyncer()

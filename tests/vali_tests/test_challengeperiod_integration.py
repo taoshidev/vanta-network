@@ -22,6 +22,7 @@ The two tiers are complementary:
   - Tier-1 integration tests check the RPC boundary and cross-process state.
 """
 import contextlib
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMode
@@ -39,7 +40,7 @@ from vali_objects.challenge_period.challengeperiod_manager import (
 )
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount
 from vali_objects.utils.vali_utils import ValiUtils
-from vali_objects.vali_config import TradePair, TradePairCategory, ValiConfig
+from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger import PerfLedger, PerfCheckpoint
 from vali_objects.vali_dataclasses.position import Position
 
@@ -61,7 +62,6 @@ _CLIENT_PATHS = [
     "vali_objects.challenge_period.challengeperiod_manager.PlagiarismClient",
     "vali_objects.challenge_period.challengeperiod_manager.MinerAccountClient",
     "vali_objects.challenge_period.challengeperiod_manager.CommonDataClient",
-    "vali_objects.challenge_period.challengeperiod_manager.AssetSelectionClient",
     "vali_objects.challenge_period.challengeperiod_manager.DebtLedgerClient",
 ]
 
@@ -107,11 +107,10 @@ def _wire_refresh_clients(mgr, hk: str, now: int, elapsed_ms: int = 0):
     mgr._position_client.get_all_hotkeys.return_value = [hk]
     mgr._elimination_client.get_eliminated_hotkeys.return_value = []
     mgr._plagiarism_client.get_plagiarism_miners.return_value = []
-    mgr._miner_account_client.get_accounts.return_value = {}
-    mgr._perf_ledger_client.filtered_ledger_for_scoring.return_value = {}
-    mgr._asset_selection_client.get_asset_selections.return_value = {
-        hk: TradePairCategory.CRYPTO
+    mgr._miner_account_client.get_accounts.return_value = {
+        hk: SimpleNamespace(asset_class=MinerAssetClass.CRYPTO)
     }
+    mgr._perf_ledger_client.filtered_ledger_for_scoring.return_value = {}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

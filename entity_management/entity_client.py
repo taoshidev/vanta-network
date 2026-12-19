@@ -326,7 +326,7 @@ class EntityClient(RPCClientBase):
 
     def update_subaccount_asset_selection(self, synthetic_hotkey: str, asset_class: str) -> Tuple[bool, str]:
         """
-        Update asset class selection for a subaccount in both AssetSelectionManager and EntityManager.
+        Update asset class selection for a subaccount in both MinerAccountManager and EntityManager.
 
         Args:
             synthetic_hotkey: The synthetic hotkey ({entity_hotkey}_{subaccount_id})

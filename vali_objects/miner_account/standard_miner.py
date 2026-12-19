@@ -27,7 +27,7 @@ class StandardMinerAccount:
     added later needs a default so older records load. The locked theta is the collateral the size required at opening."""
     opened_at_ms: int
     opening_leverage_tier: int  # priced the locked theta before the tiers; the live tier is MinerAccount.leverage_tier
-    asset_class: str  # for audit; the asset selection stays the source of truth
+    asset_class: str  # for audit; MinerAccount.asset_class is the source of truth
     account_size: float  # fixed at opening, and the size the pro challenge is paid on
     locked_theta: float
     opening_price_usd: float

@@ -788,9 +788,10 @@ def _full_refresh(manager, hotkey: str, now_ms: int, ledger=None, eliminated: bo
     manager._position_client.get_positions_for_hotkeys.return_value = {hotkey: [MagicMock()] if holding else []}
     manager._elimination_client.get_eliminated_hotkeys.return_value = []
     manager._plagiarism_client.get_plagiarism_miners.return_value = []
-    manager._miner_account_client.get_accounts.return_value = {hotkey: account or _account(hotkey)}
+    account = account or _account(hotkey)
+    account.asset_class = account.asset_class or MinerAssetClass.FOREX
+    manager._miner_account_client.get_accounts.return_value = {hotkey: account}
     manager._perf_ledger_client.filtered_ledger_for_scoring.return_value = {hotkey: ledger or _ledger(low=0.98)}
-    manager._asset_selection_client.get_asset_selections.return_value = {hotkey: MinerAssetClass.FOREX}
     pinned = ["_refresh_rank_cache", "_save_to_disk", "_sync_buckets_to_accounts"]
     if real_drawdown_cache:
         manager._position_client.get_first_order_times.return_value = {hotkey: NOW_MS - 60 * DAILY_MS}
@@ -917,9 +918,10 @@ def test_a_failing_auto_promotion_pass_never_holds_up_the_refresh(hop_manager):
         hop_manager._position_client.get_positions_for_hotkeys.return_value = {HOTKEY: []}
         hop_manager._elimination_client.get_eliminated_hotkeys.return_value = []
         hop_manager._plagiarism_client.get_plagiarism_miners.return_value = []
-        hop_manager._miner_account_client.get_accounts.return_value = {HOTKEY: _account()}
+        account = _account()
+        account.asset_class = MinerAssetClass.FOREX
+        hop_manager._miner_account_client.get_accounts.return_value = {HOTKEY: account}
         hop_manager._perf_ledger_client.filtered_ledger_for_scoring.return_value = {HOTKEY: _ledger()}
-        hop_manager._asset_selection_client.get_asset_selections.return_value = {HOTKEY: MinerAssetClass.FOREX}
         with patch.object(hop_manager, "_refresh_drawdown_cache"), patch.object(hop_manager, "_refresh_rank_cache"):
             hop_manager.refresh(current_time_ms=NOW_MS)
     save.assert_called()

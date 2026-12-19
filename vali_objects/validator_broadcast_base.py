@@ -71,7 +71,7 @@ class ValidatorBroadcastBase:
                 string and NO wallet/keypair is loaded (the wallet-less path for vanta-state's
                 miner_account — see NeuronContext.validator_hotkey_override). Broadcasting still
                 signs via SubtensorOpsClient (core), so no local keypair is needed here. When absent,
-                the wallet is loaded from config as before (in-core: entity/asset_selection/contract).
+                the wallet is loaded from config as before (in-core: entity/contract).
         """
         self.running_unit_tests = running_unit_tests
         self.is_testnet = is_testnet
@@ -364,7 +364,7 @@ class ValidatorBroadcastBase:
             synapse_data: Dictionary containing the broadcast data
             sender_hotkey: The hotkey of the validator that sent this broadcast
                           (from synapse.dendrite.hotkey)
-            broadcast_name: Name of the broadcast type (for logging, e.g., "AssetSelection")
+            broadcast_name: Name of the broadcast type (for logging, e.g., "CollateralRecord")
             update_callback: Function that takes synapse_data and updates local state.
                            Should raise an exception if validation fails.
 

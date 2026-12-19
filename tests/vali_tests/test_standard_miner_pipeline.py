@@ -36,7 +36,7 @@ FUNDED_TIER = ValiConfig.STANDARD_MINER_FUNDED_LEVERAGE_TIER
 CLIENT_PATHS = [
     "vali_objects.challenge_period.challengeperiod_manager." + name for name in (
         "PerfLedgerClient", "PositionManagerClient", "EliminationClient", "PlagiarismClient", "MinerAccountClient",
-        "CommonDataClient", "AssetSelectionClient", "DebtLedgerClient", "LimitOrderClient", "EntityClient")
+        "CommonDataClient", "DebtLedgerClient", "LimitOrderClient", "EntityClient")
 ]
 
 
@@ -218,7 +218,7 @@ class TestPipelineOnARealHotkey(TestBase):
         self.manager.promote_hotkeys({HOTKEY: MinerBucket.PRO_CHALLENGE_TRANSITION}, NOW_MS)
         self.assertEqual(self._bucket(HOTKEY), MinerBucket.PRO_CHALLENGE_FROM_STANDARD)
         self.assertEqual(self.records[HOTKEY], record(pro_account_size=PRO_SIZE, trading_account_size=PRO_SIZE))
-        self.manager._asset_selection_client.process_asset_selection_request.assert_called_once_with(
+        self.manager._miner_account_client.process_asset_selection_request.assert_called_once_with(
             MinerAssetClass.ALL_MARKETS.value, HOTKEY, overwrite=True)
         self.accounts.reset_account.assert_called_once_with(HOTKEY, MinerBucket.PRO_CHALLENGE_FROM_STANDARD)
         self.entity.apply_bucket_account_size.assert_not_called()
@@ -239,7 +239,7 @@ class TestPipelineOnARealHotkey(TestBase):
                 self.assertFalse(self.manager.promote_hotkeys({hotkey: bucket}, NOW_MS))
                 self.assertEqual(self._bucket(hotkey), bucket)
         self.assertEqual(self.records[HOTKEY], record(pro_account_size=PRO_SIZE))
-        self.manager._asset_selection_client.process_asset_selection_request.assert_not_called()
+        self.manager._miner_account_client.process_asset_selection_request.assert_not_called()
         self.accounts.set_leverage_tier.assert_not_called()
         self.accounts.set_standard_account.assert_not_called()
 
@@ -254,9 +254,10 @@ class TestPipelineOnARealHotkey(TestBase):
         self.manager._position_client.get_positions_for_hotkeys.return_value = {}
         self.manager._elimination_client.get_eliminated_hotkeys.return_value = []
         self.manager._plagiarism_client.get_plagiarism_miners.return_value = []
-        self.accounts.get_accounts.return_value = {HOTKEY: account(standard_account=record())}
+        opened = account(standard_account=record())
+        opened.asset_class = MinerAssetClass.ALL_MARKETS
+        self.accounts.get_accounts.return_value = {HOTKEY: opened}
         self.manager._perf_ledger_client.filtered_ledger_for_scoring.return_value = {}
-        self.manager._asset_selection_client.get_asset_selections.return_value = {HOTKEY: MinerAssetClass.CRYPTO}
         with patch.object(self.manager, "_refresh_drawdown_cache"), patch.object(self.manager, "_refresh_rank_cache"):
             self.manager.refresh(current_time_ms=NOW_MS)
             self.assertEqual(self._bucket(HOTKEY), MinerBucket.SUBACCOUNT_CHALLENGE)  # held, not yet promoted
@@ -450,7 +451,6 @@ class TestPipelineThroughTheServers(TestBase):
         cls.account_client = cls.orchestrator.get_client('miner_account')
         cls.metagraph_client = cls.orchestrator.get_client('metagraph')
         cls.challenge_period_client = cls.orchestrator.get_client('challenge_period')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
 
     def setUp(self):
         super().setUp()
@@ -461,7 +461,7 @@ class TestPipelineThroughTheServers(TestBase):
         self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
-        self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
         self.contract_client.set_test_collateral_balance(NEW, int(5.5 * RAO))
         opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER)
         self.assertTrue(opened, message)
@@ -487,12 +487,12 @@ class TestPipelineThroughTheServers(TestBase):
         self.assertEqual(self.account_client.get_standard_account(NEW).pro_account_size, 250_000.0)
         self.assertAlmostEqual(self.account_client.get_miner_account_size(NEW), 50_000.0)
         # All markets from the opening on, whatever was selected before it
-        self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.ALL_MARKETS)
+        self.assertEqual(self.account_client.get_asset_selection(NEW), MinerAssetClass.ALL_MARKETS)
 
         moved, message = self.challenge_period_client.admin_set_bucket(NEW, MinerBucket.PRO_CHALLENGE_FROM_STANDARD, now_ms)
         self.assertTrue(moved, message)
         live = self.account_client.get_standard_account(NEW)
         self.assertEqual((live.pro_account_size, live.trading_account_size), (250_000.0, 250_000.0))
         self.assertAlmostEqual(self.account_client.get_miner_account_size(NEW), 250_000.0)
-        self.assertEqual(self.asset_selection_client.get_asset_selection(NEW), MinerAssetClass.ALL_MARKETS)
+        self.assertEqual(self.account_client.get_asset_selection(NEW), MinerAssetClass.ALL_MARKETS)
         self.assertEqual(self.account_client.get_account(NEW).asset_class, MinerAssetClass.ALL_MARKETS)

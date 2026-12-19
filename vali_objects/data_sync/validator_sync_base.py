@@ -18,7 +18,6 @@ from vali_objects.position_management.position_manager import PositionManager
 from vali_objects.position_management.position_manager_client import PositionManagerClient
 from vali_objects.vali_config import TradePair
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from entity_management.entity_client import EntityClient
 from shared_objects.log import logger
 
@@ -51,8 +50,6 @@ class ValidatorSyncBase():
         # Create own PerfLedgerClient (forward compatibility - no parameter passing)
         # This replaces the old ipc_manager.dict() pattern for perf_ledger_hks_to_invalidate
         self._perf_ledger_client = PerfLedgerClient(running_unit_tests=running_unit_tests)
-        # Create own AssetSelectionClient (forward compatibility - no parameter passing)
-        self._asset_selection_client = AssetSelectionClient(running_unit_tests=running_unit_tests)
         # Create own LimitOrderClient (forward compatibility - no parameter passing)
         from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
         self._limit_order_client = LimitOrderClient(running_unit_tests=running_unit_tests)
@@ -238,14 +235,6 @@ class ValidatorSyncBase():
                 if positions_to_archive:
                     n = self._position_manager_client.archive_positions_for_hotkey(hotkey, positions=positions_to_archive)
                     logger.info(f"[SYNC] Archived {n}/{len(uuids)} positions for {hotkey} from mothership checkpoint")
-
-        # Sync asset selections if available
-        asset_selections_data = candidate_data.get('asset_selections', {})
-        if asset_selections_data:
-            logger.info(f"Syncing {len(asset_selections_data)} miner asset selections from auto sync")
-            if not shadow_mode:
-                logger.info(f"Syncing {len(asset_selections_data)} miner asset selection records from auto sync")
-                self._asset_selection_client.sync_miner_asset_selection_data(asset_selections_data)
 
         # Sync weekly seal records so every validator agrees on what was sealed. The checkpoint
         # wins on records both sides hold; records only this validator has are kept.

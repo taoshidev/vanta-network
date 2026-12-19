@@ -59,7 +59,6 @@ from vali_objects.position_management.position_manager_client import PositionMan
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger import WeeklyPayoutContext, apply_deferral
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from vali_objects.contract.contract_client import ContractClient
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
 from vali_objects.enums.miner_bucket_enum import MinerBucket
 from time_util.time_util import MS_IN_24_HOURS, TimeUtil
@@ -286,17 +285,10 @@ class EntityManager(ValidatorBroadcastBase):
             running_unit_tests=running_unit_tests
         )
 
-        # Create MinerAccountClient for setting subaccount miner account size
+        # Create MinerAccountClient for setting subaccount miner account size and asset class
         self._miner_account_client = MinerAccountClient(
             connection_mode=connection_mode,
             connect_immediately=False
-        )
-
-        # Create AssetSelectionClient for asset class selection
-        self._asset_selection_client = AssetSelectionClient(
-            connection_mode=connection_mode,
-            connect_immediately=False,
-            running_unit_tests=running_unit_tests
         )
 
         # Create LimitOrderClient for unfilled limit orders
@@ -961,7 +953,7 @@ class EntityManager(ValidatorBroadcastBase):
 
                 # Process asset selection for synthetic hotkey
                 t0 = time.time()
-                asset_selection_result = self._asset_selection_client.process_asset_selection_request(
+                asset_selection_result = self._miner_account_client.process_asset_selection_request(
                     asset_selection=asset_class,
                     miner=synthetic_hotkey
                 )
@@ -972,7 +964,7 @@ class EntityManager(ValidatorBroadcastBase):
                         f"{asset_selection_result.get('error_message', 'Unknown error')}"
                     )
                     entity_data.next_subaccount_id -= 1
-                    self._asset_selection_client.delete_asset_selection(synthetic_hotkey)
+                    self._miner_account_client.delete_asset_selection(synthetic_hotkey)
                     return False, None, f"Failed to set asset selection {asset_class}", False
                 logger.info(
                     f"[ENTITY_MANAGER] Asset selection '{asset_class}' set for {synthetic_hotkey}"
@@ -994,7 +986,7 @@ class EntityManager(ValidatorBroadcastBase):
                         f"[ENTITY_MANAGER] Failed to set account size for {synthetic_hotkey}"
                     )
                     entity_data.next_subaccount_id -= 1
-                    self._asset_selection_client.delete_asset_selection(synthetic_hotkey)
+                    self._miner_account_client.delete_asset_selection(synthetic_hotkey)
                     self._miner_account_client.delete_miner_account_size(synthetic_hotkey)
                     return False, None, "Failed to set account size for subaccount creation", False
                 logger.info(
@@ -1008,7 +1000,7 @@ class EntityManager(ValidatorBroadcastBase):
                 logger.error(f"[ENTITY_MANAGER] Error creating subaccount: {e}")
                 # Rollback subaccount ID increment and clean up asset selection/account size
                 entity_data.next_subaccount_id -= 1
-                self._asset_selection_client.delete_asset_selection(synthetic_hotkey)
+                self._miner_account_client.delete_asset_selection(synthetic_hotkey)
                 self._miner_account_client.delete_miner_account_size(synthetic_hotkey)
                 return False, None, f"Error creating subaccount: {str(e)}", False
 
@@ -1107,7 +1099,7 @@ class EntityManager(ValidatorBroadcastBase):
         entity_data.next_subaccount_id -= 1
         with self._entities_lock:
             self._uuid_to_hotkey.pop(subaccount.subaccount_uuid, None)
-        self._asset_selection_client.delete_asset_selection(synthetic_hotkey)
+        self._miner_account_client.delete_asset_selection(synthetic_hotkey)
         self._miner_account_client.delete_miner_account_size(synthetic_hotkey)
         try:
             self._challenge_period_client.remove_miners([synthetic_hotkey])
@@ -1880,7 +1872,7 @@ class EntityManager(ValidatorBroadcastBase):
         """
         Update the asset class selection for a subaccount.
 
-        Updates both AssetSelectionManager and the SubaccountInfo stored in EntityManager.
+        Updates both the MinerAccount and the SubaccountInfo stored in EntityManager.
 
         Args:
             synthetic_hotkey: The synthetic hotkey ({entity_hotkey}_{subaccount_id})
@@ -1894,7 +1886,7 @@ class EntityManager(ValidatorBroadcastBase):
 
         entity_hotkey, subaccount_id = parse_synthetic_hotkey(synthetic_hotkey)
 
-        result = self._asset_selection_client.process_asset_selection_request(
+        result = self._miner_account_client.process_asset_selection_request(
             asset_selection=asset_class,
             miner=synthetic_hotkey,
             overwrite=True
@@ -3533,7 +3525,7 @@ class EntityManager(ValidatorBroadcastBase):
                                 f"{existing_sub.asset_class} -> {asset_class}"
                             )
                             existing_sub.asset_class = asset_class
-                            self._asset_selection_client.process_asset_selection_request(
+                            self._miner_account_client.process_asset_selection_request(
                                 asset_selection=asset_class, miner=synthetic_hotkey, overwrite=True
                             )
                             changed = True
@@ -3577,7 +3569,7 @@ class EntityManager(ValidatorBroadcastBase):
                         return False
 
                 # Set asset selection for synthetic hotkey
-                asset_selection_result = self._asset_selection_client.process_asset_selection_request(
+                asset_selection_result = self._miner_account_client.process_asset_selection_request(
                     asset_selection=asset_class,
                     miner=synthetic_hotkey
                 )

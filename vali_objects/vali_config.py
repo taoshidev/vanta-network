@@ -169,9 +169,6 @@ class ValiConfig:
     RPC_DEBTLEDGER_PORT = 50009
     RPC_DEBTLEDGER_SERVICE_NAME = "DebtLedgerServer"
 
-    RPC_ASSETSELECTION_PORT = 50010
-    RPC_ASSETSELECTION_SERVICE_NAME = "AssetSelectionServer"
-
     RPC_CONTRACTMANAGER_PORT = 50011
     RPC_CONTRACTMANAGER_SERVICE_NAME = "ValidatorContractServer"
 
@@ -758,7 +755,7 @@ class ValiConfig:
     AXON_NO_IP = "0.0.0.0"
 
     # Authorized mothership hotkey for state broadcasts
-    # This is the ONLY validator authorized to broadcast CollateralRecord, AssetSelection, and SubaccountRegistration updates
+    # This is the ONLY validator authorized to broadcast CollateralRecord and SubaccountRegistration updates
     # TODO: Replace with actual mothership hotkey SS58 address
     MOTHERSHIP_HOTKEY = "5FeNwZ5oAqcJMitNqGx71vxGRWJhsdTqxFGVwPRfg8h2UZmo"
     MOTHERSHIP_HOTKEY_TESTNET = "5GTNzNkJiQWK4NpEErQohqZC8EzzeqrckgLgrQPwuvu8bHLN"

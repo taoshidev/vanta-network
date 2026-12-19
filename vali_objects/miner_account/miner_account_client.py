@@ -429,15 +429,6 @@ class MinerAccountClient(RPCClientBase):
         """Sync a miner's account state from their current positions."""
         self._server.rebuild_account_state_from_positions(hotkey, positions)
 
-    def update_asset_selection(
-        self, hotkey: str, asset_selection: MinerAssetClass
-    ) -> bool:
-        """
-        Returns:
-            True if cash balance was updated, False otherwise
-        """
-        return self._server.update_asset_selection(hotkey, asset_selection)
-
     def process_fees(self, hotkey_to_fee: Dict[str, float]) -> None:
         """Batch update total_fees_paid for multiple hotkeys. Saves to disk once."""
         self._server.process_fees(hotkey_to_fee)
@@ -446,3 +437,21 @@ class MinerAccountClient(RPCClientBase):
         """Batch update total_dividend_income for multiple hotkeys. Saves to disk once."""
         self._server.process_dividend_income(hotkey_to_credit)
 
+    # ==================== Asset Selection Methods ====================
+
+    def get_asset_selection(self, hotkey: str) -> Optional[MinerAssetClass]:
+        """The asset class a miner selected, or None."""
+        return self._server.get_asset_selection(hotkey)
+
+    def get_asset_selections(self) -> Dict[str, MinerAssetClass]:
+        """The asset class of every miner that selected one, by hotkey."""
+        return self._server.get_asset_selections()
+
+    def process_asset_selection_request(self, asset_selection: str, miner: str, overwrite: bool = False) -> Dict[str, Any]:
+        """Select a miner's asset class. A selection is immutable unless overwrite.
+        Returns successfully_processed and a success_message or error_message."""
+        return self._server.process_asset_selection_request(asset_selection, miner, overwrite=overwrite)
+
+    def delete_asset_selection(self, hotkey: str) -> Dict[str, Any]:
+        """Clear a miner's asset class so it can select again, as when a subaccount creation is rolled back."""
+        return self._server.delete_asset_selection(hotkey)

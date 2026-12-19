@@ -213,7 +213,6 @@ class MinerStatisticsManager:
         from vali_objects.utils.elimination.elimination_client import EliminationClient
         from vali_objects.contract.contract_client import ContractClient
         from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
-        from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
         from vali_objects.miner_account.miner_account_client import MinerAccountClient
 
         self._position_client = PositionManagerClient(connection_mode=connection_mode)
@@ -221,7 +220,6 @@ class MinerStatisticsManager:
         self._elimination_client = EliminationClient(connection_mode=connection_mode)
         self._perf_ledger_client = PerfLedgerClient(connection_mode=connection_mode)
         self._contract_client = ContractClient(connection_mode=connection_mode)
-        self._asset_selection_client = AssetSelectionClient(connection_mode=connection_mode)
         self._miner_account_client = MinerAccountClient(connection_mode=connection_mode)
 
         self.metrics_calculator = MetricsCalculator(metrics=metrics)
@@ -258,11 +256,6 @@ class MinerStatisticsManager:
     def perf_ledger_manager(self):
         """Get perf ledger client."""
         return self._perf_ledger_client
-
-    @property
-    def asset_selection_manager(self):
-        """Get asset selection client."""
-        return self._asset_selection_client
 
     # ==================== Ranking / Percentile Helpers ====================
 
@@ -609,17 +602,15 @@ class MinerStatisticsManager:
     def miner_asset_class_scores(
             self,
             hotkey: str,
-            asset_softmaxed_scores: dict[str, dict[str, float]],
-            miner_asset_selections: dict[str, str]
+            asset_softmaxed_scores: dict[str, dict[str, float]]
     ) -> dict[str, dict[str, float]]:
         """
         Extract individual miner's scores and rankings for each asset class.
 
         Args:
             hotkey: The miner's hotkey
-            asset_softmaxed_scores: A dictionary with softmax scores for each miner within each asset class
+            asset_softmaxed_scores: A dictionary with softmax scores for each miner within the asset class it selected
             asset_class_weights: A dictionary with emission weights for each asset class
-            miner_asset_selections: A dictionary mapping hotkeys to their selected asset class
 
         Returns:
             asset_class_data: dict with asset class as key and score/rank/percentile info as value
@@ -628,13 +619,10 @@ class MinerStatisticsManager:
 
         for asset_class, miner_scores in asset_softmaxed_scores.items():
             if hotkey in miner_scores:
-                filtered_scores = [
-                    (hk, score) for hk, score in miner_scores.items()
-                    if miner_asset_selections.get(hk) == asset_class
-                ]
+                class_scores = list(miner_scores.items())
 
-                asset_class_percentiles = self.percentile_rank_dictionary(filtered_scores)
-                asset_class_ranks = self.rank_dictionary(filtered_scores)
+                asset_class_percentiles = self.percentile_rank_dictionary(class_scores)
+                asset_class_ranks = self.rank_dictionary(class_scores)
 
                 # Score is the only one directly impacted by the asset class weighting, each score element should show the overall scoring contribution
                 miner_score = miner_scores.get(hotkey)
@@ -730,8 +718,6 @@ class MinerStatisticsManager:
 
         # Get cached scores from ChallengePeriodManager (computed in evaluate_promotions)
         asset_softmaxed_scores, success_competitiveness = self.challengeperiod_manager.get_miner_scores()
-
-        miner_asset_selections = self.asset_selection_manager.get_all_miner_selections()
 
         # For weighting logic: gather "successful" checkpoint-based results
         successful_ledger = self._perf_ledger_client.filtered_ledger_for_scoring(hotkeys=challengeperiod_success_hotkeys)
@@ -907,8 +893,7 @@ class MinerStatisticsManager:
             # Asset Class Performance
             asset_class_performance = self.miner_asset_class_scores(
                 hotkey,
-                asset_softmaxed_scores,
-                miner_asset_selections
+                asset_softmaxed_scores
             )
 
             final_miner_dict = {

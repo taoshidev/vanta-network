@@ -361,7 +361,7 @@ class EntityServer(RPCServerBase):
         return self._manager.restore_subaccount(synthetic_hotkey)
 
     def update_subaccount_asset_selection_rpc(self, synthetic_hotkey: str, asset_class: str) -> Tuple[bool, str]:
-        """Update asset class selection for a subaccount in both AssetSelectionManager and EntityManager."""
+        """Update asset class selection for a subaccount in both MinerAccountManager and EntityManager."""
         return self._manager.update_subaccount_asset_selection(synthetic_hotkey, asset_class)
 
     def update_subaccount_drawdown_criteria_rpc(self, synthetic_hotkey: str, criteria: str) -> Tuple[bool, str]:

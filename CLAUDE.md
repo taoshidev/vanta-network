@@ -58,11 +58,11 @@ python tests/run_vali_testing_suite.py test_positions.py
   - `plagiarism/` - Polls the external plagiarism service and tracks flagged miners
   - `position_management/` - Position tracking and management
   - `price_fetcher/` - Real-time price data services
-  - `miner_account/` - Per-miner account state: balance, account size, asset class, leverage tier, capital used, the standard account record (`standard_miner.py`), and the owner-set display name (`display_name.py`; coldkey-signed `POST /profile`, `vanta profile set-name` or the entity gateway's `POST /api/profile`, for any account, a subaccount signed by its entity's coldkey; set on the mothership, which refuses a name another account holds in any case, and taken by the others from its checkpoint)
+  - `miner_account/` - Per-miner account state: balance, account size, asset class selection (`asset_class`; `asset_selections.json` is imported once and renamed `.bak`; peers take it with the account from the mothership's checkpoint, a subaccount's also from its registration broadcast, a standard account's set to `all_markets` by its opening), leverage tier, capital used, the standard account record (`standard_miner.py`), and the owner-set display name (`display_name.py`; coldkey-signed `POST /profile`, `vanta profile set-name` or the entity gateway's `POST /api/profile`, for any account, a subaccount signed by its entity's coldkey; set on the mothership, which refuses a name another account holds in any case, and taken by the others from its checkpoint)
   - `hl_funding/` - Live Hyperliquid funding rates for HL-sourced positions
   - `scoring/` - Performance metrics calculation
   - `statistics/` - Miner performance statistics
-  - `utils/` - Utility services (elimination, asset selection, MDD checking, limit orders, market orders, entity collateral)
+  - `utils/` - Utility services (elimination, MDD checking, limit orders, market orders, entity collateral)
   - `utils/leverage_utils.py` - Resolves which leverage curve (legacy / standard tier / pro) an account is on and clamps order size
   - `vali_dataclasses/` - Data structures for positions, orders, and the perf/debt/penalty/weekly-seal ledgers
 - **`shared_objects/`** - Common infrastructure
@@ -107,7 +107,7 @@ python tests/run_vali_testing_suite.py test_positions.py
 ### RPC Architecture
 The system uses a distributed RPC architecture for inter-process communication:
 - **Server Orchestrator**: Manages lifecycle of all RPC servers
-- **23 RPC Services** (registered in `server_orchestrator.py`): Position management, elimination, plagiarism, price fetching, ledgers, miner accounts, entities, entity collateral, market orders, HL funding, etc.
+- **22 RPC Services** (registered in `server_orchestrator.py`): Position management, elimination, plagiarism, price fetching, ledgers, miner accounts, entities, entity collateral, market orders, HL funding, etc.
 - **Port Range**: 50000-50027 (centrally managed in vali_config.py)
 - **Connection Modes**: LOCAL (direct/testing) and RPC (network/production)
 
@@ -296,7 +296,7 @@ The `run.sh` script provides production deployment with:
 - **Recovery**: `restore_validator_from_backup.py` overwrites `validation/` from a checkpoint (no local backup is taken first); see `docs/regenerating_validator_state.md`
 
 ### RPC Service Management
-- Server orchestrator manages 23 RPC services
+- Server orchestrator manages 22 RPC services
 - Health monitoring and automatic restarts
 - Exponential backoff for failed connections
 - Port conflict detection and resolution

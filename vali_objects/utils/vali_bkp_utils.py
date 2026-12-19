@@ -298,7 +298,8 @@ class ValiBkpUtils:
         return ValiConfig.BASE_DIR + f"{suffix}/validation/challengeperiod.json"
 
     @staticmethod
-    def get_asset_selections_file_location(running_unit_tests=False) -> str:
+    def get_legacy_asset_selections_file_location(running_unit_tests=False) -> str:
+        """Where asset selections were kept before they moved onto the miner accounts, which import it once."""
         suffix = ValiBkpUtils.get_test_dir_suffix(running_unit_tests)
         return ValiConfig.BASE_DIR + f"{suffix}/validation/asset_selections.json"
 

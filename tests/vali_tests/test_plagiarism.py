@@ -38,7 +38,6 @@ _CLIENT_PATHS = [
     "vali_objects.challenge_period.challengeperiod_manager.PlagiarismClient",
     "vali_objects.challenge_period.challengeperiod_manager.MinerAccountClient",
     "vali_objects.challenge_period.challengeperiod_manager.CommonDataClient",
-    "vali_objects.challenge_period.challengeperiod_manager.AssetSelectionClient",
     "vali_objects.challenge_period.challengeperiod_manager.DebtLedgerClient",
 ]
 

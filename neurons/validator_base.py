@@ -31,21 +31,20 @@ class HotkeyBoundAxon(bt.Axon):
 
 
 class ValidatorBase:
-    def __init__(self, wallet, config, metagraph_client, asset_selection_client, subtensor=None, slack_notifier=None):
+    def __init__(self, wallet, config, metagraph_client, subtensor=None, slack_notifier=None):
         self.wallet = wallet
         self.config = config
         self.metagraph_client = metagraph_client
         self.slack_notifier = slack_notifier
-        self._asset_selection_client = asset_selection_client
         self.subtensor = subtensor
 
         # Create own EntityClient (forward compatibility - no parameter passing)
         from entity_management.entity_client import EntityClient
         self._entity_client = EntityClient(running_unit_tests=False)
 
-        # Create own MinerAccountClient for receiving collateral updates. Where the axon is served (as below) it also
-        # keeps the accounts whose speed bump is on, refreshed every 5s and loaded before the axon starts, for
-        # receive_signal.
+        # Create own MinerAccountClient for receiving collateral updates. Where the axon is served
+        # (as below) it also keeps the accounts whose speed bump is on, refreshed every 5s and loaded before the axon
+        # starts, for receive_signal.
         serves_axon = getattr(self.config, 'serve_axon', True) or getattr(self.config, 'orders_app', False)
         from vali_objects.miner_account.miner_account_client import MinerAccountClient
         self._miner_account_client = MinerAccountClient(
@@ -133,10 +132,6 @@ class ValidatorBase:
     async def receive_collateral_record(self, synapse: template.protocol.CollateralRecord) -> template.protocol.CollateralRecord:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self._thread_pool, self._miner_account_client.receive_collateral_record, synapse)
-
-    async def receive_asset_selection(self, synapse: template.protocol.AssetSelection) -> template.protocol.AssetSelection:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(self._thread_pool, self._asset_selection_client.receive_asset_selection, synapse)
 
     async def receive_entity_registration(self, synapse: template.protocol.EntityRegistration) -> template.protocol.EntityRegistration:
         loop = asyncio.get_running_loop()
@@ -337,9 +332,6 @@ class ValidatorBase:
         def cr_blacklist_fn(synapse: template.protocol.CollateralRecord) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
-        def as_blacklist_fn(synapse: template.protocol.AssetSelection) -> Tuple[bool, str]:
-            return self.broadcast_blacklist_fn(synapse)
-
         def sr_blacklist_fn(synapse: template.protocol.SubaccountRegistration) -> Tuple[bool, str]:
             return self.broadcast_blacklist_fn(synapse)
 
@@ -370,9 +362,6 @@ class ValidatorBase:
             await self.verify_fn(synapse)
 
         async def cr_verify_fn(synapse: template.protocol.CollateralRecord) -> None:
-            await self.verify_fn(synapse)
-
-        async def as_verify_fn(synapse: template.protocol.AssetSelection) -> None:
             await self.verify_fn(synapse)
 
         async def sr_verify_fn(synapse: template.protocol.SubaccountRegistration) -> None:
@@ -410,11 +399,6 @@ class ValidatorBase:
             forward_fn=self.receive_collateral_record,
             blacklist_fn=cr_blacklist_fn,
             verify_fn=cr_verify_fn
-        )
-        self.axon.attach(
-            forward_fn=self.receive_asset_selection,
-            blacklist_fn=as_blacklist_fn,
-            verify_fn=as_verify_fn
         )
         self.axon.attach(
             forward_fn=self.receive_subaccount_registration,

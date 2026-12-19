@@ -44,7 +44,6 @@ class TestMinerStatistics(TestBase):
     elimination_client = None
     challenge_period_client = None
     plagiarism_client = None
-    asset_selection_client = None
     miner_statistics_client = None
     miner_statistics_handle = None  # Server handle for tests that need direct server access
 
@@ -69,7 +68,6 @@ class TestMinerStatistics(TestBase):
         cls.elimination_client = cls.orchestrator.get_client('elimination')
         cls.position_client = cls.orchestrator.get_client('position_manager')
         cls.plagiarism_client = cls.orchestrator.get_client('plagiarism')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
         cls.miner_statistics_client = cls.orchestrator.get_client('miner_statistics')
         cls.miner_account_client = cls.orchestrator.get_client('miner_account')
 
@@ -111,7 +109,8 @@ class TestMinerStatistics(TestBase):
         asset_selection_data = {}
         for hotkey in self.test_hotkeys:
             asset_selection_data[hotkey] = asset_class_str
-        self.asset_selection_client.sync_miner_asset_selection_data(asset_selection_data)
+        for hk, asset_class in asset_selection_data.items():
+            self.miner_account_client.process_asset_selection_request(asset_class, hk, overwrite=True)
 
         # Create some test positions for miners
         self._create_test_positions()
@@ -436,7 +435,8 @@ class TestMinerStatistics(TestBase):
         # Set asset selection
         from vali_objects.vali_config import TradePairCategory
         asset_selection_data = {hk: TradePairCategory.CRYPTO.value for hk in all_miners}
-        self.asset_selection_client.sync_miner_asset_selection_data(asset_selection_data)
+        for hk, asset_class in asset_selection_data.items():
+            self.miner_account_client.process_asset_selection_request(asset_class, hk, overwrite=True)
 
         # Create varied ledgers for each miner
         from tests.shared_objects.test_utilities import create_daily_checkpoints_with_pnl
@@ -542,7 +542,8 @@ class TestMinerStatistics(TestBase):
 
         from vali_objects.vali_config import TradePairCategory
         asset_selection_data = {hk: TradePairCategory.CRYPTO.value for hk in miners}
-        self.asset_selection_client.sync_miner_asset_selection_data(asset_selection_data)
+        for hk, asset_class in asset_selection_data.items():
+            self.miner_account_client.process_asset_selection_request(asset_class, hk, overwrite=True)
 
         # Create ledgers with different performance to ensure both appear in results
         from tests.shared_objects.test_utilities import create_daily_checkpoints_with_pnl
@@ -651,7 +652,8 @@ class TestMinerStatistics(TestBase):
 
         from vali_objects.vali_config import TradePairCategory
         asset_selection_data = {hk: TradePairCategory.CRYPTO.value for hk in miners}
-        self.asset_selection_client.sync_miner_asset_selection_data(asset_selection_data)
+        for hk, asset_class in asset_selection_data.items():
+            self.miner_account_client.process_asset_selection_request(asset_class, hk, overwrite=True)
 
         # Create ledgers with different volatility/drawdown patterns
         from tests.shared_objects.test_utilities import create_daily_checkpoints_with_pnl
@@ -762,7 +764,8 @@ class TestMinerStatistics(TestBase):
 
         from vali_objects.vali_config import TradePairCategory
         asset_selection_data = {hk: TradePairCategory.CRYPTO.value for hk in miners}
-        self.asset_selection_client.sync_miner_asset_selection_data(asset_selection_data)
+        for hk, asset_class in asset_selection_data.items():
+            self.miner_account_client.process_asset_selection_request(asset_class, hk, overwrite=True)
 
         # Create varied performance
         from tests.shared_objects.test_utilities import create_daily_checkpoints_with_pnl
@@ -857,7 +860,8 @@ class TestMinerStatistics(TestBase):
         self.metagraph_client.set_hotkeys([solo_miner])
 
         from vali_objects.vali_config import TradePairCategory
-        self.asset_selection_client.sync_miner_asset_selection_data({solo_miner: TradePairCategory.CRYPTO.value})
+        for hk, asset_class in {solo_miner: TradePairCategory.CRYPTO.value}.items():
+            self.miner_account_client.process_asset_selection_request(asset_class, hk, overwrite=True)
 
         from tests.shared_objects.test_utilities import create_daily_checkpoints_with_pnl
         import numpy as np

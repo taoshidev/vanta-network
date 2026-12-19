@@ -31,7 +31,6 @@ from vali_objects.position_management.position_manager import PositionManager
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_manager import PerfLedgerManager
 from vali_objects.contract.validator_contract_manager import ValidatorContractManager
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_manager import DebtLedgerManager
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 import logging
 from shared_objects.log import logger
 
@@ -385,19 +384,12 @@ if __name__ == "__main__":
         running_unit_tests=False
     )
 
-    # Create AssetSelectionClient
-    logger.info("Creating AssetSelectionClient...")
-    asset_selection_manager = AssetSelectionClient(
-        running_unit_tests=True
-    )
-
     # Create DebtLedgerManager in direct mode (no RPC overhead for local debugging)
     logger.info("Creating DebtLedgerManager...")
     debt_ledger_manager = DebtLedgerManager(
         perf_ledger_manager=perf_ledger_manager,
         position_manager=position_manager,
         contract_manager=contract_manager,
-        asset_selection_manager=asset_selection_manager,
         challengeperiod_manager=position_manager.challengeperiod_manager,
         slack_webhook_url=None,
         start_server=True,  # Start server in direct mode

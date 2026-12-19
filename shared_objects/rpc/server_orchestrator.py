@@ -248,12 +248,6 @@ class ServerOrchestrator:
             required_in_testing=True,
             spawn_kwargs={'start_daemon': False}
         ),
-        'asset_selection': ServerConfig(
-            server_class=None,
-            client_class=None,
-            required_in_testing=True,
-            spawn_kwargs={}
-        ),
 
         # Tier 3: Depends on tier 2
         'position_manager': ServerConfig(
@@ -423,8 +417,6 @@ class ServerOrchestrator:
         from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
         from vali_objects.utils.market_order.market_order_server import MarketOrderServer
         from vali_objects.utils.market_order.market_order_client import MarketOrderClient
-        from vali_objects.utils.asset_selection.asset_selection_server import AssetSelectionServer
-        from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
         from vali_objects.price_fetcher.live_price_server import LivePriceFetcherServer
         from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
         from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_server import DebtLedgerServer
@@ -483,8 +475,6 @@ class ServerOrchestrator:
         self.SERVERS['market_order'].server_class = MarketOrderServer
         self.SERVERS['market_order'].client_class = MarketOrderClient
 
-        self.SERVERS['asset_selection'].server_class = AssetSelectionServer
-        self.SERVERS['asset_selection'].client_class = AssetSelectionClient
 
         self.SERVERS['live_price_fetcher'].server_class = LivePriceFetcherServer
         self.SERVERS['live_price_fetcher'].client_class = LivePriceFetcherClient
@@ -829,7 +819,7 @@ class ServerOrchestrator:
                     spawn_kwargs['validator_hotkey'] = context.validator_hotkey
                 spawn_kwargs['is_mainnet'] = context.is_mainnet
 
-            elif server_name in ('contract', 'asset_selection', 'entity', 'miner_account'):
+            elif server_name in ('contract', 'entity', 'miner_account'):
                 if context.config:
                     spawn_kwargs['config'] = context.config
                 # Wallet-less path (vanta-state): miner_account is the only broadcast-base server that
@@ -1010,14 +1000,7 @@ class ServerOrchestrator:
 
         # Create client (will connect to running server)
         # Special handling for clients with local cache support - enable for fast lookups without RPC
-        if server_name == 'asset_selection':
-            # Enable local cache with 5-second refresh period for fast lookups without RPC
-            # This prevents "Selected asset class: [unknown]" errors in validator.py:543
-            client = client_class(
-                running_unit_tests=(self._mode == ServerMode.TESTING),
-                local_cache_refresh_period_ms=5000
-            )
-        elif server_name == 'elimination':
+        if server_name == 'elimination':
             # Enable local cache with 5-second refresh period for fast lookups without RPC
             # Used by validator.py:473 (get_elimination_local_cache) and validator.py:487 (get_departed_hotkey_info_local_cache)
             # Saves 66.81ms per order for elimination check, 11.26ms per order for re-registration check
@@ -1172,11 +1155,6 @@ class ServerOrchestrator:
         if market_order_client:
             safe_clear('market_order', lambda: market_order_client.clear_order_cooldown_cache())
 
-        # Clear asset selection data
-        asset_selection_client = get_client_safe('asset_selection')
-        if asset_selection_client:
-            safe_clear('asset_selection', lambda: asset_selection_client.clear_asset_selections_for_test())
-
         # Clear live price fetcher test data (test candles, test price sources, and market open override)
         live_price_client = get_client_safe('live_price_fetcher')
         if live_price_client:
@@ -1193,7 +1171,7 @@ class ServerOrchestrator:
                 contract_client.clear_test_collateral_balances()
             safe_clear('contract', clear_contract)
 
-        # Clear miner account data (account sizes)
+        # Clear miner account data (account sizes, asset selections)
         miner_account_client = get_client_safe('miner_account')
         if miner_account_client:
             def clear_miner_account():
@@ -1304,8 +1282,7 @@ class ServerOrchestrator:
         # NOTE: this is effectively a no-op now that core instantiates its clients DIRECTLY rather
         # than via orchestrator.get_client — warmup_client_caches only iterates orchestrator-owned
         # `_clients`, which is empty in that flow, so it warms nothing and returns. The cacheable
-        # clients (elimination, asset_selection) instead populate lazily on first use via their 5s
-        # local cache. Kept for the get_client-based paths (miner mode / any residual caller).
+        # client (elimination) instead populates lazily on first use via its 5s local cache. Kept for the get_client-based paths (miner mode / any residual caller).
         if warmup_caches:
             self.warmup_client_caches()
 

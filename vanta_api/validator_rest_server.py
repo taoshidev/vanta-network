@@ -45,7 +45,6 @@ from vali_objects.position_management.position_manager_client import PositionMan
 from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
 from vali_objects.scoring.weight_calculator_client import WeightCalculatorClient
 from vali_objects.statistics.miner_statistics_client import MinerStatisticsClient
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from vali_objects.utils.elimination.elimination_client import EliminationClient
 from vali_objects.utils.entity_collateral.entity_collateral_client import EntityCollateralClient
 from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
@@ -146,7 +145,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         Note: Creates own clients internally via _initialize_clients():
         - PositionManagerClient
-        - AssetSelectionClient
+        - MinerAccountClient
         - LimitOrderClient
         - ContractClient
         - CoreOutputsClient
@@ -235,7 +234,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self._position_client = PositionManagerClient(connection_mode=connection_mode)
         self._debt_ledger_client = DebtLedgerClient(connection_mode=connection_mode)
         self._perf_ledger_client = PerfLedgerClient(connection_mode=connection_mode)
-        self._asset_selection_client = AssetSelectionClient(connection_mode=connection_mode)
         self._limit_order_client = LimitOrderClient(connection_mode=connection_mode)
         self._contract_client = ContractClient(connection_mode=connection_mode)
         self._miner_account_client = MinerAccountClient(connection_mode=connection_mode)
@@ -283,7 +281,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             'position_manager': self._position_client,
             'debt_ledger': self._debt_ledger_client,
             'perf_ledger': self._perf_ledger_client,
-            'asset_selection': self._asset_selection_client,
             'limit_order': self._limit_order_client,
             'contract': self._contract_client,
             'miner_account': self._miner_account_client,
@@ -1804,7 +1801,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             )
 
             # Process the asset selection using verified data
-            result = self._asset_selection_client.process_asset_selection_request(
+            result = self._miner_account_client.process_asset_selection_request(
                 asset_selection=data['asset_selection'],
                 miner=data['miner_hotkey'],
                 overwrite=allow_overwrite
@@ -2317,10 +2314,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if not self.can_access_tier(api_key, 300):
             return jsonify({'error': 'Asset selection update endpoint requires tier 300 access'}), 403
 
-        # Check if asset selection client is available
-        if not self._asset_selection_client:
-            return jsonify({'error': 'Asset selection data not available'}), 503
-
         try:
             # Parse JSON request
             if not request.is_json:
@@ -2361,7 +2354,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     success, message = self._entity_client.update_subaccount_asset_selection(hotkey, asset_selection)
                     results[hotkey] = {'successfully_processed': success, 'error_message': message if not success else None}
                 else:
-                    results[hotkey] = self._asset_selection_client.process_asset_selection_request(
+                    results[hotkey] = self._miner_account_client.process_asset_selection_request(
                         asset_selection=asset_selection,
                         miner=hotkey,
                         overwrite=True
@@ -2396,12 +2389,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not self.is_valid_api_key(api_key):
                 return jsonify({'error': 'Unauthorized access'}), 401
 
-            # Check if asset selection client is available
-            if not self._asset_selection_client:
-                return jsonify({'error': 'Asset selection data not available'}), 503
-
             # Get all miner selection data using the getter method
-            selections_data = self._asset_selection_client.get_all_miner_selections()
+            selections_data = {hotkey: asset_class.value for hotkey, asset_class
+                               in self._miner_account_client.get_asset_selections().items()}
 
             return jsonify({
                 'miner_selections': selections_data,

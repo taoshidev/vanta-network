@@ -128,7 +128,6 @@ _CP_CLIENT_PATHS = [
     "vali_objects.challenge_period.challengeperiod_manager.PlagiarismClient",
     "vali_objects.challenge_period.challengeperiod_manager.MinerAccountClient",
     "vali_objects.challenge_period.challengeperiod_manager.CommonDataClient",
-    "vali_objects.challenge_period.challengeperiod_manager.AssetSelectionClient",
     "vali_objects.challenge_period.challengeperiod_manager.DebtLedgerClient",
     "vali_objects.challenge_period.challengeperiod_manager.EntityClient",
 ]
@@ -258,7 +257,7 @@ def _seed(manager, hk: str, bucket: MinerBucket, drawdown: DrawdownStats,
 
 
 def _accounts(hk: str, account_size: float | None = ACCOUNT_SIZE) -> dict:
-    return {hk: SimpleNamespace(account_size=account_size)} if account_size else {}
+    return {hk: SimpleNamespace(account_size=account_size, asset_class=MinerAssetClass.CRYPTO)} if account_size else {}
 
 
 def _refresh_pro_stats(manager, hk: str, ledger: PerfLedger | None = None,
@@ -277,7 +276,6 @@ def _run_refresh(manager, hk: str, ledger: PerfLedger | None = None,
     manager._plagiarism_client.get_plagiarism_miners.return_value = []
     manager._miner_account_client.get_accounts.return_value = _accounts(hk, account_size)
     manager._perf_ledger_client.filtered_ledger_for_scoring.return_value = ({hk: ledger} if ledger else {})
-    manager._asset_selection_client.get_asset_selections.return_value = {hk: MinerAssetClass.CRYPTO}
     with (
         patch.object(manager, "_refresh_drawdown_cache"),
         patch.object(manager, "_refresh_rank_cache"),

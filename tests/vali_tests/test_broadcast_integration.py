@@ -5,7 +5,6 @@ Integration tests for ValidatorBroadcastBase and all inheriting classes.
 
 Tests end-to-end broadcast scenarios using real server infrastructure:
 - EntityManager: SubaccountRegistration broadcasts
-- AssetSelectionManager: AssetSelection broadcasts
 - ValidatorContractManager: CollateralRecord broadcasts
 
 Pattern follows test_challengeperiod_integration.py with ServerOrchestrator.
@@ -21,7 +20,6 @@ from vali_objects.vali_config import ValiConfig, TradePairCategory, RPCConnectio
 from vali_objects.utils.vali_utils import ValiUtils
 from entity_management.entity_manager import EntityManager
 from vali_objects.enums.miner_bucket_enum import MinerBucket
-from vali_objects.utils.asset_selection.asset_selection_manager import AssetSelectionManager
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from shared_objects.log import logger
 
@@ -41,7 +39,6 @@ class TestBroadcastIntegration(TestBase):
     # Class-level references (set in setUpClass via ServerOrchestrator)
     orchestrator = None
     entity_client = None
-    asset_selection_client = None
     contract_client = None
     miner_account_client = None
     metagraph_client = None
@@ -68,7 +65,6 @@ class TestBroadcastIntegration(TestBase):
 
         # Get clients from orchestrator (servers guaranteed ready, no connection delays)
         cls.entity_client = cls.orchestrator.get_client('entity')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
         cls.contract_client = cls.orchestrator.get_client('contract')
         cls.miner_account_client = cls.orchestrator.get_client('miner_account')
         cls.metagraph_client = cls.orchestrator.get_client('metagraph')
@@ -366,129 +362,6 @@ class TestBroadcastIntegration(TestBase):
             # Restore original MOTHERSHIP_HOTKEY
             ValiConfig.MOTHERSHIP_HOTKEY = original_mothership_hotkey
 
-    # ==================== AssetSelectionManager Broadcast Tests ====================
-
-    def test_asset_selection_manager_broadcast_mothership_to_receiver(self):
-        """
-        Test AssetSelection broadcast from mothership to other validators.
-
-        Flow:
-        1. Mothership processes asset selection (triggers broadcast)
-        2. Non-mothership validator receives broadcast
-        3. Non-mothership validator processes and persists the selection
-        """
-        # Create mothership manager
-        mothership_config = SimpleNamespace(
-            netuid=116,
-            wallet=SimpleNamespace(hotkey=self.MOTHERSHIP_HOTKEY),
-            subtensor=SimpleNamespace(network="test")
-        )
-
-        mothership_manager = AssetSelectionManager(
-            running_unit_tests=True,
-            config=mothership_config
-        )
-        mothership_manager.is_mothership = True
-
-        # 1. Mothership processes asset selection
-        result = mothership_manager.process_asset_selection_request(
-            asset_selection="crypto",
-            miner=self.TEST_MINER_HOTKEY
-        )
-        self.assertTrue(result['successfully_processed'])
-        asset_class = result['asset_class']
-
-        # 2. Create non-mothership manager
-        non_mothership_config = SimpleNamespace(
-            netuid=116,
-            wallet=SimpleNamespace(hotkey=self.NON_MOTHERSHIP_HOTKEY),
-            subtensor=SimpleNamespace(network="test")
-        )
-
-        non_mothership_manager = AssetSelectionManager(
-            running_unit_tests=True,
-            config=non_mothership_config
-        )
-        non_mothership_manager.is_mothership = False
-
-        # Prepare broadcast data
-        asset_selection_data = {
-            "hotkey": self.TEST_MINER_HOTKEY,
-            "asset_selection": asset_class.value
-        }
-
-        # Set MOTHERSHIP_HOTKEY_TESTNET for verification (netuid=116 is testnet)
-        original_mothership_hotkey = ValiConfig.MOTHERSHIP_HOTKEY_TESTNET
-        ValiConfig.MOTHERSHIP_HOTKEY_TESTNET = self.MOTHERSHIP_HOTKEY
-
-        try:
-            # 3. Non-mothership receives broadcast
-            result = non_mothership_manager.receive_asset_selection_update(
-                asset_selection_data=asset_selection_data,
-                sender_hotkey=self.MOTHERSHIP_HOTKEY
-            )
-
-            self.assertTrue(result, "Broadcast reception failed")
-
-            # 4. Verify asset selection was persisted on non-mothership
-            received_selection = non_mothership_manager.get_asset_selection(self.TEST_MINER_HOTKEY)
-            self.assertIsNotNone(received_selection)
-            self.assertEqual(received_selection, TradePairCategory.CRYPTO)
-
-            logger.info(
-                f"✓ AssetSelection broadcast test passed:\n"
-                f"  - Mothership selected asset class: {asset_class.value}\n"
-                f"  - Non-mothership received and persisted selection\n"
-                f"  - Miner: {self.TEST_MINER_HOTKEY}"
-            )
-        finally:
-            ValiConfig.MOTHERSHIP_HOTKEY_TESTNET = original_mothership_hotkey
-
-    def test_asset_selection_manager_reject_unauthorized_broadcast(self):
-        """
-        Test that non-mothership asset selection broadcasts are rejected.
-        """
-        # Create receiver manager
-        receiver_config = SimpleNamespace(
-            netuid=116,
-            wallet=SimpleNamespace(hotkey=self.NON_MOTHERSHIP_HOTKEY),
-            subtensor=SimpleNamespace(network="test")
-        )
-
-        receiver_manager = AssetSelectionManager(
-            running_unit_tests=True,
-            config=receiver_config
-        )
-        receiver_manager.is_mothership = False
-
-        # Fake broadcast data
-        asset_selection_data = {
-            "hotkey": self.TEST_MINER_HOTKEY,
-            "asset_selection": "crypto"
-        }
-
-        # Set MOTHERSHIP_HOTKEY_TESTNET (netuid=116 is testnet)
-        original_mothership_hotkey = ValiConfig.MOTHERSHIP_HOTKEY_TESTNET
-        ValiConfig.MOTHERSHIP_HOTKEY_TESTNET = self.MOTHERSHIP_HOTKEY
-
-        try:
-            # Attempt unauthorized broadcast
-            result = receiver_manager.receive_asset_selection_update(
-                asset_selection_data=asset_selection_data,
-                sender_hotkey=self.NON_MOTHERSHIP_HOTKEY  # UNAUTHORIZED
-            )
-
-            # Should be rejected
-            self.assertFalse(result)
-
-            # Verify no data persisted
-            selection = receiver_manager.get_asset_selection(self.TEST_MINER_HOTKEY)
-            self.assertIsNone(selection, "Asset selection should not exist after rejected broadcast")
-
-            logger.info("✓ Unauthorized AssetSelection broadcast rejected")
-        finally:
-            ValiConfig.MOTHERSHIP_HOTKEY_TESTNET = original_mothership_hotkey
-
     # ==================== MinerAccountManager Broadcast Tests ====================
 
     def test_miner_account_manager_collateral_record_broadcast_mothership_to_receiver(self):
@@ -700,30 +573,7 @@ class TestBroadcastIntegration(TestBase):
             )
             self.assertTrue(result)
 
-            # 2. AssetSelectionManager broadcast
-            asset_mothership = AssetSelectionManager(
-                running_unit_tests=True,
-                config=mothership_config
-            )
-            asset_mothership.is_mothership = True
-            result = asset_mothership.process_asset_selection_request("crypto", self.TEST_MINER_HOTKEY)
-            self.assertTrue(result['successfully_processed'])
-
-            asset_receiver = AssetSelectionManager(
-                running_unit_tests=True,
-                config=non_mothership_config
-            )
-            asset_receiver.is_mothership = False
-            result = asset_receiver.receive_asset_selection_update(
-                {
-                    "hotkey": self.TEST_MINER_HOTKEY,
-                    "asset_selection": "crypto"
-                },
-                sender_hotkey=ValiConfig.MOTHERSHIP_HOTKEY_TESTNET
-            )
-            self.assertTrue(result)
-
-            # 3. MinerAccountManager broadcast
+            # 2. Collateral record broadcast
             account_mothership = MinerAccountManager(
                 running_unit_tests=True,
                 connection_mode=RPCConnectionMode.LOCAL,
@@ -765,9 +615,6 @@ class TestBroadcastIntegration(TestBase):
             self.assertIsNotNone(entity_data)
             self.assertEqual(len(entity_data.subaccounts), 1)
 
-            asset_selection = asset_receiver.get_asset_selection(self.TEST_MINER_HOTKEY)
-            self.assertEqual(asset_selection, TradePairCategory.CRYPTO)
-
             received_account_size = account_receiver.get_miner_account_size(
                 self.TEST_MINER_HOTKEY,
                 most_recent=True
@@ -777,7 +624,6 @@ class TestBroadcastIntegration(TestBase):
             logger.info(
                 "✓ All managers broadcast test passed:\n"
                 "  - EntityManager: SubaccountRegistration broadcast successful\n"
-                "  - AssetSelectionManager: AssetSelection broadcast successful\n"
                 "  - MinerAccountManager: CollateralRecord broadcast successful"
             )
         finally:

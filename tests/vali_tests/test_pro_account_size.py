@@ -95,8 +95,7 @@ def _bare_manager():
     manager._statistics_client.get_miner_statistics_for_hotkey.return_value = None
     manager._elimination_client = MagicMock()
     manager._elimination_client.get_elimination.return_value = None
-    manager._asset_selection_client = MagicMock()
-    manager._asset_selection_client.process_asset_selection_request.return_value = {
+    manager._miner_account_client.process_asset_selection_request.return_value = {
         "successfully_processed": True
     }
     return manager

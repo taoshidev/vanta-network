@@ -979,7 +979,6 @@ class TestThroughTheServers(TestBase):
         cls.account_client = cls.orchestrator.get_client('miner_account')
         cls.metagraph_client = cls.orchestrator.get_client('metagraph')
         cls.challenge_period_client = cls.orchestrator.get_client('challenge_period')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
         cls.elimination_client = cls.orchestrator.get_client('elimination')
 
     def setUp(self):
@@ -991,7 +990,7 @@ class TestThroughTheServers(TestBase):
         self.contract_client.set_test_burn_start_ms(None)
         self.metagraph_client.set_hotkeys(HOTKEYS, block_at_registration=BLOCKS, stake_weight=STAKE_WEIGHTS,
                                           standard_miner_cutoff_block=CUTOFF)
-        self.asset_selection_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
+        self.account_client.process_asset_selection_request(MinerAssetClass.CRYPTO.value, NEW)
         self.contract_client.set_test_collateral_balance(NEW, int(5.5 * RAO))
         opened, message, _ = self.contract_client.open_standard_miner_account(NEW, TIER)
         self.assertTrue(opened, message)

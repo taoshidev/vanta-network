@@ -43,7 +43,7 @@ class DebtLedgerManager():
         Initialize the manager with a normal Python dict for debt ledgers.
 
         Note: Creates its own PerfLedgerClient and ContractClient internally (forward compatibility).
-        PenaltyLedgerManager creates its own AssetSelectionClient internally.
+        PenaltyLedgerManager creates its own MinerAccountClient internally.
 
         Args:
             slack_webhook_url: Slack webhook URL for notifications
@@ -108,7 +108,7 @@ class DebtLedgerManager():
         # because DebtLedgerServer itself is already a daemon process, and daemon processes
         # cannot spawn child processes. The DebtLedgerServer daemon thread calls
         # penalty_ledger_manager methods directly when needed.
-        # PenaltyLedgerManager creates its own PositionManagerClient, ChallengePeriodClient, PerfLedgerClient, and AssetSelectionClient internally.
+        # PenaltyLedgerManager creates its own PositionManagerClient, ChallengePeriodClient, PerfLedgerClient, and MinerAccountClient internally.
         self.penalty_ledger_manager = PenaltyLedgerManager(
             slack_webhook_url=slack_webhook_url,
             run_daemon=False,  # No daemon - already inside DebtLedgerServer daemon process

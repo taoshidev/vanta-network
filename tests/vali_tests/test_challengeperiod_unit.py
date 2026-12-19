@@ -7,6 +7,7 @@ is_backtesting=True to skip all file system access.
 """
 import contextlib
 import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -18,8 +19,9 @@ from vali_objects.challenge_period.challengeperiod_manager import (
     MinerBucketState,
 )
 from vali_objects.enums.elimination_reason_enum import EliminationReason
+from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import BucketEntry, MinerBucket
-from vali_objects.vali_config import TradePairCategory, ValiConfig
+from vali_objects.vali_config import ValiConfig
 from vanta_api.validator_rest_server import ValidatorRestServer
 
 # ── Constants ─────────────────────────────────────────────────────────────────
@@ -37,7 +39,6 @@ _CLIENT_PATHS = [
     "vali_objects.challenge_period.challengeperiod_manager.PlagiarismClient",
     "vali_objects.challenge_period.challengeperiod_manager.MinerAccountClient",
     "vali_objects.challenge_period.challengeperiod_manager.CommonDataClient",
-    "vali_objects.challenge_period.challengeperiod_manager.AssetSelectionClient",
     "vali_objects.challenge_period.challengeperiod_manager.DebtLedgerClient",
     "vali_objects.challenge_period.challengeperiod_manager.LimitOrderClient",
     "vali_objects.challenge_period.challengeperiod_manager.EntityClient",
@@ -66,11 +67,10 @@ def _setup_refresh_clients(manager, hk: str):
     manager._position_client.filtered_positions_for_scoring.return_value = ({hk: []}, {})
     manager._elimination_client.get_eliminated_hotkeys.return_value = []
     manager._plagiarism_client.get_plagiarism_miners.return_value = []
-    manager._miner_account_client.get_accounts.return_value = {}
-    manager._perf_ledger_client.filtered_ledger_for_scoring.return_value = {}
-    manager._asset_selection_client.get_asset_selections.return_value = {
-        hk: TradePairCategory.CRYPTO
+    manager._miner_account_client.get_accounts.return_value = {
+        hk: SimpleNamespace(asset_class=MinerAssetClass.CRYPTO)
     }
+    manager._perf_ledger_client.filtered_ledger_for_scoring.return_value = {}
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -384,7 +384,7 @@ def test_refresh_moves_probation_miner_without_asset_selection(manager):
     hk = "hk_probation_no_asset"
     manager.miner_states[hk] = _state(MinerBucket.PROBATION, NOW_MS - DAILY_MS)
     _setup_refresh_clients(manager, hk)
-    manager._asset_selection_client.get_asset_selections.return_value = {}
+    manager._miner_account_client.get_accounts.return_value = {hk: SimpleNamespace(asset_class=None)}
 
     _refresh(manager)
 

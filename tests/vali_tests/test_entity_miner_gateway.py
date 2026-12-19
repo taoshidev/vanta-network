@@ -783,11 +783,10 @@ class TestEntityManagerNotification(TestBase):
         manager._position_client = MagicMock()
         manager._position_client.get_positions_for_one_hotkey.return_value = []
         manager._challenge_period_client = MagicMock()
-        manager._asset_selection_client = MagicMock()
-        manager._asset_selection_client.process_asset_selection_request.return_value = {
+        manager._miner_account_client = MagicMock()
+        manager._miner_account_client.process_asset_selection_request.return_value = {
             'successfully_processed': True
         }
-        manager._miner_account_client = MagicMock()
         manager._miner_account_client.set_miner_account_size.return_value = True
         manager._miner_account_client.get_standard_account.return_value = None
         # Registration asks the contract server whether an account opening is pending, and reads the collateral

@@ -40,7 +40,6 @@ class TestReregistration(TestBase):
     elimination_client = None
     challenge_period_client = None
     plagiarism_client = None
-    asset_selection_client = None
 
     # Test miner constants
     NORMAL_MINER = "normal_miner"
@@ -69,7 +68,6 @@ class TestReregistration(TestBase):
         cls.elimination_client = cls.orchestrator.get_client('elimination')
         cls.position_client = cls.orchestrator.get_client('position_manager')
         cls.plagiarism_client = cls.orchestrator.get_client('plagiarism')
-        cls.asset_selection_client = cls.orchestrator.get_client('asset_selection')
 
         # Define test miners and initialize metagraph
         cls.all_test_miners = [

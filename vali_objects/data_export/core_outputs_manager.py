@@ -55,7 +55,6 @@ class CoreOutputsManager:
         from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient
         from vali_objects.utils.elimination.elimination_client import EliminationClient
         from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
-        from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
         from vali_objects.miner_account.miner_account_client import MinerAccountClient
         from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
         from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
@@ -67,7 +66,6 @@ class CoreOutputsManager:
         self._perf_ledger_client = PerfLedgerClient(connection_mode=connection_mode)
         self._limit_order_client = LimitOrderClient(connection_mode=connection_mode)
         self._miner_account_client = MinerAccountClient(connection_mode=connection_mode)
-        self._asset_selection_client = AssetSelectionClient(connection_mode=connection_mode)
         self._entity_client = EntityClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._debt_ledger_client = DebtLedgerClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
 
@@ -120,13 +118,14 @@ class CoreOutputsManager:
         eliminations = step("eliminations", self._elimination_client.get_eliminations_from_memory)
         live, archived = step("positions", self._get_positions)
         youngest_order_ms, oldest_order_ms = order_time_bounds(live)
+        accounts = step("miner_account_sizes", self._miner_account_client.accounts_dict)
 
         return {
             'version': ValiConfig.VERSION,
             'created_timestamp_ms': now_ms,
             'created_date': TimeUtil.millis_to_formatted_date_str(now_ms),
             'challengeperiod': step("challengeperiod", self._challengeperiod_client.to_checkpoint_dict),
-            'miner_account_sizes': step("miner_account_sizes", self._miner_account_client.accounts_dict),
+            'miner_account_sizes': accounts,
             'eliminations': eliminations,
             'entities': step("entities", self._entity_client.to_checkpoint_dict),
             'youngest_order_processed_ms': youngest_order_ms,
@@ -137,7 +136,10 @@ class CoreOutputsManager:
             'debt_ledgers': step("debt_ledgers", self._debt_ledger_client.get_all_debt_ledgers),
             'emissions_ledgers': step("emissions_ledgers", self._debt_ledger_client.get_all_emissions_ledgers),
             'penalty_ledgers': step("penalty_ledgers", self._debt_ledger_client.get_all_penalty_ledgers),
-            'asset_selections': step("asset_selections", self._asset_selection_client.get_all_miner_selections),
+            # Copied from the accounts (the fields of one are on its last record) for validators on older versions,
+            # which sync it from here
+            'asset_selections': {hotkey: records[-1]['asset_class'] for hotkey, records in accounts.items()
+                                 if records[-1].get('asset_class')},
             'limit_orders': step("limit_orders", self._limit_order_client.get_all_limit_orders),
             # Settled payout weeks, so every validator agrees on what was sealed
             'weekly_seals': step("weekly_seals", self._debt_ledger_client.get_weekly_seals_checkpoint_dict),

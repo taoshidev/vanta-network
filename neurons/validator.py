@@ -52,7 +52,6 @@ from vali_objects.position_management.position_manager_client import PositionMan
 from vali_objects.utils.elimination.elimination_client import EliminationClient
 from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient
 from vali_objects.utils.limit_order.limit_order_client import LimitOrderClient
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from entity_management.entity_client import EntityClient
@@ -236,8 +235,6 @@ class Validator(ValidatorBase):
         self.elimination_client = EliminationClient(local_cache_refresh_period_ms=5000)
         self.challengeperiod_client = ChallengePeriodClient()
         self.limit_order_client = LimitOrderClient()
-        # local cache: per-order asset-class lookup without an RPC each.
-        self.asset_selection_client = AssetSelectionClient(local_cache_refresh_period_ms=5000)
         self.perf_ledger_client = PerfLedgerClient()
         self.debt_ledger_client = DebtLedgerClient()
         self.entity_client = EntityClient()
@@ -370,10 +367,9 @@ class Validator(ValidatorBase):
         # Build and link vali functions to the axon.
         # The axon handles request processing, allowing validators to send this process requests.
         # ValidatorBase creates its own clients internally (forward compatibility):
-        # - AssetSelectionClient, ContractClient
+        # - MinerAccountClient, ContractClient
         super().__init__(wallet=self.wallet, slack_notifier=self.slack_notifier, config=self.config,
-                         metagraph_client=self.metagraph_client,
-                         asset_selection_client=self.asset_selection_client, subtensor=self.subtensor)
+                         metagraph_client=self.metagraph_client, subtensor=self.subtensor)
 
         # Rate limiters for incoming requests
         self.order_rate_limiter = RateLimiter()

@@ -38,7 +38,6 @@ import template.protocol
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
 from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.miner_account.account_size_lock import AccountSizeLock
-from vali_objects.utils.asset_selection.asset_selection_client import AssetSelectionClient
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.miner_account.standard_miner import (StandardMinerAccount, OpeningRejected, RetryLater, UPGRADE_MESSAGE,
                                                           check_confirmed_collateral_pct, open_account,
@@ -191,8 +190,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
         self._challenge_period_client = ChallengePeriodClient(connection_mode=connection_mode)
         self._elimination_client = EliminationClient(connection_mode=connection_mode)
-        # A standard account trades all markets: the opening sets the asset selection
-        self._asset_selection_client = AssetSelectionClient(connection_mode=connection_mode)
 
         # Lock for test collateral balances dict (prevents concurrent modifications in tests)
         self._test_balances_lock = threading.Lock()
@@ -885,7 +882,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                             else:
                                 record = self._burn_opening_collateral(hotkey, record, burn_consent, netuid)
                             if burned_theta is not None or not record.burns_collateral:
-                                self._trade_all_markets(hotkey)
                                 record = self._miner_account_client.open_standard_account(hotkey, record)
                             # Quotes count again from here, so none prices a slot or a discount this opening just took
                             self._opening_generation += 1
@@ -1131,7 +1127,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         """Under the hotkey's account lock: write the record (or redo what is missing of an opened account), drop its
         settled burn, broadcast it and put its challenge state in place."""
         repeat = already_opened and self._challenge_period_client.has_miner(hotkey)
-        self._trade_all_markets(hotkey)
         record = self._miner_account_client.open_standard_account(hotkey, record)
         self._drop_burn_intent(hotkey)
         if not repeat:
@@ -1790,15 +1785,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         with self._account_locks_guard:
             return self._account_locks.setdefault(hotkey, threading.Lock())
 
-    def _trade_all_markets(self, hotkey: str) -> None:
-        """A standard account trades all markets, whatever the hotkey selected before."""
-        if self._asset_selection_client.get_asset_selection(hotkey) == MinerAssetClass.ALL_MARKETS:
-            return
-        result = self._asset_selection_client.process_asset_selection_request(
-            MinerAssetClass.ALL_MARKETS.value, hotkey, overwrite=True)
-        if not result.get("successfully_processed"):
-            raise RuntimeError(f"Could not move {hotkey} onto all markets: {result.get('error_message')}")
-
     def _landed_burn_opening(self, hotkey: str, record: StandardMinerAccount) -> tuple[StandardMinerAccount, bool]:
         """After an opening's burn landed, the record to write and whether the account was already written (a step
         after it failed). A hotkey that may no longer open one (eliminated, an entity or a validator since, the first
@@ -1959,15 +1945,10 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         return record, False
 
     def apply_standard_miner_opening(self, hotkey: str, record: StandardMinerAccount) -> StandardMinerAccount:
-        """Put an opened account in place: the record, the opening tier and the bucket on the account in one step,
-        the SUBACCOUNT_CHALLENGE state unless one exists or the account is closed, and all markets."""
+        """Put an opened account in place: the record, the opening tier, the bucket and all markets on the account in
+        one step, and the SUBACCOUNT_CHALLENGE state unless one exists or the account is closed."""
         record = self._miner_account_client.open_standard_account(hotkey, record)
         self._add_opening_state(hotkey, record)
-        try:
-            self._trade_all_markets(hotkey)
-        except Exception as e:
-            # The mothership's own selection broadcast, or the nightly sync, still brings it
-            logger.error(f"Could not move {hotkey} onto all markets on its opening: {e}")
         return record
 
     def _add_opening_state(self, hotkey: str, record: StandardMinerAccount) -> None:

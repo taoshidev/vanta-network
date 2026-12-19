@@ -28,7 +28,6 @@ SYNAPSE_TYPES = [
     protocol.SendSignal,
     protocol.GetPositions,
     protocol.CollateralRecord,
-    protocol.AssetSelection,
     protocol.SubaccountRegistration,
     protocol.EntityRegistration,
     protocol.EntityEndpointUpdate,

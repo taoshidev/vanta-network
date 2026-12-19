@@ -45,7 +45,7 @@ from shared_objects.rpc.rpc_client_base import RPCClientBase  # noqa: E402
 from shared_objects.rpc.rpc_server_base import RPCServerBase  # noqa: E402
 from vali_objects.position_management.position_utils.position_source import PositionSourceManager, PositionSource  # noqa: E402
 from time_util.time_util import TimeUtil  # noqa: E402
-from vali_objects.utils.asset_selection.asset_selection_server import AssetSelectionServer  # noqa: E402
+from vali_objects.miner_account.miner_account_server import MinerAccountServer  # noqa: E402
 from vali_objects.challenge_period import ChallengePeriodServer  # noqa: E402
 from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient  # noqa: E402
 from vali_objects.contract.contract_server import ContractServer  # noqa: E402
@@ -100,7 +100,7 @@ def initialize_components(hotkeys, parallel_mode, running_unit_tests=False, skip
     )
 
     # Start other infrastructure servers
-    asset_selection_server = AssetSelectionServer(start_server=True, running_unit_tests=running_unit_tests)
+    miner_account_server = MinerAccountServer(start_server=True, running_unit_tests=running_unit_tests)
 
     # Start metagraph server and client
     metagraph_client = MetagraphClient()
@@ -146,7 +146,7 @@ def initialize_components(hotkeys, parallel_mode, running_unit_tests=False, skip
     server_handles = {
         'live_price_server': live_price_server,
         'common_data_server': common_data_server,
-        'asset_selection_server': asset_selection_server,
+        'miner_account_server': miner_account_server,
         'metagraph_handle': metagraph_handle,
         'position_lock_server': position_lock_server,
         'contract_handle': contract_handle,

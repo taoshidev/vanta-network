@@ -53,11 +53,6 @@ class TestSynapsePickling(unittest.TestCase):
             "collateral_amount": 1000.0
         }
 
-        self.asset_selection = {
-            "hotkey": "test_hotkey",
-            "selected_asset": "CRYPTO"
-        }
-
         self.subaccount_data = {
             "entity_hotkey": "entity_hotkey_1",
             "subaccount_id": 0,
@@ -130,18 +125,6 @@ class TestSynapsePickling(unittest.TestCase):
         self.assertIsInstance(unpickled, template.protocol.CollateralRecord)
         self.assertEqual(unpickled.collateral_record, self.collateral_record)
 
-    def test_pickle_asset_selection_synapse(self):
-        """Test that AssetSelection synapse can be pickled."""
-        synapse = template.protocol.AssetSelection(
-            asset_selection=self.asset_selection
-        )
-
-        pickled = pickle.dumps(synapse)
-        unpickled = pickle.loads(pickled)
-
-        self.assertIsInstance(unpickled, template.protocol.AssetSelection)
-        self.assertEqual(unpickled.asset_selection, self.asset_selection)
-
     def test_pickle_subaccount_registration_synapse(self):
         """Test that SubaccountRegistration synapse can be pickled."""
         synapse = template.protocol.SubaccountRegistration(
@@ -200,10 +183,6 @@ class TestSynapsePickling(unittest.TestCase):
             ),
             template.protocol.CollateralRecord(
                 collateral_record=self.collateral_record,
-                successfully_processed=True
-            ),
-            template.protocol.AssetSelection(
-                asset_selection=self.asset_selection,
                 successfully_processed=True
             ),
             template.protocol.SubaccountRegistration(
@@ -388,8 +367,8 @@ class TestSubtensorOpsManagerBroadcast(unittest.TestCase):
 
     def test_broadcast_rpc_handles_empty_validator_list(self):
         """Test that broadcast_rpc handles empty validator list gracefully."""
-        synapse = template.protocol.AssetSelection(
-            asset_selection={"hotkey": "test"}
+        synapse = template.protocol.CollateralRecord(
+            collateral_record={"hotkey": "test"}
         )
 
         result = self.manager.broadcast_to_validators_rpc(synapse, [])
@@ -487,7 +466,6 @@ class TestEndToEndBroadcastFlow(unittest.TestCase):
             template.protocol.GetPositions(positions=[{"pos": "data"}]),
             template.protocol.ValidatorCheckpoint(checkpoint="checkpoint"),
             template.protocol.CollateralRecord(collateral_record={"amount": 100}),
-            template.protocol.AssetSelection(asset_selection={"asset": "CRYPTO"}),
             template.protocol.SubaccountRegistration(subaccount_data={"id": 0}),
             template.protocol.StandardMinerOpening(opening={"hotkey": "h", "record": {"account_size": 50_000.0}}),
             template.protocol.StandardMinerRecord(record={"hotkey": "h", "record": {"pro_account_size": 250_000.0}})
@@ -512,8 +490,6 @@ class TestEndToEndBroadcastFlow(unittest.TestCase):
                 self.assertEqual(transmitted.checkpoint, original_synapse.checkpoint)
             elif isinstance(transmitted, template.protocol.CollateralRecord):
                 self.assertEqual(transmitted.collateral_record, original_synapse.collateral_record)
-            elif isinstance(transmitted, template.protocol.AssetSelection):
-                self.assertEqual(transmitted.asset_selection, original_synapse.asset_selection)
             elif isinstance(transmitted, template.protocol.SubaccountRegistration):
                 self.assertEqual(transmitted.subaccount_data, original_synapse.subaccount_data)
             elif isinstance(transmitted, template.protocol.StandardMinerOpening):

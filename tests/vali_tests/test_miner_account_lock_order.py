@@ -164,7 +164,7 @@ class _MinerAccountFilesInTempDir(unittest.TestCase):
         self.addCleanup(shutil.rmtree, tmp_dir, True)
         self.accounts_file = os.path.join(tmp_dir, "miner_account_sizes.json")
         self._patch(ValiBkpUtils, "get_miner_account_sizes_file_location", return_value=self.accounts_file)
-        self._patch(ValiBkpUtils, "get_asset_selections_file_location",
+        self._patch(ValiBkpUtils, "get_legacy_asset_selections_file_location",
                     return_value=os.path.join(tmp_dir, "asset_selections.json"))
         # Snapshots also append to per-miner .jsonl logs, after the save; not what these tests are about.
         self._patch(ValiBkpUtils, "log_snapshot")
@@ -329,7 +329,8 @@ class TestMinerAccountLockOrderGuards(_MinerAccountFilesInTempDir):
         manager.set_miner_buckets({HOTKEY: MinerBucket.SUBACCOUNT_FUNDED})
         manager.set_hl_address(HOTKEY, None)
         manager.set_leverage_tier(HOTKEY, None)
-        manager.update_asset_selection(HOTKEY, MinerAssetClass.CRYPTO)
+        manager.process_asset_selection_request(MinerAssetClass.CRYPTO.value, HOTKEY)
+        manager.delete_asset_selection(HOTKEY)
         manager.process_order_buy(HOTKEY, order_value_usd=10.0, borrowed_amount=0.0, fee_usd=0.01)
         manager.process_order_sell(HOTKEY, entry_value_usd=10.0, realized_pnl=0.5, loan_repaid=0.0, fee_usd=0.01)
         manager.process_fees({HOTKEY: 0.5})

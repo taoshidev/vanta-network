@@ -163,7 +163,8 @@ class TestEntityDashboardIntegration(TestBase):
 
         # 1. Set asset selection (REQUIRED for statistics generation)
         asset_selection_data = {hotkey: TradePairCategory.CRYPTO.value}
-        self.orchestrator.get_client('asset_selection').sync_miner_asset_selection_data(asset_selection_data)
+        for hk, asset_class in asset_selection_data.items():
+            self.orchestrator.get_client('miner_account').process_asset_selection_request(asset_class, hk, overwrite=True)
 
         # 2. Create perf ledger with 60 days of varied daily PnL
         np.random.seed(hash(hotkey) % 10000)  # Reproducible but varied per hotkey

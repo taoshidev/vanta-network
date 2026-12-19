@@ -24,7 +24,6 @@ from vali_objects.utils.elimination.elimination_manager import EliminationManage
 from vali_objects.utils.limit_order.limit_order_manager import LimitOrderManager
 from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
-from vali_objects.utils.asset_selection.asset_selection_manager import AssetSelectionManager
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_manager import PerfLedgerManager
 from vali_objects.vali_dataclasses.ledger.debt.weekly_seal_ledger import WeeklySealLedger
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_manager import DebtLedgerManager
@@ -95,7 +94,7 @@ def clear_restore_targets():
         ValiBkpUtils.get_frozen_perf_ledgers_path(rut),
         ValiBkpUtils.get_challengeperiod_file_location(rut),
         ValiBkpUtils.get_miner_account_sizes_file_location(rut),
-        ValiBkpUtils.get_asset_selections_file_location(rut),
+        ValiBkpUtils.get_legacy_asset_selections_file_location(rut),
         ValiBkpUtils.get_entity_file_location(rut),
         ValiBkpUtils.get_weekly_seal_ledger_file_location(rut),
     ):
@@ -188,11 +187,6 @@ def regenerate_miner_positions():
     challengeperiod = data.get('challengeperiod', {})
     logger.info(f"syncing {len(challengeperiod)} challenge period records")
     ChallengePeriodManager(**kwargs).sync_challenge_period_data(challengeperiod)
-
-    # Asset selections before miner accounts: the account sync reads asset selections from disk
-    asset_selections = data.get('asset_selections', {})
-    logger.info(f"syncing {len(asset_selections)} miner asset selection records")
-    AssetSelectionManager(**kwargs).sync_miner_asset_selection_data(asset_selections)
 
     miner_account_sizes = data.get('miner_account_sizes', {})
     logger.info(f"syncing {len(miner_account_sizes)} miner account size records")
