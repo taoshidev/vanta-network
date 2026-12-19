@@ -283,7 +283,6 @@ class TestRiskProfile(TestBase):
         order4.price = 70
         order4.processed_ms = self.DEFAULT_ORDER_MS + (1000 * 60 * 60 * 24 * 4)
         position.add_order(order4, self.live_price_fetcher_client)
-        position.is_closed_position = True
 
         result = RiskProfiling.monotonic_positions(position)
 
@@ -440,7 +439,6 @@ class TestRiskProfile(TestBase):
         order4.processed_ms = self.DEFAULT_ORDER_MS + (1000 * 60 * 60 * 24 * 3)
         position.add_order(order4, self.live_price_fetcher_client)
 
-        position.is_closed_position = True
         result = RiskProfiling.risk_assessment_steps_utilization(position)
         self.assertEqual(result, 2, "Should only count steps before closing order")
 

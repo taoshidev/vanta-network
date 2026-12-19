@@ -1,6 +1,6 @@
 import json
 from typing import Dict, Optional, List
-from pydantic import model_validator, BaseModel, Field
+from pydantic import model_validator, BaseModel, Field, computed_field
 
 from time_util.time_util import TimeUtil, MS_IN_8_HOURS, MS_IN_24_HOURS
 from vali_objects.trade_pair import (TradePair, TradePairSource, DAILY_STOCK_BORROW_RATE, DAILY_MARGIN_INTEREST_RATE,
@@ -53,8 +53,6 @@ class Position(BaseModel):
     account_size: float = 0.0               # USD
     realized_pnl: float = 0.0               # USD
     unrealized_pnl: float = 0.0             # USD
-    # TODO: Replace this with a property that checks if close_ms is None
-    is_closed_position: bool = False
     fee_history: List[FeeEvent] = Field(default_factory=list)
     is_hl: bool = False  # True for Hyperliquid entity miner positions
     is_pro: bool = False  # True for pro account positions; selects the pro fee schedule
@@ -341,6 +339,12 @@ class Position(BaseModel):
             ans['miner_repo_version'] = miner_repo_version
         return ans
 
+    @computed_field
+    @property
+    def is_closed_position(self) -> bool:
+        # close_ms is sometimes 0 (bad data from autosync): treat as open.
+        return bool(self.close_ms)
+
     @property
     def is_open_position(self):
         return not self.is_closed_position
@@ -425,8 +429,6 @@ class Position(BaseModel):
         self.realized_pnl = 0.0
         self.unrealized_pnl = 0.0
         self.position_type = None
-        self.is_closed_position = False
-        self.position_type = None
 
         self._update_position(price_fetcher_client)
 
@@ -495,7 +497,7 @@ class Position(BaseModel):
         # pnl with slippage
         if order:
             # update realized pnl for orders that reduce the size of a position
-            if order.order_type != self.position_type or self.position_type == OrderType.FLAT:
+            if order.order_type != self.position_type or self.is_closed_position:
                 exit_price = current_price * (1 + order.slippage) if order.leverage > 0 else current_price * (1 - order.slippage)
                 order_realized_pnl_quote = -1 * (exit_price - self.average_entry_price) * (order.quantity * order.trade_pair.lot_size)
                 order.realized_pnl = order_realized_pnl_quote * order.quote_usd_rate
@@ -560,7 +562,7 @@ class Position(BaseModel):
         self._position_log(f"closed position total w/o fees [{self.current_return}]. Trade pair: {self.trade_pair.trade_pair_id}")
         self._position_log(f"closed return with fees [{self.return_at_close}]. Trade pair: {self.trade_pair.trade_pair_id}")
 
-        if self.position_type == OrderType.FLAT:
+        if self.is_closed_position:
             self.net_leverage = 0.0
             self.net_quantity = 0.0
             self.net_value = 0.0
@@ -633,13 +635,10 @@ class Position(BaseModel):
         self.add_order(flat_order)
 
     def close_out_position(self, close_ms):
-        self.position_type = OrderType.FLAT
-        self.is_closed_position = True
         self.close_ms = close_ms
 
     def reopen_position(self):
         self.position_type = self.orders[0].order_type
-        self.is_closed_position = False
         self.close_ms = None
 
     def validate_min_position_size(self, order: Order) -> None:
@@ -788,10 +787,10 @@ class Position(BaseModel):
 
             # Reflect the current order in the current position's return.
             adjusted_quantity = (
-                0.0 if self.position_type == OrderType.FLAT else order.quantity
+                0.0 if self.is_closed_position else order.quantity
             )
             adjusted_leverage = (
-                0.0 if self.position_type == OrderType.FLAT else order.leverage
+                0.0 if self.is_closed_position else order.leverage
             )
             #logger.info(
             #    f"Updating position state for new order {order} with adjusted leverage {adjusted_quantity}"
@@ -800,5 +799,5 @@ class Position(BaseModel):
 
 
             # If the position is already closed, we don't need to process any more orders. break in case there are more orders.
-            if self.position_type == OrderType.FLAT:
+            if self.is_closed_position:
                 break
