@@ -1015,6 +1015,7 @@ class TestDashboardEndpointsAutoPromotion(unittest.TestCase):
             "fast_track_target": 0.10,
             "first_funded_order_ms": None,
             "peak_leverage_use": 0.0,
+            "peak_risk_score": 0.0,
             "fast_track_held_since_ms": REFRESH_MS,
             "fast_track_hold_ms": 180_000,
             "trading_days": 60,
@@ -1133,7 +1134,8 @@ class TestDashboardEndpointsAutoPromotion(unittest.TestCase):
             {MINER_HOTKEY: first_order_ms})
 
         self._assert_section(self._dashboard(f"/miner/{MINER_HOTKEY}")["auto_promotion"], self._expected(
-            on_promotion_rules=True, fast_track_target=0.03, first_funded_order_ms=first_order_ms,
+            on_promotion_rules=True, fast_track_target=ValiConfig.STANDARD_MINER_FAST_TRACK_RETURN,
+            first_funded_order_ms=first_order_ms,
             fast_track_held_since_ms=None))
 
     def test_websocket_frames_carry_the_section_and_leave_it_out_for_any_other_account(self):

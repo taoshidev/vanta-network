@@ -176,6 +176,7 @@ class AutoPromotion:
     daily_consistency: float = 1.0
     trading_days: int = 0
     peak_leverage_use: float = 0.0
+    peak_risk_score: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -1113,9 +1114,12 @@ class ChallengePeriodManager(CacheController):
 
         # Record the granted pro size first: the account switch reads it back to size the new account.
         # Every pro bucket past TRANSITION trades the pro size
-        payout_scale = (ValiConfig.grow_payout_multiplier(auto_promotion_multiple)
-                        if pro_account_size is not None else None)
         record = self._standard_account(hotkey)
+        payout_scale = None
+        if pro_account_size is not None:
+            fast_track = state.auto_promotion is not None and state.auto_promotion.path == AutoPromotion.FAST_TRACK
+            payout_scale = (ValiConfig.STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER if record is not None and fast_track
+                            else ValiConfig.grow_payout_multiplier(auto_promotion_multiple))
         if record is not None:
             sizing_snapshot = {"record": record.to_dict()}
             success, message = self._size_standard_account(hotkey, record, target_bucket, pro_account_size,
@@ -1582,6 +1586,7 @@ class ChallengePeriodManager(CacheController):
                 "fast_track_target": line,
                 "first_funded_order_ms": first_order_ms,
                 "peak_leverage_use": account.peak_leverage_use,
+                "peak_risk_score": self._risk_score(state, account),
                 "fast_track_held_since_ms": self._fast_track_since_ms.get(hotkey),
                 "fast_track_hold_ms": self.AUTO_PROMOTION_FAST_TRACK_HOLD_MS,
                 "trading_days": None,
@@ -1702,7 +1707,8 @@ class ChallengePeriodManager(CacheController):
                                equity_return=state.drawdown.current_equity - 1.0,
                                balance_return=state.drawdown.current_balance - 1.0, calmar=stats.calmar,
                                daily_consistency=stats.daily_consistency, trading_days=stats.trading_days,
-                               peak_leverage_use=account.peak_leverage_use)
+                               peak_leverage_use=account.peak_leverage_use,
+                               peak_risk_score=self._risk_score(state, account))
         # Recorded before the move so it is saved to disk with it. The move takes several calls and a failed
         # one is retried every refresh, so until it lands the record is marked as only attempted: a dashboard
         # read meanwhile must not take the account for one promoted before (see get_auto_promotion)
@@ -1762,6 +1768,12 @@ class ChallengePeriodManager(CacheController):
             self._promotion_rules[hotkey] = info.standard_miner or info.on_promotion_rules(self._is_testnet())
         return self._promotion_rules[hotkey]
 
+    @staticmethod
+    def _risk_score(state: MinerBucketState, account: MinerAccount) -> float:
+        """The account's highest risk leverage after any fill (MinerAccount.peak_risk_leverage) over its
+        daily loss limit."""
+        return account.peak_risk_leverage / state.intraday_drawdown_threshold
+
     def _log_move_failure(self, hotkey: str, current_time_ms: int, message: str) -> None:
         """A failed move is retried every refresh but logged once a payout week."""
         week_start_ms = TimeUtil.ms_at_start_of_week(current_time_ms)
@@ -1772,7 +1784,13 @@ class ChallengePeriodManager(CacheController):
     def _fast_track_return(self, hotkey: str, account: MinerAccount, first_order_ms: int | None,
                            current_time_ms: int) -> float:
         """On the promotion rules the fast track asks less once the account has used enough of its leverage, and in the
-        first weeks from its first order as a funded account (the positions before were archived on becoming funded)."""
+        first weeks from its first order as a funded account (the positions before were archived on becoming funded).
+        A standard miner's is set by its risk score alone."""
+        if self._standard_account(hotkey, account) is not None:
+            state = self.miner_states[hotkey]
+            if self._risk_score(state, account) >= ValiConfig.STANDARD_MINER_FAST_TRACK_RISK_SCORE:
+                return ValiConfig.STANDARD_MINER_FAST_TRACK_RISKY_RETURN
+            return ValiConfig.STANDARD_MINER_FAST_TRACK_RETURN
         if self._on_promotion_rules(hotkey, account):
             if account.peak_leverage_use >= ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE:
                 return ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGED_RETURN
@@ -2318,6 +2336,7 @@ class ChallengePeriodManager(CacheController):
             fast_track_target: the fast track's return in force, as a fraction of the account size
             first_funded_order_ms: the first order the weeks are counted from; None with no live position
             peak_leverage_use: MinerAccount.peak_leverage_use as the pass read it
+            peak_risk_score: its highest risk score as the pass read it (_risk_score)
             fast_track_held_since_ms: since when its equity has held the target; None when it does not
             fast_track_hold_ms: how long it has to hold
             trading_days, calmar, daily_consistency: its AutoPromotionStats; None when it has none (no ledger

@@ -638,6 +638,12 @@ class ValiConfig:
     # as a funded account has reached AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE
     AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE = 0.5
     AUTO_PROMOTION_FAST_TRACK_LEVERAGED_RETURN = 0.03
+    # A standard miner's fast track instead: the lower return once its risk score as a funded account has reached
+    # STANDARD_MINER_FAST_TRACK_RISK_SCORE, the higher otherwise, paid at STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER
+    STANDARD_MINER_FAST_TRACK_RISK_SCORE = 2.0
+    STANDARD_MINER_FAST_TRACK_RISKY_RETURN = 0.03
+    STANDARD_MINER_FAST_TRACK_RETURN = 0.05
+    STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER = 1.0
     # Steady track: every condition below, sized by the highest calmar tier reached. The return is on
     # equity, unrealized PnL included
     AUTO_PROMOTION_STEADY_TRACK_MINIMUM_DAYS = 60
@@ -887,6 +893,9 @@ class ValiConfig:
     STANDARD_FX_NZD_CROSS_IDS = {"EURNZD", "GBPNZD", "NZDJPY", "AUDNZD", "NZDCAD", "NZDCHF"}
     STANDARD_INDEX_OTHER_IDS = {"EWYUSDC"}
     STANDARD_COMMODITY_OTHER_IDS = {"SILVERUSDC", "PLATINUMUSDC"}
+
+    # Risk weight of a position by trade pair id: the share of its value counted in the account's risk score
+    RISK_WEIGHTS_FILE = os.path.join(base_directory, "vali_objects", "utils", "risk_parameters", "risk_weights.json")
 
     # Per-pair positional leverage, as a multiple of balance.
     STANDARD_POSITIONAL_LEVERAGE_BY_TIER = {

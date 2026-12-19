@@ -21,7 +21,6 @@ from vali_objects.enums.miner_bucket_enum import MinerBucket
 from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.miner_account.miner_account_manager import CollateralRecord, MinerAccount
 from vali_objects.trade_pair import (
-    BLOCKED_TRADE_PAIR_IDS,
     StandardLeverageGroup,
     TradePair,
     TradePairCategory,
@@ -37,6 +36,8 @@ from vali_objects.utils.leverage_utils import (
     get_max_order_size,
     get_max_position_leverage,
     get_per_class_leverage_cap,
+    _risk_weights,
+    get_risk_weight,
     get_standard_account_tier_key,
     get_standard_class_leverage,
     get_standard_leverage_group,
@@ -66,7 +67,7 @@ SINGLE_CLASS_ASSET_CLASSES = (
 
 
 def _tradable_pairs():
-    return [tp for tp in TradePair if tp.trade_pair_id not in BLOCKED_TRADE_PAIR_IDS]
+    return [tp for tp in TradePair if not tp.is_blocked and not tp.is_flat_only]
 
 
 class TestTableCompleteness(unittest.TestCase):
@@ -187,6 +188,22 @@ class TestGroupResolution(unittest.TestCase):
                 self.assertEqual(get_standard_leverage_group(tp), StandardLeverageGroup.EQUITIES)
         # HL equity perps use the equities row, same as Vanta equities.
         self.assertEqual(get_standard_leverage_group(TradePair.NVDAUSDC), StandardLeverageGroup.EQUITIES)
+
+
+class TestRiskWeights(unittest.TestCase):
+
+    def test_pairs_take_their_weight_from_the_file(self):
+        self.assertEqual(get_risk_weight(TradePair.EURUSD), 0.02)
+        self.assertEqual(get_risk_weight(TradePair.SPY), 0.05)
+        self.assertEqual(get_risk_weight(TradePair.BTCUSDC), 0.1)
+        self.assertEqual(get_risk_weight(TradePair.XRPUSDC), 0.13)
+        self.assertEqual(get_risk_weight(TradePair.HYPEUSDC), 0.2)
+
+    def test_a_pair_missing_from_the_file_has_no_weight(self):
+        self.assertEqual(get_risk_weight(TradePair.ROKU), 0.0)
+
+    def test_the_tradable_pairs_are_the_pairs_in_the_file(self):
+        self.assertEqual(set(_risk_weights()), {tp.trade_pair_id for tp in _tradable_pairs()})
 
 
 class TestValuesMatchSpec(unittest.TestCase):

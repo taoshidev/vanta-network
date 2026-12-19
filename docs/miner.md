@@ -103,13 +103,46 @@ The tier's limits are a 3% daily loss limit and a 5% drawdown limit for Standard
 | Challenge | `SUBACCOUNT_CHALLENGE` | the tier's | the tier's, below the starting balance | standard tier tables at the opening tier | nothing |
 | Funded | `SUBACCOUNT_FUNDED` | the tier's | the tier's, below the starting balance | standard tier tables at tier 3, set on passing | PnL |
 | Transition to the pro challenge (pass-through: closed out on entry, moved on at the next refresh) | `PRO_CHALLENGE_TRANSITION` | the tier's | the tier's, below the starting balance | standard tier tables at tier 3 | PnL |
-| Pro challenge (Grow) | `PRO_CHALLENGE_FROM_STANDARD` | 3% | 5% below the EOD high-water mark | pro tables | PnL × 1.3, 1.5 or 2.0 on the standard size, by the auto-promotion |
+| Pro challenge (Grow) | `PRO_CHALLENGE_FROM_STANDARD` | 3% | 5% below the EOD high-water mark | pro tables | PnL × 1.0, 1.5 or 2.0 on the standard size, by the auto-promotion |
 | Pro funded | `PRO_FUNDED` | 5% | 8% below the EOD high-water mark | pro tables | PnL on the pro size |
 
 - The challenge is passed on cumulative returns of 10%, measured on equity (unrealized PnL included) and held for 3 minutes; there is no rank and no time limit. Passing moves the account to funded on the same size.
-- A funded account is promoted into the pro challenge automatically, on the fast or the steady track described in the [entity miner guide](entity_miner.md#auto-promotion), with the pro size the network grants: there is no promotion fee, no extra collateral and no self-service promotion. Its fast track asks for less: equity, unrealized PnL included, 3% above the account size at any time in the first week from the account's first order as a funded account, then 5% in the second week and 10% after that (`ValiConfig.AUTO_PROMOTION_FAST_TRACK_WEEKLY_RETURNS`), and 3% in any week once the account's leverage use has reached 50% at any time as a funded account: the whole account at half its portfolio cap, or any asset class at half its class cap (`ValiConfig.AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE`, `peak_leverage_use` in the account data). Equity has to stay above the target for 3 minutes. Entering the transition stage closes every position and cancels every limit order on the standard account, and the next refresh moves the account on to the pro challenge, where it trades the pro size in the pro challenge, paid on the standard size at the multiplier fixed with the pro size: 1.3× PnL after the fast track (3x), 1.5× after the steady track at 5x and 2.0× at 10x (`ValiConfig.AUTO_PROMOTION_PAYOUT_MULTIPLIERS`), until the account reaches `PRO_FUNDED`, where it is paid on the pro size. The pro challenge is passed on a 6% return read on the lower of balance and equity, also held for 3 minutes; reaching `PRO_FUNDED` closes every position and cancels every limit order but keeps the account.
+- A funded account is promoted into the pro challenge automatically, on the fast or the steady track described in the [entity miner guide](entity_miner.md#auto-promotion), with the pro size the network grants: there is no promotion fee, no extra collateral and no self-service promotion. Its fast track asks for less: equity, unrealized PnL included, 5% above the account size (`ValiConfig.STANDARD_MINER_FAST_TRACK_RETURN`), or 3% once the account's [risk score](#risk-score) has reached 2 at any time as a funded account (`ValiConfig.STANDARD_MINER_FAST_TRACK_RISKY_RETURN`, `ValiConfig.STANDARD_MINER_FAST_TRACK_RISK_SCORE`; `peak_risk_score` in the auto-promotion progress). Equity has to stay above the target for 3 minutes. Entering the transition stage closes every position and cancels every limit order on the standard account, and the next refresh moves the account on to the pro challenge, where it trades the pro size in the pro challenge, paid on the standard size at the multiplier fixed with the pro size: 1.0× PnL after the fast track (3x, `ValiConfig.STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER`), 1.5× after the steady track at 5x and 2.0× at 10x (`ValiConfig.AUTO_PROMOTION_PAYOUT_MULTIPLIERS`), until the account reaches `PRO_FUNDED`, where it is paid on the pro size. The pro challenge is passed on a 6% return read on the lower of balance and equity, also held for 3 minutes; reaching `PRO_FUNDED` closes every position and cancels every limit order but keeps the account.
 - Until the pro challenge the account runs static rules: equity, unrealized PnL included, may never be more than its tier's drawdown limit (5%, 7% or 8%) below the starting balance (the account size, from which a funded account starts again). This is checked continuously, and there is no end-of-day limit. From the pro challenge on, the limits are the same whatever the tier: in the pro challenge (Grow) a 3% daily loss limit and 5% below the highest-ever end-of-day equity, checked once a day, and in pro funded a 5% daily loss limit and 8% from the high-water mark. The daily loss is measured from the day-open balance in the challenge, funded and transition stages and from the day-open equity after that. The leverage tables are in the entity miner guide: [Leverage Limits](entity_miner.md#leverage-limits) and [Pro account leverage](entity_miner.md#pro-account-leverage).
 - Instant Funded accounts and Hyperliquid-linked accounts are not available on this track, and the only choice of drawdown limits is the drawdown tier, which covers the stages before the pro challenge.
+
+### Risk score
+
+Every fill that opens or adds to a position also measures the account's risk score, which does not depend on whether
+the trade wins or loses:
+
+```
+risk score = Σ (position leverage × risk weight) / daily loss limit
+```
+
+A position's leverage is its entry value over the account balance, and its risk weight is its trade pair's, listed in
+`vali_objects/utils/risk_parameters/risk_weights.json` (`ValiConfig.RISK_WEIGHTS_FILE`), which lists every tradable
+pair:
+
+| Risk weight | Trade pairs |
+| --- | --- |
+| 2% | Forex |
+| 5% | SP500 and XYZ100 index perps, SPY, QQQ, DIA, gold, and lower-volatility equities and ETFs |
+| 10% | Most equities, BTC, ETH, SOL, BNB, LTC, HBAR, TRX, and the other commodities |
+| 13% | EWY, XRP, DOGE, ADA, AVAX, BCH, LINK, DOT, XLM, AAVE, CRV, kSHIB |
+| 20% | The other crypto pairs, and higher-volatility equities |
+
+Long and short positions both count and never offset each other, and price moves between fills do not change it.
+Closing or reducing a position frees its weighted value but is not measured, since it can only lower the score.
+A $100,000 balance long $50,000 of BTC (0.5x, 10%) and short $200,000 of EUR/USD (2x, 2%) on a 5% daily loss
+limit scores `(0.5 × 10% + 2 × 2%) / 5% = 1.8`. The highest value after any opening fill is `peak_risk_leverage` in the
+account data (before the division) and `peak_risk_score` in the
+[auto-promotion progress](validator_rest_server.md#auto-promotion-progress); it starts over with every new account.
+
+A standard account whose risk score has reached 2 at any time as a funded account is promoted on the fast track at
+a 3% return instead of 5% (see [Stages](#stages)). In the example above, opening another $50,000 of SOL (0.5x, 10%)
+raises the score to `(0.5 × 10% + 2 × 2% + 0.5 × 10%) / 5% = 2.8`, so from then on its fast track asks 3%, even
+after the positions are closed. Entity subaccounts are measured too, but their fast track does not depend on it.
 
 ### Payouts
 
@@ -396,6 +429,20 @@ The following pairs are defined in the system but currently disabled:
 | FTSE         | Indices     | Disabled indices                                  |
 | GDAXI        | Indices     | Disabled indices                                  |
 | NSA          | Equities    | De-listed 2026-07-22                              |
+| AES          | Equities    | De-listed                                         |
+| AVB          | Equities    | De-listed                                         |
+| DV           | Equities    | De-listed                                         |
+| EA           | Equities    | De-listed                                         |
+| EQR          | Equities    | De-listed                                         |
+| KVUE         | Equities    | De-listed                                         |
+| LBRDA        | Equities    | De-listed                                         |
+| LBRDK        | Equities    | De-listed                                         |
+| MSGS         | Equities    | De-listed                                         |
+| QRVO         | Equities    | De-listed                                         |
+| ROKU         | Equities    | De-listed                                         |
+| TECH         | Equities    | De-listed                                         |
+| WBD          | Equities    | De-listed                                         |
+| WBS          | Equities    | De-listed                                         |
 
 ## Scoring Details
 

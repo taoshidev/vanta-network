@@ -208,20 +208,28 @@ def _holds(manager, account: MinerAccount, equity: float, first_order_ms: int | 
     return HOTKEY in manager._fast_track_since_ms
 
 
-@pytest.mark.parametrize("days,line", [
-    (None, 0.10),   # no order yet as a funded account: nothing to hold, the usual line
-    (0, 0.03),      # the first week from its first order as a funded account
-    (6.99, 0.03),
-    (7, 0.05),      # the second week
-    (13.99, 0.05),
-    (14, 0.10),     # then the line every subaccount has
-    (60, 0.10),
-])
-def test_a_standard_miners_fast_track_line_rises_week_by_week(manager, days, line):
+def _risky(manager, peak_risk_score: float) -> MinerAccount:
+    """A standard miner whose risk score has peaked here."""
+    account = _standard_miner()
+    account.peak_risk_leverage = peak_risk_score * manager.miner_states[HOTKEY].intraday_drawdown_threshold
+    return account
+
+
+@pytest.mark.parametrize("score,line", [(0.0, 0.05), (1.99, 0.05), (2.0, 0.03), (5.0, 0.03)])
+@pytest.mark.parametrize("days", [None, 0, 10, 60])
+def test_a_standard_miners_fast_track_line_is_set_by_its_risk_score_alone(manager, score, line, days):
     _seed(manager)
     first_order_ms = None if days is None else NOW_MS - int(days * DAILY_MS)
-    assert not _holds(manager, _standard_miner(), 1.0 + line - 0.0001, first_order_ms)
-    assert _holds(manager, _standard_miner(), 1.0 + line + 1e-9, first_order_ms)
+    assert not _holds(manager, _risky(manager, score), 1.0 + line - 0.0001, first_order_ms)
+    assert _holds(manager, _risky(manager, score), 1.0 + line + 1e-9, first_order_ms)
+    assert manager.get_auto_promotion(HOTKEY)["fast_track_target"] == line
+
+
+def test_a_standard_miners_leverage_use_does_not_lower_its_line(manager):
+    _seed(manager)
+    account = _risky(manager, 0.0)
+    account.peak_leverage_use = 1.0
+    assert not _holds(manager, account, 1.0499, NOW_MS - DAILY_MS)
 
 
 def test_a_subaccounts_fast_track_line_stays_at_ten_percent(manager):
@@ -230,20 +238,20 @@ def test_a_subaccounts_fast_track_line_stays_at_ten_percent(manager):
     assert _holds(manager, _account(), 1.10, NOW_MS - DAILY_MS)
 
 
-def test_a_hold_running_into_the_second_week_needs_the_second_weeks_line(manager):
-    first_order_ms = NOW_MS - 7 * DAILY_MS + 60_000  # the first week ends a minute after NOW_MS
+def test_a_dip_below_a_standard_miners_line_starts_its_hold_over(manager):
     _seed(manager)
-    assert _holds(manager, _standard_miner(), 1.04, first_order_ms)
-    assert not _holds(manager, _standard_miner(), 1.04, first_order_ms, now_ms=NOW_MS + HOLD_MS)
+    account = _risky(manager, 0.0)
+    assert _holds(manager, account, 1.05, None)
+    assert not _holds(manager, account, 1.0499, None, now_ms=NOW_MS + 60_000)
+    assert _holds(manager, account, 1.05, None, now_ms=NOW_MS + 90_000)
+    assert manager._fast_track_since_ms[HOTKEY] == NOW_MS + 90_000
 
 
-def test_a_hold_never_spans_two_lines(manager):
-    """Started under the first week's line, a hold above the second week's starts over at the change."""
-    first_order_ms = NOW_MS - 7 * DAILY_MS + 60_000
+def test_a_hold_begun_under_five_percent_carries_on_once_the_risk_score_lowers_the_line(manager):
     _seed(manager)
-    assert _holds(manager, _standard_miner(), 1.045, first_order_ms)
-    assert _holds(manager, _standard_miner(), 1.051, first_order_ms, now_ms=NOW_MS + 120_000)
-    assert manager._fast_track_since_ms[HOTKEY] == NOW_MS + 120_000
+    assert _holds(manager, _risky(manager, 0.0), 1.06, None)
+    assert _holds(manager, _risky(manager, 2.0), 1.04, None, now_ms=NOW_MS + 60_000)
+    assert manager._fast_track_since_ms[HOTKEY] == NOW_MS
 
 
 @pytest.mark.parametrize("equity,balance,expected", [
@@ -949,6 +957,7 @@ def test_through_refresh_the_dashboard_shows_the_candidate_and_only_until_it_is_
         "fast_track_target": 0.10,
         "first_funded_order_ms": first_order_ms,
         "peak_leverage_use": 0.0,
+        "peak_risk_score": 0.0,
         "fast_track_held_since_ms": NOW_MS,
         "fast_track_hold_ms": HOLD_MS,
         "trading_days": 60,
