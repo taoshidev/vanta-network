@@ -414,7 +414,8 @@ class TestWeightCalculatorInputs(TestBase):
         calculator._debt_ledger_client.get_all_settled_segments.return_value = {
             HOTKEY: [settled(WEEK, 10.0)], "other": [settled(WEEK, 5.0)]}
         calculator._debt_ledger_client.get_sealed_weeks_for.return_value = {HOTKEY: {WEEK: "sealed"}}
-        scales, segments, sealed, shares = calculator._standard_miner_payout_inputs([HOTKEY, LEGACY])
+        scales, segments, sealed, shares, referrals = calculator._standard_miner_payout_inputs([HOTKEY, LEGACY])
+        self.assertEqual(referrals, {})
         self.assertAlmostEqual(scales[HOTKEY], GROW_SCALE)
         self.assertEqual(set(scales), {HOTKEY})
         self.assertEqual(segments, {HOTKEY: [settled(WEEK, 10.0)]})
@@ -428,9 +429,9 @@ class TestWeightCalculatorInputs(TestBase):
         calculator._debt_ledger_client.get_all_settled_segments.return_value = {}
         calculator._debt_ledger_client.get_sealed_weeks_for.return_value = {}
         self.assertEqual(calculator._standard_miner_payout_inputs([HOTKEY]),
-                         ({HOTKEY: 1.0}, {HOTKEY: []}, {HOTKEY: {}}, {HOTKEY: 1.0}))
+                         ({HOTKEY: 1.0}, {HOTKEY: []}, {HOTKEY: {}}, {HOTKEY: 1.0}, {}))
         calculator._debt_ledger_client.reset_mock()
-        self.assertEqual(calculator._standard_miner_payout_inputs([LEGACY]), ({}, {}, {}, {}))
+        self.assertEqual(calculator._standard_miner_payout_inputs([LEGACY]), ({}, {}, {}, {}, {}))
         calculator._debt_ledger_client.get_all_settled_segments.assert_not_called()
         calculator._debt_ledger_client.get_sealed_weeks_for.assert_not_called()
 

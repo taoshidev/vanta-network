@@ -115,9 +115,6 @@ class ValiConfig:
 
     # minimum required vanta-cli version
     VANTA_CLI_MINIMUM_VERSION = "2.2.1"
-    # First vanta-cli that signs entity register / request-api-key / create-subaccount / asset-selection
-    # with an action, nonce and timestamp (named in the error a request without them gets)
-    VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION = "3.3.0"
     # How a miner updates vanta-cli, which now comes with Vanta; the standalone package is retired and breaks `vanta`
     VANTA_CLI_UPDATE_STEPS = ("pull the Vanta repo, run `pip uninstall -y vanta-cli` if the old standalone package is "
                               "installed, then `pip install -r requirements.txt && python3 -m pip install -e .` "
@@ -547,7 +544,7 @@ class ValiConfig:
 
     # Entity Miners Configuration
     ENTITY_ELIMINATION_CHECK_INTERVAL = 300  # 5 minutes (in seconds) - for challenge period + elimination checks
-    MAX_REGISTERED_ENTITIES = 10  # Maximum number of entities that can register
+    MAX_REGISTERED_ENTITIES = 100  # Maximum number of entities that can register
     ENTITY_MAX_SUBACCOUNTS = 10_000  # Default maximum subaccounts per entity (Phase 1)
     # Most subaccount dashboard subscriptions one websocket connection holds (an entity's own, or chosen ones)
     WS_MAX_SUBACCOUNT_SUBSCRIPTIONS_PER_CONNECTION = ENTITY_MAX_SUBACCOUNTS
@@ -641,6 +638,12 @@ class ValiConfig:
     # as a funded account has reached AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE
     AUTO_PROMOTION_FAST_TRACK_LEVERAGE_USE = 0.5
     AUTO_PROMOTION_FAST_TRACK_LEVERAGED_RETURN = 0.03
+    # A standard miner's fast track instead: the lower return once its risk score as a funded account has reached
+    # STANDARD_MINER_FAST_TRACK_RISK_SCORE, the higher otherwise, paid at STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER
+    STANDARD_MINER_FAST_TRACK_RISK_SCORE = 2.0
+    STANDARD_MINER_FAST_TRACK_RISKY_RETURN = 0.03
+    STANDARD_MINER_FAST_TRACK_RETURN = 0.05
+    STANDARD_MINER_FAST_TRACK_PAYOUT_MULTIPLIER = 1.0
     # Steady track: every condition below, sized by the highest calmar tier reached. The return is on
     # equity, unrealized PnL included
     AUTO_PROMOTION_STEADY_TRACK_MINIMUM_DAYS = 60
@@ -663,6 +666,52 @@ class ValiConfig:
         if is_testnet:
             return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS_TESTNET
         return ValiConfig.SUBACCOUNT_PROMOTION_RULES_START_MS
+
+    # Opening time (ms) from which a standard account burns the collateral it opens on, and its miner is refunded that
+    # cost in dollars on closing (or going inactive) with net PnL since funded above it; an eliminated account gets
+    # nothing. Accounts opened before keep the collateral in the contract. None = off; set it after every validator runs
+    # the release that reads it, and never move it back
+    STANDARD_MINER_BURN_START_MS = 1797206400000  # 2026-12-14 00:00:00 UTC; may move before release
+    STANDARD_MINER_BURN_START_MS_TESTNET = 1796490000000  # 2026-12-05 17:00:00 UTC
+    # A refund is paid over this many days: a day pays at most this share of it
+    STANDARD_MINER_REFUND_PAYOUT_DAYS = 7
+    # Under the burn rules a miner may burn the theta itself, from its EVM wallet (vali_objects/contract/miner_burn.py),
+    # instead of depositing it for the mothership to burn, and send at most this many burn transactions with its opening
+    STANDARD_MINER_MAX_BURN_TXS = 5
+    # An opening that carries the miner's own burns stays valid this long after it is signed, and across a restart of
+    # the REST server, and a refused one may be sent again, so it can be signed with the burn, before the hotkey is
+    # even registered, and sent while they land: a hotkey opens one account for good, on terms its coldkey signed
+    STANDARD_MINER_BURN_OPEN_TTL_MS = 60 * 60 * 1000
+    # The miners' own burns are read from nodes that keep old state (substrate websocket, EVM JSON-RPC): a pruning node
+    # drops a block's events within minutes (256 blocks by default), and a burn may be sent with an opening an hour
+    # later, or again after a refusal
+    STANDARD_MINER_BURN_READ_ENDPOINTS = {
+        False: ("wss://archive.chain.opentensor.ai:443", "https://archive.chain.opentensor.ai"),
+        True: ("wss://test.chain.opentensor.ai:443", "https://test.chain.opentensor.ai"),
+    }
+    # An opening burn settles from its own signed transaction, on the finalized block only, and is never given up while
+    # it can still be mined; one still unsettled this long after it was signed alerts the operator (again every hour)
+    STANDARD_MINER_BURN_ALERT_MS = 30 * 60 * 1000
+    # Another transaction taking a burn's nonce is looked for only this many blocks after it was signed (about 40
+    # minutes): within a pruned node's state (256 blocks by default). The mothership settles every pending burn every
+    # 30 seconds, well inside it
+    STANDARD_MINER_BURN_PROOF_WINDOW_BLOCKS = 200
+    # An opening burn's fee cap, in multiples of the base fee at signing (plus the tip): it is never re-priced, so the
+    # base fee may rise this far before it stops being mined. Only the base fee and the tip are paid
+    STANDARD_MINER_BURN_BASE_FEE_HEADROOM = 10
+    # The RPC timeout of an account opening: above its lock waits, signing and burn wait
+    # (ValidatorContractManager.OPENING_LOCK_WAIT_S + OPENING_CHAIN_WRITE_WAIT_S + BURN_WAIT_S), so the miner gets the
+    # opening's own answer
+    STANDARD_MINER_OPENING_RPC_TIMEOUT_S = 180.0
+    # Refunds pay nothing while the emissions ledger's newest chunk ended longer ago than this (what is owed waits)
+    STANDARD_MINER_REFUND_LEDGER_MAX_AGE_MS = 36 * 60 * 60 * 1000
+
+    @staticmethod
+    def standard_miner_burn_start_ms(is_testnet: bool = False) -> int | None:
+        """This network's STANDARD_MINER_BURN_START_MS; None while it is off."""
+        if is_testnet:
+            return ValiConfig.STANDARD_MINER_BURN_START_MS_TESTNET
+        return ValiConfig.STANDARD_MINER_BURN_START_MS
 
     @staticmethod
     def grow_payout_multiplier(auto_promotion_multiple: int | None = None) -> float:
@@ -845,6 +894,9 @@ class ValiConfig:
     STANDARD_INDEX_OTHER_IDS = {"EWYUSDC"}
     STANDARD_COMMODITY_OTHER_IDS = {"SILVERUSDC", "PLATINUMUSDC"}
 
+    # Risk weight of a position by trade pair id: the share of its value counted in the account's risk score
+    RISK_WEIGHTS_FILE = os.path.join(base_directory, "vali_objects", "utils", "risk_parameters", "risk_weights.json")
+
     # Per-pair positional leverage, as a multiple of balance.
     STANDARD_POSITIONAL_LEVERAGE_BY_TIER = {
         1: {
@@ -962,7 +1014,26 @@ class ValiConfig:
     SLASH_BURN_PROPORTION = 1.0  # Share of slashed theta that is burned
 
     # Entity Miner Collateral
-    ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity
+    ENTITY_REGISTRATION_FEE = 1000  # Theta required to register an entity (the entity_miner role)
+    PERMISSIONLESS_ENTITY_MINER_REGISTRATION_FEE = 1000  # Theta required to add the permissionless_entity_miner role
+    # Profit share a permissionless entity miner sets at registration, from PEM_MIN_TAKE to PEM_MAX_TAKE inclusive.
+    # A trader who named it as referral keeps 1 - pem_take of its gross weekly payout, at most its miner_share
+    PEM_MIN_TAKE = 0.20
+    PEM_MAX_TAKE = 1.0
+    # Share of a standard account's gross weekly payout paid to the permissionless entity miners that relayed its orders
+    # (the terminal share), split by the profit each relay's orders realized that week; a referral PEM is paid its
+    # pem_take less this, whoever relays. A part no relay earns is paid to no one (it goes to the other miners)
+    PEM_TERMINAL_SHARE = 0.01
+    # Freshness window for a trader-signed order relayed by a permissionless entity miner (docs/pem_envelope.md):
+    # its timestamp_ms may be at most this far behind or ahead of the validator's clock
+    PEM_ENVELOPE_MAX_AGE_MS = 60_000
+    PEM_ENVELOPE_MAX_FUTURE_MS = 5_000
+    # Orders a sender may relay per minute, counted before the envelope is verified, so a flood of envelopes
+    # costs it rate limit rather than signature checks and entity-server lookups. The same as the per-sender order
+    # limit an entity miner's subaccounts share (ORDER_SENDER_RATE_LIMIT_PER_MINUTE)
+    PEM_RELAY_RATE_LIMIT_PER_MINUTE = 1200
+    # Most days one GET /entity/<pem>/splits?by=day read returns
+    PEM_DAILY_SPLITS_MAX_DAYS = 31
     MAX_SUBACCOUNT_ACCOUNT_SIZE = 100_000  # Maximum account size in USD for entity subaccounts
     # Largest pro account size in USD. There is no network default: the entity picks the size when it
     # promotes onto the pro track (POST /entity/subaccount/promote), and the network enforces only that

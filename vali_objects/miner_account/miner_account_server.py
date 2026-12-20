@@ -312,9 +312,21 @@ class MinerAccountServer(RPCServerBase):
         """Attach or replace the record of the account a standard miner opened."""
         self._manager.set_standard_account(hotkey, record)
 
-    def close_standard_account(self, hotkey: str, closed_at_ms: int) -> bool:
+    def close_standard_account(self, hotkey: str, closed_at_ms: int, reason: Optional[str] = None) -> bool:
         """Close a standard miner's account; returns whether the record held is closed."""
-        return self._manager.close_standard_account(hotkey, closed_at_ms)
+        return self._manager.close_standard_account(hotkey, closed_at_ms, reason)
+
+    def set_standard_refund(self, hotkey: str, refund_usd: float) -> bool:
+        """Record what a closed account that burned its collateral is refunded; returns whether it is decided."""
+        return self._manager.set_standard_refund(hotkey, refund_usd)
+
+    def set_standard_refund_done(self, hotkey: str, done_ms: int) -> bool:
+        """Mark a refund fully paid; returns whether the record held has it marked."""
+        return self._manager.set_standard_refund_done(hotkey, done_ms)
+
+    def is_mothership(self) -> bool:
+        """Whether this validator is the mothership, the one that records standard account closes and refunds."""
+        return bool(self._manager.is_mothership)
 
     def reopen_standard_account(self, hotkey: str, reopened_at_ms: int) -> bool:
         """Undo the close of a standard miner's account; returns whether the record held is open."""
@@ -369,6 +381,10 @@ class MinerAccountServer(RPCServerBase):
     def set_speed_bump(self, hotkey: str, on: bool, source: str) -> tuple:
         """Turn a miner's or subaccount's speed bump on or off, on the mothership; returns (done, message, record)."""
         return self._manager.set_speed_bump(hotkey, on, source)
+
+    def set_display_name(self, hotkey: str, display_name) -> tuple:
+        """Set or clear an account's display name, on the mothership; returns (done, message)."""
+        return self._manager.set_display_name(hotkey, display_name)
 
     def get_speed_bumped_hotkeys(self) -> list:
         """The accounts whose speed bump is on."""

@@ -19,6 +19,7 @@ from template.protocol import SendSignal
 from vali_objects.vali_config import TradePair, ValiConfig
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_dataclasses.order_signal import Signal
+from vali_objects.enums.order_error_code_enum import OrderErrorCode
 from shared_objects.log import logger
 
 REPO_VERSION = 'unknown'
@@ -292,7 +293,9 @@ class PropNetOrderPlacer:
         Send order to mothership (await response) and other validators (fire-and-forget).
         Only retries on network connection failures or transient errors from mothership.
 
-        Returns: {success: bool, order_json: str, error_message: str}
+        Returns: {success: bool, order_json: str, error_message: str, retryable: bool}. retryable is True when the
+        mothership could not be reached or kept asking for a retry: the order may or may not be live, unlike a
+        rejection.
         """
         if self.running_unit_tests:
             return self._send_order_test_mode(synapse)
@@ -319,7 +322,8 @@ class PropNetOrderPlacer:
 
                     # Mothership rejected -- check should_retry
                     if not response.should_retry:
-                        return {"success": False, "order_json": "", "error_message": response.error_message}
+                        return {"success": False, "order_json": "", "error_message": response.error_message,
+                                "retryable": False, "error_code": getattr(response, "error_code", "") or ""}
 
                     # should_retry=True but failed -- transient issue, retry with delay
                     logger.warning(f"Mothership retryable error (attempt {attempt + 1}): {response.error_message}")
@@ -331,7 +335,8 @@ class PropNetOrderPlacer:
                     if attempt < self.MAX_NETWORK_RETRIES - 1:
                         await asyncio.sleep(self.NETWORK_RETRY_DELAY_SECONDS)
 
-            return {"success": False, "order_json": "", "error_message": CONNECTION_ERROR_MSG}
+            return {"success": False, "order_json": "", "error_message": CONNECTION_ERROR_MSG, "retryable": True,
+                    "error_code": OrderErrorCode.UNCONFIRMED.value}
         finally:
             await dendrite.aclose_session()
 
@@ -389,7 +394,8 @@ class PropNetOrderPlacer:
 
         return result
 
-    def process_a_signal_for_rest(self, order_uuid: str, signal: Signal, subaccount_id: Optional[int] = None) -> dict:
+    def process_a_signal_for_rest(self, order_uuid: str, signal: Signal, subaccount_id: Optional[int] = None,
+                                  origin_payload: Optional[str] = None, origin_signature: Optional[str] = None) -> dict:
         """
         Process signal from REST API endpoint and send to validators.
 
@@ -401,6 +407,9 @@ class PropNetOrderPlacer:
             order_uuid: UUID for this order
             signal: Validated Signal object with trade_pair, order_type, leverage, etc.
             subaccount_id: Optional subaccount ID for entity miners
+            origin_payload: For a permissionless entity miner, the payload its trader signed, forwarded unchanged
+                (docs/pem_envelope.md). The validator takes the signal from it, so the synapse's signal is left empty
+            origin_signature: The trader's signature over origin_payload
 
         Returns:
             Dictionary with structure:
@@ -424,7 +433,8 @@ class PropNetOrderPlacer:
                     "order_json": None,
                     "error_message": error_msg,
                     "processing_time": time.time() - start_time,
-                    "message": f"Order failed on Vanta Network: {error_msg}"
+                    "message": f"Order failed on Vanta Network: {error_msg}",
+                    "error_code": OrderErrorCode.REJECTED.value
                 }
 
             mothership_axon, other_axons = self._get_mothership_and_other_axons()
@@ -436,7 +446,10 @@ class PropNetOrderPlacer:
                     "order_json": None,
                     "error_message": CONNECTION_ERROR_MSG,
                     "processing_time": time.time() - start_time,
-                    "message": CONNECTION_ERROR_MSG
+                    "message": CONNECTION_ERROR_MSG,
+                    "retryable": True,
+                    # Not sent: no mothership to send to
+                    "error_code": OrderErrorCode.UNAVAILABLE.value
                 }
 
             # Thread-safe UUID check
@@ -451,7 +464,8 @@ class PropNetOrderPlacer:
                         "order_json": None,
                         "error_message": "Duplicate order UUID",
                         "processing_time": time.time() - start_time,
-                        "message": "Order failed: duplicate order uuid"
+                        "message": "Order failed: duplicate order uuid",
+                        "error_code": OrderErrorCode.DUPLICATE.value
                     }
                 self.used_miner_uuids.add(order_uuid)
 
@@ -459,10 +473,12 @@ class PropNetOrderPlacer:
             signal_data = signal.model_dump(mode='json', exclude_none=True)
 
             send_signal_request = SendSignal(
-                signal=signal_data,
+                signal=signal_data if origin_payload is None else {},
                 miner_order_uuid=order_uuid,
                 repo_version=REPO_VERSION,
                 subaccount_id=subaccount_id,
+                origin_payload=origin_payload,
+                origin_signature=origin_signature,
                 successfully_processed=False,
                 error_message="",
                 should_retry=True,
@@ -482,7 +498,8 @@ class PropNetOrderPlacer:
             else:
                 if subaccount_id is not None and "eliminated" in (result["error_message"] or "").lower():
                     self._mark_subaccount_eliminated(subaccount_id)
-                self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, result["error_message"])
+                self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, result["error_message"],
+                                                       unconfirmed=bool(result.get("retryable")))
                 message = f"Order failed on Vanta Network: {result['error_message']}"
 
             return {
@@ -491,7 +508,9 @@ class PropNetOrderPlacer:
                 "order_json": result["order_json"] or None,
                 "error_message": result["error_message"],
                 "processing_time": processing_time,
-                "message": message
+                "message": message,
+                "retryable": bool(result.get("retryable")),
+                "error_code": result.get("error_code") or ""
             }
 
         except Exception as e:
@@ -502,7 +521,7 @@ class PropNetOrderPlacer:
             if self.config.write_failed_signal_logs:
                 try:
                     signal_data = signal.model_dump(mode='json')
-                    self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, str(e))
+                    self.write_signal_to_failure_directory(signal_data, fake_signal_file_path, str(e), unconfirmed=True)
                 except Exception:
                     pass
 
@@ -512,7 +531,9 @@ class PropNetOrderPlacer:
                 "order_json": None,
                 "error_message": str(e),
                 "processing_time": time.time() - start_time,
-                "message": f"Internal error: {str(e)}"
+                "message": f"Internal error: {str(e)}",
+                "retryable": True,
+                "error_code": OrderErrorCode.UNCONFIRMED.value
             }
 
     def _query_validators_sync(self, axons, send_signal_request):
@@ -546,13 +567,18 @@ class PropNetOrderPlacer:
         self.write_signal_to_directory(MinerConfig.get_miner_processed_signals_dir(), signal_file_path, data_to_write,
                                        True)
 
-    def write_signal_to_failure_directory(self, signal_data, signal_file_path: str, error_message: str):
-        """Writes failed signal with error information"""
+    def write_signal_to_failure_directory(self, signal_data, signal_file_path: str, error_message: str,
+                                          unconfirmed: bool = False):
+        """Writes failed signal with error information. unconfirmed marks a send whose outcome is unknown (the
+        mothership was unreachable or kept asking for a retry, or sending failed): the order may be live, so
+        /api/order-status reports it as unconfirmed rather than failed."""
         new_data = {
             'original_signal': signal_data,
             'error_message': error_message,
             'failure_timestamp': datetime.now().isoformat(),
         }
+        if unconfirmed:
+            new_data['unconfirmed'] = True
 
         # Move signal file to the failed directory
         self.write_signal_to_directory(MinerConfig.get_miner_failed_signals_dir(), signal_file_path, signal_data, False)

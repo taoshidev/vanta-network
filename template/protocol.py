@@ -51,6 +51,12 @@ class SendSignal(bt.Synapse):
     order_json: str = Field("", title="New Order JSON set by validator", frozen=False)
     miner_order_uuid: str = Field("", title="Order UUID set by miner", frozen=False, max_length=256)
     subaccount_id: typing.Optional[int] = Field(default=None, title="Subaccount ID for entity miners", frozen=False)
+    # Set by a permissionless entity miner relaying a trader's order (docs/pem_envelope.md). Not in
+    # required_hash_fields: the trader's signature covers the payload, and the dendrite signature the relay
+    origin_payload: typing.Optional[str] = Field(default=None, title="Trader-signed order payload (exact signed string)", frozen=False, max_length=8192)
+    origin_signature: typing.Optional[str] = Field(default=None, title="Trader hotkey's sr25519 signature over origin_payload, hex", frozen=False, max_length=256)
+    # Set by the validator on a refusal: a stable machine-readable reason alongside error_message (vali_objects/enums/order_error_code_enum.py OrderErrorCode)
+    error_code: str = Field("", title="Refusal code set by validator", frozen=False, max_length=64)
     computed_body_hash: str = Field("", title="Computed Body Hash", frozen=False)
 
     @staticmethod
@@ -103,6 +109,15 @@ class SubaccountRegistration(bt.Synapse):
     error_message: str = Field("", title="Error Message", frozen=False, max_length=4096)
     computed_body_hash: str = Field("", title="Computed Body Hash", frozen=False)
 SubaccountRegistration.required_hash_fields = ["subaccount_data"]
+
+class EntityRegistration(bt.Synapse):
+    # The mothership's record of an entity's registration: entity_hotkey, registered_at_ms, roles, pem_take,
+    # pem_registered_at_ms, fee_waived_roles
+    entity_data: typing.Dict = Field(default_factory=dict, title="Entity Registration Data", frozen=False, max_length=4096)
+    successfully_processed: bool = Field(False, title="Successfully Processed", frozen=False)
+    error_message: str = Field("", title="Error Message", frozen=False, max_length=4096)
+    computed_body_hash: str = Field("", title="Computed Body Hash", frozen=False)
+EntityRegistration.required_hash_fields = ["entity_data"]
 
 class EntityEndpointUpdate(bt.Synapse):
     endpoint_data: typing.Dict = Field(default_factory=dict, title="Entity Endpoint Update Data", frozen=False, max_length=4096)

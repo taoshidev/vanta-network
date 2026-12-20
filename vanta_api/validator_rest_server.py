@@ -2,9 +2,10 @@ import hashlib
 import math
 import re
 import secrets
+import threading
 from string import hexdigits
 
-from typing import Optional
+from typing import Dict, Optional
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from flask import jsonify, request, Response, send_file, make_response
@@ -21,6 +22,7 @@ from entity_management.entity_client import EntityClient
 from time_util.time_util import MS_IN_24_HOURS, TimeUtil
 from entity_management.entity_utils import create_subaccount_dashboard
 from entity_management.entity_utils import is_synthetic_hotkey, parse_synthetic_hotkey, pro_account_size_error, subaccount_creation_error
+from vali_objects.miner_account.display_name import normalize_display_name
 from shared_objects.rpc.common_data_client import CommonDataClient
 from shared_objects.rpc.metagraph_client import MetagraphClient
 from shared_objects.rpc.rpc_server_base import RPCServerBase
@@ -28,6 +30,7 @@ from shared_objects.subtensor_ops.subtensor_ops_client import SubtensorOpsClient
 from shared_objects.locks.position_lock_client import PositionLockClient
 from vali_objects.challenge_period.challengeperiod_client import ChallengePeriodClient
 from vali_objects.contract.contract_client import ContractClient
+from vali_objects.contract.miner_burn import normalize_tx_hash
 from vali_objects.miner_account.standard_miner import highest_quoted_collateral_pct, is_valid_confirmed_collateral_pct
 from vali_objects.data_export.core_outputs_client import CoreOutputsClient
 from vali_objects.enums.miner_bucket_enum import EXISTING_RULES_BUCKETS, MinerBucket
@@ -68,18 +71,42 @@ from vali_objects.miner_account.miner_account_manager import MinerAccountManager
 from vali_objects.utils.vali_bkp_utils import CustomEncoder
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode, TradePairCategory, TradePair
+from vanta_cli.src.config import VANTA_CLI_VERSION
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.vali_dataclasses.ledger.debt.debt_ledger_client import DebtLedgerClient
 from vali_objects.vali_dataclasses.ledger.perf.perf_ledger_client import PerfLedgerClient
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.order_source_enum import OrderSource
 from vali_objects.enums.drawdown_criteria_enum import DrawdownCriteria
+from vali_objects.enums.entity_role_enum import EntityRole
+from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_dataclasses.fee_event import FeeType
 from vali_objects.vali_dataclasses.order import Order
 from vanta_api.base_rest_server import BaseRestServer
 from vanta_api.nonce_manager import NonceManager
 import logging
 from shared_objects.log import logger
+
+
+def _read_build() -> dict:
+    """The code this process runs, read once as it starts: the git commit and meta/meta.json's subnet_version, so a
+    client can tell which build answered (GET /api/health). None for what cannot be read."""
+    import subprocess
+    build = {"commit": None, "subnet_version": None}
+    try:
+        build["commit"] = subprocess.run(["git", "rev-parse", "HEAD"], cwd=ValiConfig.BASE_DIR, capture_output=True,
+                                         text=True, timeout=5).stdout.strip() or None
+    except Exception:
+        pass
+    try:
+        with open(os.path.join(ValiConfig.BASE_DIR, "meta", "meta.json")) as f:
+            build["subnet_version"] = json.load(f).get("subnet_version")
+    except Exception:
+        pass
+    return build
+
+
+BUILD = _read_build()
 
 
 # current_equity and current_balance are recomputed from the account on every refresh, so they are
@@ -102,11 +129,15 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     service_name = ValiConfig.RPC_REST_SERVER_SERVICE_NAME
     service_port = ValiConfig.RPC_REST_SERVER_PORT
 
+    # Serializes issuing entity API keys (read api_keys.json, add a key, write it back), so concurrent requests for
+    # one entity, from /entity/register and /request-api-key, get the same key rather than each writing its own
+    _entity_api_key_lock = threading.Lock()
+
     def __init__(self, api_keys_file, refresh_interval=15,
                  metrics_interval_minutes=5, running_unit_tests=False,
                  connection_mode:RPCConnectionMode = RPCConnectionMode.RPC,
                  start_server=True, flask_host=None, flask_port=None,
-                 is_mainnet=True, **kwargs):
+                 is_mainnet=True, netuid=None, **kwargs):
         """Initialize the REST server with API key handling and routing.
 
         Uses multiple inheritance pattern:
@@ -137,11 +168,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             start_server: Whether to start servers immediately
             flask_host: Host for Flask HTTP server
             flask_port: Port for Flask HTTP server
+            netuid: The subnet this validator serves. Defaults to 8 on mainnet and 116 otherwise. Coldkey-signed
+                entity requests must name its network: finney for netuid 8, test otherwise
         """
         # Store validator-specific config before initializing base classes
         self.running_unit_tests = running_unit_tests
         self.is_mainnet = is_mainnet
+        self.netuid = netuid if netuid is not None else (8 if is_mainnet else 116)
+        self.network = "finney" if self.netuid == 8 else "test"
         self.nonce_manager = NonceManager()
+        # Openings bound to the miner's own burns: valid longer and across a restart, since replaying one is harmless
+        # hotkey -> the newest signed timestamp of an opening bound to burns seen for it: an older one is refused, so a
+        # trader's newer opening replaces one it abandoned (in memory: a restart forgets it)
+        self._burn_open_newest: Dict[str, int] = {}
+        self._burn_open_newest_lock = threading.Lock()
+        self.burn_open_nonce_manager = NonceManager(ttl_ms=ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS,
+                                                    refuse_signed_before_start=False)
         self.market_order_client = MarketOrderClient()
         self.data_path = ValiConfig.BASE_DIR
 
@@ -360,6 +402,9 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/asset-selection/update/", methods=["POST"])(self.update_asset_selection)
         self.app.route("/account/open", methods=["POST"])(self.open_account)
         self.app.route("/account/quote/<hotkey>", methods=["GET"])(self.quote_account_opening)
+        self.app.route("/account/status/<hotkey>", methods=["GET"])(self.account_status)
+        self.app.route("/account/close", methods=["POST"])(self.close_account)
+        self.app.route("/profile", methods=["POST"])(self.update_profile)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
 
         # Account management endpoints
@@ -372,6 +417,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/admin/settled-segment/<hotkey>", methods=["GET"])(self.get_settled_segments)
         self.app.route("/admin/settled-segment/<hotkey>", methods=["POST"])(self.correct_settled_segment)
         self.app.route("/admin/eliminate/<hotkey>", methods=["POST"])(self.eliminate_hotkey)
+        self.app.route("/admin/entity-whitelist", methods=["GET"])(self.get_entity_whitelist)
+        self.app.route("/admin/entity-whitelist", methods=["POST"])(self.set_entity_whitelist_entry)
+        self.app.route("/admin/entity-whitelist/<hotkey>", methods=["DELETE"])(self.remove_entity_whitelist_entry)
+        self.app.route("/admin/entity-blacklist", methods=["GET"])(self.get_pem_blacklist)
+        self.app.route("/admin/entity-blacklist", methods=["POST"])(self.set_pem_blacklisted)
+        self.app.route("/admin/entity-blacklist/<hotkey>", methods=["DELETE"])(self.remove_pem_blacklisted)
         self.app.route("/admin/reset/<hotkey>", methods=["POST"])(self.reset_hotkey)
         self.app.route("/admin/force-deposit/<hotkey>", methods=["POST"])(self.force_deposit)
         self.app.route("/admin/refresh-account-size/<hotkey>", methods=["POST"])(self.refresh_account_size)
@@ -394,6 +445,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/entity/create-subaccount", methods=["POST"])(self.create_subaccount)
         self.app.route("/entity/create-hl-subaccount", methods=["POST"])(self.create_subaccount)
         self.app.route("/entity/<entity_hotkey>", methods=["GET"])(self.get_entity)
+        self.app.route("/entity/<entity_hotkey>/traders", methods=["GET"])(self.get_pem_traders)
+        self.app.route("/entity/<entity_hotkey>/splits", methods=["GET"])(self.get_pem_splits)
         self.app.route("/entities", methods=["GET"])(self.get_all_entities)
         self.app.route("/entity/subaccount/eliminate", methods=["POST"])(self.eliminate_subaccount)
         self.app.route("/entity/subaccount/leverage-tier", methods=["POST"])(self.update_subaccount_leverage_tier)
@@ -402,6 +455,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/v2/entity/subaccount/<synthetic_hotkey>", methods=["GET"])(self.v2_get_subaccount_dashboard)
         self.app.route("/entity/subaccount/payout", methods=["POST"])(self.calculate_subaccount_payout)
         self.app.route("/entity/set-endpoint", methods=["POST"])(self.set_entity_endpoint)
+        self.app.route("/entity/close", methods=["POST"])(self.close_permissionless_entity_miner)
         self.app.route("/entity/endpoint", methods=["GET"])(self.get_entity_endpoint)
 
         # Public HL trader lookup (no auth required)
@@ -444,12 +498,16 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
         1. An API key (Authorization). An admin key (ValiConfig.ADMIN_API_TIER) reads every hotkey, live.
            Below that, a key whose alias is a registered entity hotkey reads only that entity and its
-           subaccounts, live, whatever its tier. Any other key reads every hotkey at its tier, as
+           subaccounts, live, whatever its tier (and, for a permissionless entity miner, its traders: below). Any other key reads every hotkey at its tier, as
            before: tier_required to be let in, tier 100 for the live view.
         2. A signature: Vanta-Hotkey (the signer's ss58), Vanta-Timestamp (ms) and Vanta-Signature
            (hex), the signer's sr25519 signature over "{METHOD}|{path}|{timestamp}", within
            ValiConfig.HOTKEY_READ_SIGNATURE_WINDOW_MS of now. The signer must be the hotkey itself or the
            entity whose subaccount it is. A signed read is live.
+
+        A permissionless entity miner (its key or its signature) also reads its traders: a hotkey (not a subaccount)
+        that named it as its referral at opening, or has an order it relayed among its positions, live or archived.
+        Checked only when nothing else lets the caller in; an error in the check refuses.
 
         Returns (error_response, live_access): error_response is None when the read is allowed, else the
         (body, status) to return; live_access says whether the caller gets live data rather than its key
@@ -458,6 +516,24 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         """
         entity_owner, _ = parse_synthetic_hotkey(hotkey)
         owners = {hotkey, entity_owner} - {None}
+
+        def is_pem_of_trader(candidate):
+            # The candidate holds the PEM role and the hotkey is its trader: its referral, or the relay of an order
+            if entity_owner is not None:
+                return False
+            try:
+                if not self._entity_client or not self._entity_client.is_permissionless_entity_miner(candidate):
+                    return False
+                record = self._miner_account_client.get_standard_account(hotkey)
+                if record is not None and record.referral_hotkey == candidate:
+                    return True
+                for archived in (False, True):
+                    positions = self._position_client.get_positions_for_one_hotkey(hotkey, archived_positions=archived)
+                    if any(order.relay_hotkey == candidate for position in positions for order in position.orders):
+                        return True
+            except Exception as e:
+                logger.error(f"Error checking whether {candidate} is the PEM of {hotkey}: {e}")
+            return False
 
         key_error = None
         api_key = self._get_api_key_safe()
@@ -486,7 +562,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     logger.error(f"Error looking up entity for API key alias {alias}: {e}")
                     return (jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE), False
             if is_entity_key:
-                if alias in owners:
+                if alias in owners or is_pem_of_trader(alias):
                     return None, True
                 key_error = (jsonify({'error': 'This API key may only read its own entity and subaccounts'}),
                              HTTPStatus.FORBIDDEN)
@@ -522,7 +598,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                     is_valid = False
                 if not is_valid:
                     signature_error = 'Invalid signature'
-                elif signer not in owners:
+                elif signer not in owners and not is_pem_of_trader(signer):
                     return key_error or (jsonify({'error': 'The signer may only read its own data'}),
                                          HTTPStatus.FORBIDDEN), False
                 else:
@@ -537,13 +613,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         {
             "status": "healthy",
             "service": "ValidatorRestServer",
-            "timestamp_ms": 1234567890123
+            "timestamp_ms": 1234567890123,
+            "commit": "<the git commit this process started on>",
+            "subnet_version": "8.18.0",
+            "started_ms": 1234567000000
         }
+
+        started_ms is when this server started: a request signed before it is refused (sign it again), except an
+        opening bound to the miner's own burns.
         """
         return jsonify({
             'status': 'healthy',
             'service': 'ValidatorRestServer',
-            'timestamp_ms': TimeUtil.now_in_millis()
+            'timestamp_ms': TimeUtil.now_in_millis(),
+            'commit': BUILD["commit"],
+            'subnet_version': BUILD["subnet_version"],
+            'started_ms': getattr(getattr(self, 'nonce_manager', None), 'started_ms', None),
         }), 200
 
     def rpc_health_endpoint(self):
@@ -947,12 +1032,19 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         (e.g. CHALLENGE -> MAINCOMP -> ELIMINATED), each with a
         start_time_ms. If the miner is eliminated, the elimination reason is
         attached to that entry.
+
+        Pass ?account=true to also get "standard_account": whether this
+        validator holds a standard account record for the hotkey and, if so,
+        when it opened and when and why it closed. It is added to the 404 as
+        well, so a hotkey with no account record can be told from one whose
+        account exists without a stage. Without it the answer is unchanged.
         """
         access_error, _ = self._authorize_hotkey_read(minerid)
         if access_error is not None:
             return access_error
 
         full_history = request.args.get('history', 'false').lower() == 'true'
+        include_account = request.args.get('account', 'false').lower() == 'true'
 
         try:
             if full_history:
@@ -963,8 +1055,22 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             logger.error(f"Error retrieving challenge period data for {minerid}: {e}")
             return jsonify({'error': 'Internal server error retrieving challenge period data'}), 500
 
+        account = None
+        if include_account:
+            # Read after the stage: an opening writes the record before the stage, so an opening landing between the
+            # two reads is not answered as a stage without an account
+            try:
+                account = self._standard_account_existence(self._miner_account_client.get_standard_account(minerid))
+            except Exception as e:
+                # Never answered as "no account": a client would take it for a hotkey that never opened one
+                logger.error(f"Error retrieving the account record for {minerid}: {e}")
+                return jsonify({'error': 'Internal server error retrieving the account record'}), 500
+
         if data is None:
-            return jsonify({'error': f'Miner ID {minerid} not found'}), 404
+            not_found = {'error': f'Miner ID {minerid} not found'}
+            if include_account:
+                not_found['standard_account'] = account
+            return jsonify(not_found), 404
 
         entries = data if full_history else [data]
         for entry in entries:
@@ -983,7 +1089,25 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             'timestamp': TimeUtil.now_in_millis(),
         }
         response['history' if full_history else 'challenge_period'] = data
+        if include_account:
+            response['standard_account'] = account
         return jsonify(response)
+
+    @staticmethod
+    def _standard_account_existence(record) -> dict:
+        """Whether a standard account record exists, when it opened, and when and why it closed (None while open).
+        Nothing else: the challenge-period route is open to every key tier, and the size, collateral and refund are
+        read through /miner/<hotkey>."""
+        if record is None:
+            return {'exists': False}
+        if not isinstance(record, StandardMinerAccount):
+            raise TypeError(f"Expected a StandardMinerAccount or None, not {type(record).__name__}")
+        return {
+            'exists': True,
+            'opened_at_ms': record.opened_at_ms,
+            'closed_at_ms': record.closed_at_ms if record.is_closed else None,
+            'closed_reason': record.closed_reason if record.is_closed else None,
+        }
 
     def get_eliminations(self):
         api_key = self._get_api_key_safe()
@@ -1293,10 +1417,17 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if len(extrinsic) % 2 != 0 or not all(c in hexdigits for c in extrinsic):
                 return jsonify({'error': 'extrinsic must be even-length hex'}), 400
 
-            # Process the deposit using raw data
-            result = self.contract_manager.process_deposit_request(
-                extrinsic_hex=extrinsic
-            )
+            # Process the deposit using raw data. A failed call (a timeout included) leaves the deposit's outcome
+            # unknown: the contract server may still be processing it, and it may land
+            try:
+                result = self.contract_manager.process_deposit_request(
+                    extrinsic_hex=extrinsic
+                )
+            except Exception as e:
+                logger.error(f"Collateral deposit call failed, outcome unknown: {e}")
+                return jsonify({'error': 'The deposit was not confirmed and may still land. Check your collateral '
+                                         'balance (vanta collateral list) before sending it again.',
+                                'outcome_unknown': True}), 503
 
             # Return response
             return jsonify(result)
@@ -1573,6 +1704,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         Example:
         curl "http://localhost:48888/account/quote/5GhDr...?leverage_tier=3"
 
+        for_burn=true (a terminal or permissionless entity miner sizing the miner's own burn; vanta-cli never sends it):
+        the quote goes on when the deposit balance cannot be read, and is given for a hotkey not in the metagraph yet
+        (registered: false), with the launch discount of coldkey=<ss58>, the coldkey that will own it.
+
         A missing or invalid leverage_tier is a 400. A validator other than the mothership, or a service that did not
         answer, is a 503.
         """
@@ -1581,14 +1716,43 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         leverage_tier = request.args.get("leverage_tier", type=int)
         if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
             return jsonify({'error': f'leverage_tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}'}), 400
+        for_burn = request.args.get("for_burn", "").lower() in ("1", "true")
+        coldkey = request.args.get("coldkey") or None
         try:
-            quote = self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier)
+            quote = (self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier, True, coldkey)
+                     if for_burn else self.contract_manager.quote_standard_miner_opening(hotkey, leverage_tier))
         except Exception as e:
             logger.error(f"Opening quote for {hotkey} could not be computed: {e}")
             return jsonify({'error': 'A validator service did not answer; try again shortly'}), 503
         if "error" in quote:
             return jsonify(quote), 503
         return jsonify(quote)
+
+    def account_status(self, hotkey):
+        """
+        Where this hotkey's standard account stands, as "status" (StandardAccountStatus): none, pending (an opening or
+        a withdrawal is being processed, or the opening on deposited collateral is being confirmed: code), refused (the
+        last opening naming the miner's own burns was refused and none opened: code, retry, message, refused_ms, the
+        theta its burns last counted and the burns named), opened (drawdown_tier, needs_completion), closed or
+        eliminated (reason; a hotkey eliminated with a refused opening on record carries that refusal and
+        burn_lost: true, as an eliminated hotkey never opens). Read only and public, from the mothership, like the
+        quote: no account details beyond the drawdown tier.
+
+        Example:
+        curl "http://localhost:48888/account/status/5GhDr..."
+
+        A validator other than the mothership, or a service that did not answer, is a 503.
+        """
+        if not self.contract_manager:
+            return jsonify({'error': 'Collateral operations not available'}), 503
+        try:
+            status = self.contract_manager.standard_miner_account_status(hotkey)
+        except Exception as e:
+            logger.error(f"Account status of {hotkey} could not be read: {e}")
+            return jsonify({'error': 'A validator service did not answer; try again shortly'}), 503
+        if "error" in status:
+            return jsonify(status), 503
+        return jsonify(status)
 
     def asset_selection(self):
         """Process asset selection request."""
@@ -1615,7 +1779,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             required_fields = ['asset_selection', 'miner_coldkey', 'miner_hotkey', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
             if not isinstance(data['asset_selection'], str):
                 return jsonify({'error': 'asset_selection must be a string'}), 400
 
@@ -1698,7 +1862,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     def open_account(self):
         """
         Open the trading account of a miner registered after the standard miner cutoff block, by the mothership, on all
-        markets, locking collateral at today's theta price. The miner deposits collateral first.
+        markets, at today's theta price. The miner deposits collateral first; from the burn start it may instead burn
+        the theta itself on this hotkey and subnet, with its coldkey (SubtensorModule.add_stake_burn or burn_alpha,
+        sent as burn_extrinsics with burn_blocks) or from an EVM wallet through the staking precompile (sent as
+        burn_tx_hashes).
 
         Example:
         curl -X POST http://localhost:48888/account/open \\
@@ -1723,12 +1890,26 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         drawdown tiers' start the size follows the collateral and no account_size is taken. From the start an opening
         needs all three, and leverage_tier must be ValiConfig.STANDARD_MINER_LEVERAGE_TIER (3, Boost II), and an
         opening while the launch promotion runs takes its discount, once per miner_coldkey;
-        whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher. The signature
-        is the coldkey's over the sorted JSON of an action, "account_open", which is not sent, and leverage_tier,
-        miner_coldkey, miner_hotkey, nonce, timestamp and whichever of the three the request carries; a request
-        carrying none of the three may be signed without the action (vanta-cli before 3.4.0). nonce and timestamp are
-        single use within the NonceManager window, so every request is freshly signed. Sending the request again for
-        an opened account finishes an opening that did not finish and returns the account, whatever terms it carries.
+        whenever confirmed_collateral_pct is sent, the opening is refused if the percentage is now higher.
+        burn_collateral and netuid, when sent, are the miner's consent to an opening that burns its deposited
+        collateral and the subnet the request is for (an opening under the burn rules from a deposit needs both:
+        burn_collateral true and the validator's netuid). burn_extrinsics (substrate extrinsic hashes) and
+        burn_tx_hashes (EVM transaction hashes), at most ValiConfig.STANDARD_MINER_MAX_BURN_TXS in all, with netuid,
+        are the burns of a miner that burned the theta itself instead: the account opens on what they burned on
+        miner_hotkey and this subnet, read from the chain once final (vali_objects/contract/miner_burn.py), with
+        nothing deposited; a burn that does not open an account now stays the hotkey's and can be sent again.
+        burn_blocks, not signed, maps each of burn_extrinsics to the block it landed in, so the opening can be signed
+        with the burn before it is submitted. An opening carrying burns stays valid
+        ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS (an hour) after its timestamp and across a restart of this server. referral_hotkey, when sent, is the permissionless entity miner that
+        referred the miner, recorded on the account for good. The signature is the coldkey's over the sorted JSON of an
+        action,
+        "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
+        whichever of the optional fields the request carries; a request carrying none of them may be signed without
+        the action (vanta-cli before 3.4.0). nonce and timestamp are single use within the NonceManager window, so
+        every request is freshly signed; an opening bound to burns (burn_extrinsics or burn_tx_hashes) is valid an hour
+        and across a restart, its nonce is used only once it opens or is refused for good (the 400 says "retry"), and
+        one signed before the newest received for its hotkey is refused. Sending the request again for an opened
+        account finishes an opening that did not finish and returns the account, whatever terms it carries.
         A rejection is a 400 with the reason; a validator service that did not answer the opening itself is a 503.
         """
         if not self.contract_manager:
@@ -1780,7 +1961,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             try:
                 keypair = Keypair(ss58_address=data['miner_coldkey'])
                 Keypair(ss58_address=data['miner_hotkey'])
-                signature = bytes.fromhex(data['signature'])
+                signature = bytes.fromhex(str(data['signature']).removeprefix('0x'))
                 timestamp = int(data['timestamp'])
             except Exception:
                 return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, '
@@ -1794,9 +1975,52 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "timestamp": data['timestamp'],
                 **chosen_terms,
             }
-            # The signature covers the action, account_open, too; a request without the chosen terms (vanta-cli
+            if 'burn_collateral' in data:
+                # The miner's consent to an opening that burns its collateral, signed with the rest
+                if not isinstance(data['burn_collateral'], bool):
+                    return jsonify({'error': 'burn_collateral must be true or false'}), 400
+                signed_fields["burn_collateral"] = data['burn_collateral']
+            if 'netuid' in data:
+                # The subnet the request is for, signed with the rest: an opening that burns needs it
+                if not isinstance(data['netuid'], int) or isinstance(data['netuid'], bool):
+                    return jsonify({'error': 'netuid must be an integer'}), 400
+                signed_fields["netuid"] = data['netuid']
+            if 'referral_hotkey' in data:
+                # The permissionless entity miner the miner names as its referral, signed with the rest so no one
+                # else can attach one to the account
+                try:
+                    Keypair(ss58_address=data['referral_hotkey'])
+                except Exception:
+                    return jsonify({'error': 'referral_hotkey must be an SS58 address'}), 400
+                signed_fields["referral_hotkey"] = data['referral_hotkey']
+            # The burns the miner made itself, which its account opens on, signed with the rest: EVM transactions
+            # (burn_tx_hashes) and substrate extrinsics (burn_extrinsics, by extrinsic hash, so the opening can be
+            # signed before the burn is submitted)
+            for field in ('burn_tx_hashes', 'burn_extrinsics'):
+                if field in data:
+                    burns = data[field]
+                    if (not isinstance(burns, list) or not burns
+                            or len(burns) > ValiConfig.STANDARD_MINER_MAX_BURN_TXS
+                            or any(normalize_tx_hash(burn) is None for burn in burns)):
+                        return jsonify({'error': f'{field} must be a list of 1 to '
+                                                 f'{ValiConfig.STANDARD_MINER_MAX_BURN_TXS} hashes '
+                                                 f'(0x and 64 hex digits)'}), 400
+                    signed_fields[field] = burns
+            # Where each burn extrinsic landed. Not signed: it only says where to look, and the extrinsic found there
+            # must be the signed one
+            if 'burn_blocks' in data:
+                blocks = data['burn_blocks']
+                if (not isinstance(blocks, dict) or 'burn_extrinsics' not in data
+                        or any(normalize_tx_hash(key) is None or normalize_tx_hash(value) is None
+                               for key, value in blocks.items())):
+                    return jsonify({'error': 'burn_blocks must map each of burn_extrinsics to the hash of the block it '
+                                             'landed in (0x and 64 hex digits)'}), 400
+            # The signature covers the action, account_open, too; a request with none of the optional fields (vanta-cli
             # before 3.4.0) may be signed without it
-            messages = [{**signed_fields, "action": "account_open"}] + ([] if chosen_terms else [signed_fields])
+            optional_sent = bool(chosen_terms) or any(
+                field in data for field in ("burn_collateral", "netuid", "referral_hotkey", "burn_tx_hashes",
+                                            "burn_extrinsics"))
+            messages = [{**signed_fields, "action": "account_open"}] + ([] if optional_sent else [signed_fields])
             is_valid = False
             for message in messages:
                 try:
@@ -1813,26 +2037,280 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
 
             nonce_key = f"{data['miner_coldkey']}::{data['miner_hotkey']}"
-            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+            # An opening bound to the miner's own burns stays valid for STANDARD_MINER_BURN_OPEN_TTL_MS and across a
+            # restart, and one refused may be sent again as it is (a hotkey opens one account for good, on terms its
+            # coldkey signed, so a replay changes nothing); any other, 5 minutes and once
+            bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
+            nonces = self.burn_open_nonce_manager if bound_to_burns else self.nonce_manager
+            nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
                 nonce=str(data['nonce']),
                 timestamp=timestamp
             )
             if not nonce_ok:
                 return jsonify({'error': f'{nonce_error}'}), 401
+            # Only a request whose timestamp and nonce passed counts as the hotkey's newest opening
+            if bound_to_burns and not self._newest_burn_open(data['miner_hotkey'], timestamp):
+                return jsonify({'error': 'A newer opening was signed for this hotkey; send that one'}), 401
         except Exception as e:
             logger.error(f"Error validating account opening request: {e}")
             return jsonify({'error': 'Internal server error processing account opening'}), 500
 
         try:
-            opened, message, account = self.contract_manager.open_standard_miner_account(data['miner_hotkey'], leverage_tier,
-                                                                                         coldkey=data['miner_coldkey'],
-                                                                                         **chosen_terms)
+            opened, message, account = self.contract_manager.open_standard_miner_account(
+                data['miner_hotkey'], leverage_tier, coldkey=data['miner_coldkey'],
+                burn_consent=data.get('burn_collateral') is True, netuid=data.get('netuid'),
+                referral_hotkey=data.get('referral_hotkey'), **chosen_terms,
+                **{field: data[field] for field in ('burn_tx_hashes', 'burn_extrinsics', 'burn_blocks')
+                   if field in data})
         except Exception as e:
             logger.error(f"Account opening for {data['miner_hotkey']} could not be processed: {e}")
+            opened, message = False, None
+        retry = message is None or (isinstance(account, dict) and account.get('retry') is True)
+        if not opened and bound_to_burns and retry:
+            # Refused before anything was taken (the burns are only read), by what may pass later: the same request may
+            # be sent again, for example once its burns are final or its hotkey is in the metagraph
+            nonces.release(nonce_key, str(data['nonce']))
+        if message is None:
             return jsonify({'successfully_processed': False,
                             'error_message': 'A validator service did not answer; try again shortly'}), 503
         if not opened:
+            reply = {'successfully_processed': False, 'error_message': message}
+            if bound_to_burns:
+                reply['retry'] = retry
+                if isinstance(account, dict):
+                    reply.update({field: account[field] for field in ('code', 'shortfall_theta', 'retry_after_s')
+                                  if field in account})
+            return jsonify(reply), 400
+        return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
+
+    def _newest_burn_open(self, hotkey: str, timestamp: int) -> bool:
+        """Whether an opening bound to burns signed at timestamp is the hotkey's newest seen, recording it if so."""
+        now_ms = TimeUtil.now_in_millis()
+        with self._burn_open_newest_lock:
+            if self._burn_open_newest.get(hotkey, timestamp) > timestamp:
+                return False
+            self._burn_open_newest[hotkey] = timestamp
+            if len(self._burn_open_newest) > 10_000:
+                self._burn_open_newest = {key: at for key, at in self._burn_open_newest.items()
+                                          if now_ms - at < ValiConfig.STANDARD_MINER_BURN_OPEN_TTL_MS}
+        return True
+
+    def update_profile(self):
+        """
+        Set or clear the display name an account shows on the dashboard, any kind of account: a regular miner, a
+        standard account (a permissionless entity miner's trader included), an entity or permissionless entity miner
+        hotkey, or an entity subaccount. Processed by the mothership; the other validators take it from its checkpoint.
+
+        Example:
+        curl -X POST http://localhost:48888/profile \\
+          -H "Content-Type: application/json" \\
+          -d '{
+            "miner_coldkey": "5FxY...",
+            "miner_hotkey": "5GhDr...",
+            "display_name": "Alpha Desk",
+            "network": "finney",
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature, hex without 0x>"
+          }'
+
+        miner_hotkey is the account's hotkey; for a subaccount its synthetic hotkey (<entity_hotkey>_<subaccount_id>),
+        signed by the entity's coldkey. Otherwise miner_coldkey must own miner_hotkey on chain. display_name is 1 to
+        DISPLAY_NAME_MAX_LENGTH printable characters (stored NFKC normalized without surrounding whitespace) and not
+        held by another account in any case, or null to clear it. network must be this validator's. The signature is
+        the coldkey's over the sorted JSON of an action, "set_display_name", which is not sent, and display_name,
+        miner_coldkey, miner_hotkey, network, nonce and timestamp, as sent; nonce and timestamp are single use within
+        the NonceManager window.
+        """
+        try:
+            if not request.is_json:
+                return jsonify({'error': 'Content-Type must be application/json'}), 400
+
+            data = request.get_json(silent=True)
+            if not data or not isinstance(data, dict):
+                return jsonify({'error': 'Invalid JSON body'}), 400
+
+            vanta_cli_error = self.check_vanta_cli_version(data.get('version') or '0.0.0')
+            if vanta_cli_error:
+                return jsonify({'error': vanta_cli_error}), 400
+
+            required_fields = ['miner_coldkey', 'miner_hotkey', 'display_name', 'network', 'nonce', 'timestamp',
+                               'signature']
+            for field in required_fields:
+                if field not in data:
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
+
+            # network binds the signed request to one network
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
+
+            display_name = None
+            if data['display_name'] is not None:
+                display_name, name_error = normalize_display_name(data['display_name'])
+                if name_error:
+                    return jsonify({'error': name_error}), 400
+
+            hotkey = data['miner_hotkey']
+            try:
+                keypair = Keypair(ss58_address=data['miner_coldkey'])
+                if not isinstance(hotkey, str):
+                    raise ValueError("miner_hotkey must be a string")
+                # A subaccount is signed for by its entity's coldkey
+                owner_hotkey = parse_synthetic_hotkey(hotkey)[0] if is_synthetic_hotkey(hotkey) else hotkey
+                Keypair(ss58_address=owner_hotkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'miner_coldkey must be an SS58 address, miner_hotkey an SS58 address or a '
+                                         'subaccount hotkey, signature a hex string and timestamp an integer'}), 400
+
+            message = json.dumps({
+                "action": "set_display_name",
+                "display_name": data['display_name'],
+                "miner_coldkey": data['miner_coldkey'],
+                "miner_hotkey": hotkey,
+                "network": data['network'],
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp'],
+            }, sort_keys=True).encode('utf-8')
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
+            if not is_valid:
+                return jsonify({'error': 'Invalid signature. Profile update request unauthorized'}), 401
+
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{data['miner_coldkey']}::{hotkey}::set_display_name",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
+
+            if owner_hotkey != hotkey:
+                if not self._entity_client:
+                    return jsonify({'error': 'Entity management not available'}), 503
+                if self._entity_client.get_subaccount_info_for_synthetic(hotkey) is None:
+                    return jsonify({'error': f'Subaccount {hotkey} not found'}), 404
+            if not self._verify_coldkey_owns_hotkey(data['miner_coldkey'], owner_hotkey):
+                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+        except Exception as e:
+            logger.error(f"Error validating profile update request: {e}")
+            return jsonify({'error': 'Internal server error processing profile update'}), 500
+
+        try:
+            done, result = self._miner_account_client.set_display_name(hotkey, display_name)
+        except Exception as e:
+            logger.error(f"Profile update for {hotkey} could not be processed: {e}")
+            return jsonify({'successfully_processed': False,
+                            'error_message': 'A validator service did not answer; try again shortly'}), 503
+        if not done:
+            return jsonify({'successfully_processed': False, 'error_message': result}), 400
+        return jsonify({'successfully_processed': True, 'success_message': result, 'display_name': display_name})
+
+    def close_account(self):
+        """
+        Close the account of a standard miner that burned its collateral at opening, for good: every position closed,
+        no slash, and the refund decided (its opening cost in dollars when its net PnL since funded exceeds it, paid
+        over ValiConfig.STANDARD_MINER_REFUND_PAYOUT_DAYS days; else nothing). Processed by the mothership. An account
+        that keeps its collateral in the contract closes by withdrawing into it instead.
+
+        Example:
+        curl -X POST http://localhost:48888/account/close \\
+          -H "Content-Type: application/json" \\
+          -d '{
+            "miner_coldkey": "5FxY...",
+            "miner_hotkey": "5GhDr...",
+            "netuid": 8,
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature, hex without 0x>",
+            "version": "3.2.0"
+          }'
+
+        The signature is the coldkey's over the sorted JSON of close_account (true), miner_coldkey, miner_hotkey, netuid
+        (the subnet: 8 on mainnet, 116 on testnet), nonce and timestamp; nonce and timestamp are single use within the
+        NonceManager window. Every position must be closed first. A rejection is a 400 with the reason; a validator
+        service that did not answer is a 503.
+        """
+        if not self.contract_manager:
+            return jsonify({'error': 'Collateral operations not available'}), 503
+
+        try:
+            if not request.is_json:
+                return jsonify({'error': 'Content-Type must be application/json'}), 400
+
+            data = request.get_json(silent=True)
+            if not data or not isinstance(data, dict):
+                return jsonify({'error': 'Invalid JSON body'}), 400
+
+            vanta_cli_error = self.check_vanta_cli_version(data.get('version') or data.get('ptncli_version') or '0.0.0')
+            if vanta_cli_error:
+                return jsonify({'error': vanta_cli_error}), 400
+
+            required_fields = ['miner_coldkey', 'miner_hotkey', 'netuid', 'nonce', 'timestamp', 'signature']
+            missing_fields = [field for field in required_fields if field not in data]
+            if missing_fields:
+                return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)}'}), 400
+
+            try:
+                keypair = Keypair(ss58_address=data['miner_coldkey'])
+                Keypair(ss58_address=data['miner_hotkey'])
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+                if isinstance(data['netuid'], bool) or not isinstance(data['netuid'], int):
+                    raise ValueError("netuid")
+            except Exception:
+                return jsonify({'error': 'miner_coldkey and miner_hotkey must be SS58 addresses, signature a hex '
+                                         'string, timestamp and netuid integers'}), 400
+
+            # close_account and the subnet are part of what is signed, so no other request's signature, and no request
+            # signed for another network, closes an account
+            signed = json.dumps({
+                "close_account": True,
+                "miner_coldkey": data['miner_coldkey'],
+                "miner_hotkey": data['miner_hotkey'],
+                "netuid": data['netuid'],
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
+            }, sort_keys=True).encode('utf-8')
+            try:
+                is_valid = keypair.verify(signed, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
+            if not is_valid:
+                return jsonify({'error': 'Invalid signature. Account close request unauthorized'}), 401
+
+            # The cheap checks before the chain is asked who owns the hotkey
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{data['miner_coldkey']}::{data['miner_hotkey']}",
+                nonce=str(data['nonce']),
+                timestamp=timestamp
+            )
+            if not nonce_ok:
+                return jsonify({'error': f'{nonce_error}'}), 401
+            record = self._miner_account_client.get_standard_account(data['miner_hotkey'])
+            if record is None or not record.burns_collateral:
+                return jsonify({'successfully_processed': False,
+                                'error_message': 'This hotkey has no account that closes this way (an account that '
+                                                 'keeps its collateral closes by withdrawing into it)'}), 400
+
+            if not self._verify_coldkey_owns_hotkey(data['miner_coldkey'], data['miner_hotkey']):
+                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+        except Exception as e:
+            logger.error(f"Error validating account close request: {e}")
+            return jsonify({'error': 'Internal server error processing account close'}), 500
+
+        try:
+            closed, message, account = self.contract_manager.close_standard_miner_account(data['miner_hotkey'],
+                                                                                          data['netuid'])
+        except Exception as e:
+            logger.error(f"Account close for {data['miner_hotkey']} could not be processed: {e}")
+            return jsonify({'successfully_processed': False,
+                            'error_message': 'A validator service did not answer; try again shortly'}), 503
+        if not closed:
             return jsonify({'successfully_processed': False, 'error_message': message}), 400
         return jsonify({'successfully_processed': True, 'success_message': message, 'account': account})
 
@@ -2817,7 +3295,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
     def register_entity(self):
         """
-        Register a new entity.
+        Register a new entity, or add a role to a registered entity. Each role costs its own
+        registration fee, slashed from the entity's collateral.
 
         Example:
         curl -X POST http://localhost:48888/entity/register \\
@@ -2827,8 +3306,24 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "entity_coldkey": "5FxY...",
             "nonce": "<random>",
             "timestamp": 1700000000000,
-            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
+            "role": "permissionless_entity_miner",
+            "pem_take": 0.2,
+            "network": "finney",
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when sent}, sort_keys=True)>"
           }'
+
+        role is an EntityRole value and is required. pem_take, the profit
+        share of a permissionless entity miner (ValiConfig.PEM_MIN_TAKE to PEM_MAX_TAKE inclusive), is required
+        for that role and refused for entity_miner. The signature is the coldkey's over the sorted JSON of
+        the action (entity_register, signed but not sent), entity_coldkey, entity_hotkey, role, network, nonce,
+        timestamp, and pem_take when the request carries it. network (finney or test) must be this validator's.
+        nonce and timestamp are single use within the NonceManager window.
+
+        A success carries the entity's tier 200 API key as api_key, the one POST /request-api-key returns (the
+        same key on every call). If the key could not be issued, api_key is null, api_key_error says so, and the
+        registration still stands.
         """
         # Check if entity client is available
         if not self._entity_client:
@@ -2854,15 +3349,33 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
+
+            # network binds the signed request to one network, so a body signed for testnet can't register on mainnet
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
+            role = data['role']
+            pem_take = data.get('pem_take')
 
-            # Verify signature over the action, the keys, a nonce and a timestamp
+            if not EntityRole.is_valid(role):
+                return jsonify({'error': f'role must be one of {[r.value for r in EntityRole]}'}), 400
+            if role == EntityRole.PERMISSIONLESS_ENTITY_MINER.value:
+                if pem_take is None:
+                    return jsonify({'error': f'pem_take is required for the {role} role'}), 400
+                if (isinstance(pem_take, bool) or not isinstance(pem_take, (int, float)) or not math.isfinite(pem_take)
+                        or not ValiConfig.PEM_MIN_TAKE <= pem_take <= ValiConfig.PEM_MAX_TAKE):
+                    return jsonify({'error': f'pem_take must be a number from {ValiConfig.PEM_MIN_TAKE} to '
+                                             f'{ValiConfig.PEM_MAX_TAKE}'}), 400
+            elif pem_take is not None:
+                return jsonify({'error': f'pem_take only applies to the {EntityRole.PERMISSIONLESS_ENTITY_MINER.value} role'}), 400
+
+            # Verify signature over the action, the keys, the role, a nonce and a timestamp, and pem_take when sent
             try:
                 keypair = Keypair(ss58_address=entity_coldkey)
                 Keypair(ss58_address=entity_hotkey)
@@ -2871,13 +3384,18 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             except Exception:
                 return jsonify({'error': 'entity_coldkey and entity_hotkey must be SS58 addresses, '
                                          'signature a hex string and timestamp an integer'}), 400
-            message = json.dumps({
+            signed_fields = {
                 "action": "entity_register",
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "role": role,
+                "network": data['network'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
-            }, sort_keys=True).encode('utf-8')
+            }
+            if 'pem_take' in data:
+                signed_fields['pem_take'] = pem_take
+            message = json.dumps(signed_fields, sort_keys=True).encode('utf-8')
             try:
                 is_valid = keypair.verify(message, signature)
             except ValueError:  # a signature of the wrong length
@@ -2900,17 +3418,45 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
 
             # Register entity via RPC
             success, message = self._entity_client.register_entity(
-                entity_hotkey=entity_hotkey
+                entity_hotkey=entity_hotkey,
+                role=role,
+                pem_take=pem_take
             )
 
-            if success:
-                return jsonify({
-                    'status': 'success',
-                    'message': message,
-                    'entity_hotkey': entity_hotkey
-                }), 200
-            else:
+            if not success:
                 return jsonify({'error': message}), 400
+
+            # The entity's API key (as /request-api-key issues it), so the caller needs no second request. The role
+            # is registered and its fee slashed by now, so a failure here still answers success, with no key
+            response = {
+                'status': 'success',
+                'message': message,
+                'entity_hotkey': entity_hotkey,
+                'role': role,
+                'api_key': None
+            }
+            try:
+                with self._entity_api_key_lock:
+                    api_key = next((k for k, v in self.api_key_to_alias.items() if v == entity_hotkey), None)
+                    if api_key is None:
+                        try:
+                            existing_data = json.loads(ValiBkpUtils.get_file(self.api_keys_file))
+                        except (FileNotFoundError, json.JSONDecodeError):
+                            existing_data = {}
+                        # Written by a request in the last refresh interval, not yet in api_key_to_alias
+                        api_key = existing_data.get(entity_hotkey, {}).get('key')
+                        if api_key is None:
+                            api_key = secrets.token_urlsafe(32)
+                            existing_data[entity_hotkey] = {
+                                "key": api_key,
+                                "tier": ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER
+                            }
+                            ValiBkpUtils.write_file(self.api_keys_file, existing_data)
+                response['api_key'] = api_key
+            except Exception as e:
+                logger.error(f"Entity {entity_hotkey} registered, but issuing its API key failed: {e}")
+                response['api_key_error'] = 'The API key could not be issued. Request it with POST /request-api-key'
+            return jsonify(response), 200
 
         except Exception as e:
             logger.error(f"Error registering entity: {e}")
@@ -2928,9 +3474,10 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
           -d '{
             "entity_coldkey": "5FxY...",
             "entity_hotkey": "5GhDr...",
+            "network": "finney",
             "nonce": "<random>",
             "timestamp": 1700000000000,
-            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'request_api_key', entity_coldkey, entity_hotkey, nonce, timestamp}, sort_keys=True)>"
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'request_api_key', entity_coldkey, entity_hotkey, network, nonce, timestamp}, sort_keys=True)>"
           }'
         """
         if not self._entity_client:
@@ -2945,10 +3492,14 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': 'Invalid JSON body'}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'network', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
+
+            # network binds the signed request to one network
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -2966,6 +3517,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 "action": "request_api_key",
                 "entity_coldkey": entity_coldkey,
                 "entity_hotkey": entity_hotkey,
+                "network": data['network'],
                 "nonce": data['nonce'],
                 "timestamp": data['timestamp']
             }, sort_keys=True).encode('utf-8')
@@ -2994,27 +3546,32 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if entity_data is None:
                 return jsonify({'error': f'Entity {entity_hotkey} is not registered'}), 404
 
-            # Idempotent: return existing key if already issued for this entity
-            existing_key = next(
-                (k for k, v in self.api_key_to_alias.items() if v == entity_hotkey),
-                None
-            )
-            if existing_key:
-                return jsonify({'api_key': existing_key}), 200
+            # Idempotent: return existing key if already issued for this entity. Under the lock, and checking the
+            # file as well as api_key_to_alias (refreshed every few seconds), so concurrent requests get one key
+            with self._entity_api_key_lock:
+                existing_key = next(
+                    (k for k, v in self.api_key_to_alias.items() if v == entity_hotkey),
+                    None
+                )
+                if existing_key:
+                    return jsonify({'api_key': existing_key}), 200
 
-            # Generate new API key and persist to api_keys.json
-            new_api_key = secrets.token_urlsafe(32)
+                try:
+                    existing_data = json.loads(ValiBkpUtils.get_file(self.api_keys_file))
+                except (FileNotFoundError, json.JSONDecodeError):
+                    existing_data = {}
 
-            try:
-                existing_data = json.loads(ValiBkpUtils.get_file(self.api_keys_file))
-            except (FileNotFoundError, json.JSONDecodeError):
-                existing_data = {}
+                existing_key = existing_data.get(entity_hotkey, {}).get('key')
+                if existing_key:
+                    return jsonify({'api_key': existing_key}), 200
 
-            existing_data[entity_hotkey] = {
-                "key": new_api_key,
-                "tier": ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER
-            }
-            ValiBkpUtils.write_file(self.api_keys_file, existing_data)
+                # Generate new API key and persist to api_keys.json
+                new_api_key = secrets.token_urlsafe(32)
+                existing_data[entity_hotkey] = {
+                    "key": new_api_key,
+                    "tier": ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER
+                }
+                ValiBkpUtils.write_file(self.api_keys_file, existing_data)
 
             return jsonify({'api_key': new_api_key}), 200
 
@@ -3105,7 +3662,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             missing_fields = [field for field in required_fields if field not in data]
             if missing_fields:
                 return jsonify({'error': f'Missing required fields: {", ".join(missing_fields)} '
-                                         f'(signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                                         f'(update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']
@@ -3306,6 +3863,103 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error retrieving entity {entity_hotkey}: {e}")
             return jsonify({'error': 'Internal server error retrieving entity'}), 500
+
+    def get_pem_traders(self, entity_hotkey):
+        """
+        GET /entity/<entity_hotkey>/traders - The standard accounts that named this permissionless entity miner as
+        their referral at opening, closed ones included, newest first. Read as /entity/<entity_hotkey>.
+
+        Example:
+        curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:48888/entity/5GhDr.../traders
+        """
+        try:
+            access_error, _ = self._authorize_hotkey_read(entity_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+            if access_error is not None:
+                return access_error
+            if not self._entity_client:
+                return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE
+            if not self._entity_client.is_permissionless_entity_miner(entity_hotkey):
+                return jsonify({'error': f'{entity_hotkey} is not a permissionless entity miner'}), HTTPStatus.NOT_FOUND
+            traders = []
+            for hotkey, record in self._miner_account_client.get_standard_accounts().items():
+                if record.referral_hotkey != entity_hotkey:
+                    continue
+                bucket = self._challenge_period_client.get_miner_bucket(hotkey)
+                traders.append({
+                    'hotkey': hotkey,
+                    'opened_at_ms': record.opened_at_ms,
+                    'account_size': record.account_size,
+                    'bucket': bucket.value if bucket is not None else None,
+                    'closed_at_ms': record.closed_at_ms if record.is_closed else None,
+                    'closed_reason': record.closed_reason if record.is_closed else None,
+                })
+            traders.sort(key=lambda trader: trader['opened_at_ms'], reverse=True)
+            return jsonify({'status': 'success', 'entity_hotkey': entity_hotkey, 'traders': traders}), HTTPStatus.OK
+        except Exception as e:
+            logger.error(f"Error retrieving the traders of {entity_hotkey}: {e}")
+            return jsonify({'error': 'Internal server error retrieving traders'}), HTTPStatus.INTERNAL_SERVER_ERROR
+
+    def get_pem_splits(self, entity_hotkey):
+        """
+        GET /entity/<entity_hotkey>/splits?from_week=<ms>&to_week=<ms> - This permissionless entity miner's referral
+        and terminal shares by week (week start in ms, Monday 00:00 UTC; both bounds optional and inclusive) and
+        trader, as the latest weight setting computed them. Read as /entity/<entity_hotkey>.
+
+        GET /entity/<entity_hotkey>/splits?by=day&from_day=<ms>&to_day=<ms> - What it received each UTC day against
+        those shares, and the traders and weeks each day paid. from_day is required, to_day defaults to
+        from_day + PEM_DAILY_SPLITS_MAX_DAYS - 1 days; both are day starts (00:00 UTC), inclusive, at most
+        PEM_DAILY_SPLITS_MAX_DAYS days.
+
+        Example:
+        curl -H "Authorization: Bearer YOUR_API_KEY" http://localhost:48888/entity/5GhDr.../splits?from_week=1764547200000
+        """
+        try:
+            by = request.args.get('by', 'week')
+            if by not in ('week', 'day'):
+                return jsonify({'error': "by must be 'week' or 'day'"}), HTTPStatus.BAD_REQUEST
+            by_day = by == 'day'
+            names, unit = (('from_day', 'to_day'), 'day') if by_day else (('from_week', 'to_week'), 'week')
+            other = ('from_week', 'to_week') if by_day else ('from_day', 'to_day')
+            if any(name in request.args for name in other):
+                return jsonify({'error': f"by={by} takes {names[0]} and {names[1]}"}), HTTPStatus.BAD_REQUEST
+            bounds = {}
+            for name in names:
+                raw = request.args.get(name)
+                if raw is None:
+                    bounds[name] = None
+                    continue
+                try:
+                    bounds[name] = int(raw)
+                except ValueError:
+                    return jsonify({'error': f'{name} must be a {unit} start in ms'}), HTTPStatus.BAD_REQUEST
+            if by_day:
+                day_ms = 24 * 60 * 60 * 1000
+                max_days = ValiConfig.PEM_DAILY_SPLITS_MAX_DAYS
+                from_day, to_day = bounds['from_day'], bounds['to_day']
+                if from_day is None:
+                    return jsonify({'error': 'from_day is required with by=day'}), HTTPStatus.BAD_REQUEST
+                if to_day is None:
+                    to_day = from_day + (max_days - 1) * day_ms
+                if from_day % day_ms or to_day % day_ms:
+                    return jsonify({'error': 'from_day and to_day must be day starts (00:00 UTC) in ms'}), \
+                        HTTPStatus.BAD_REQUEST
+                if not 0 <= to_day - from_day <= (max_days - 1) * day_ms:
+                    return jsonify({'error': f'to_day must be from from_day to {max_days} days on'}), \
+                        HTTPStatus.BAD_REQUEST
+                bounds = {'from_day': from_day, 'to_day': to_day}
+            access_error, _ = self._authorize_hotkey_read(entity_hotkey, ValiConfig.SUBACCOUNT_SUBSCRIPTION_TIER)
+            if access_error is not None:
+                return access_error
+            if not self._entity_client:
+                return jsonify({'error': 'Entity management not available'}), HTTPStatus.SERVICE_UNAVAILABLE
+            if not self._entity_client.is_permissionless_entity_miner(entity_hotkey):
+                return jsonify({'error': f'{entity_hotkey} is not a permissionless entity miner'}), HTTPStatus.NOT_FOUND
+            splits = self._weight_calculator_client.get_pem_splits(entity_hotkey, bounds[names[0]], bounds[names[1]],
+                                                                   by_day=by_day)
+            return jsonify({'status': 'success', 'entity_hotkey': entity_hotkey, **splits}), HTTPStatus.OK
+        except Exception as e:
+            logger.error(f"Error retrieving the shares of {entity_hotkey}: {e}")
+            return jsonify({'error': 'Internal server error retrieving shares'}), HTTPStatus.INTERNAL_SERVER_ERROR
 
     def get_all_entities(self):
         """
@@ -3707,6 +4361,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         elimination = self._elimination_client.get_elimination(hotkey)
         if elimination and elimination.get('reason') == EliminationReason.ACCOUNT_CLOSED.value:
             return f'The account of {hotkey} was closed by its miner ({elimination["reason"]}) and cannot be reopened'
+        # A refund granted is never paid twice: reopening would let the account close and earn it again
+        record = self._miner_account_client.get_standard_account(hotkey)
+        if isinstance(record, StandardMinerAccount) and record.burns_collateral and record.refund_usd:
+            return (f'The account of {hotkey} was granted a refund of ${record.refund_usd:,.2f} when it ended and '
+                    f'cannot be reopened')
         # A fixed-size account closes only by its miner's withdrawal, row or not
         size_lock = getattr(self._miner_account_client.get_account(hotkey), 'size_lock', None)
         if isinstance(size_lock, AccountSizeLock) and size_lock.is_closed:
@@ -3901,6 +4560,230 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error correcting settled segment for {hotkey}: {e}")
             return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+
+    def get_entity_whitelist(self):
+        """
+        List the entity whitelist: hotkeys that register the listed roles without the registration fee.
+        Kept by the mothership only. Requires tier 500 access.
+
+        Example:
+        curl "http://localhost:48888/admin/entity-whitelist" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity whitelist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            return jsonify({'status': 'success', 'whitelist': self._entity_client.get_entity_whitelist()}), 200
+        except Exception as e:
+            logger.error(f"Error reading entity whitelist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+
+    def set_entity_whitelist_entry(self):
+        """
+        Add a hotkey to the entity whitelist, or replace its entry. Entity registration then waives the
+        registration fee, and the collateral it would need, for each role listed. Removing or changing an
+        entry does not affect roles already registered. Mothership only. Requires tier 500 access.
+
+        JSON body:
+          hotkey: the entity hotkey (SS58)
+          roles: list of EntityRole values, e.g. ["permissionless_entity_miner"]
+          note: optional, at most 256 characters (who the affiliate is, why)
+
+        Example:
+        curl -X POST "http://localhost:48888/admin/entity-whitelist" \\
+          -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" \\
+          -d '{"hotkey": "5GhDr...", "roles": ["permissionless_entity_miner"], "note": "Acme Exchange"}'
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity whitelist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or 'hotkey' not in data or 'roles' not in data:
+            return jsonify({'error': 'Body must be a JSON object with hotkey and roles'}), 400
+        try:
+            success, message = self._entity_client.set_entity_whitelist_entry(data['hotkey'], data['roles'], data.get('note'))
+        except Exception as e:
+            logger.error(f"Error updating entity whitelist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if not success:
+            return jsonify({'error': message}), 400
+        return jsonify({'status': 'success', 'message': message}), 200
+
+    def remove_entity_whitelist_entry(self, hotkey: str):
+        """
+        Remove a hotkey from the entity whitelist. Roles it already registered are kept. Mothership only.
+        Requires tier 500 access.
+
+        Example:
+        curl -X DELETE "http://localhost:48888/admin/entity-whitelist/<hotkey>" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity whitelist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            success, message = self._entity_client.remove_entity_whitelist_entry(hotkey)
+        except Exception as e:
+            logger.error(f"Error updating entity whitelist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if not success:
+            return jsonify({'error': message}), 404 if 'not on the entity whitelist' in message else 400
+        return jsonify({'status': 'success', 'message': message}), 200
+
+    def get_pem_blacklist(self):
+        """
+        List the blacklisted permissionless entity miners. Requires tier 500 access.
+
+        Example:
+        curl "http://localhost:48888/admin/entity-blacklist" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity blacklist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            return jsonify({'status': 'success', 'blacklist': self._entity_client.get_pem_blacklist()}), 200
+        except Exception as e:
+            logger.error(f"Error reading entity blacklist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+
+    def set_pem_blacklisted(self):
+        """
+        Blacklist a permissionless entity miner: validators refuse the orders it relays, traders cannot name it as their
+        referral, and its referral and terminal shares stay with its traders until the blacklist is lifted. Mothership
+        only; broadcast to the other validators. Requires tier 500 access.
+
+        JSON body:
+          hotkey: the permissionless entity miner's hotkey (SS58)
+
+        Example:
+        curl -X POST "http://localhost:48888/admin/entity-blacklist" \\
+          -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" -d '{"hotkey": "5GhDr..."}'
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity blacklist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict) or not isinstance(data.get('hotkey'), str):
+            return jsonify({'error': 'Body must be a JSON object with hotkey'}), 400
+        try:
+            success, message = self._entity_client.set_pem_blacklisted(data['hotkey'], True)
+        except Exception as e:
+            logger.error(f"Error updating entity blacklist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if not success:
+            return jsonify({'error': message}), 400
+        return jsonify({'status': 'success', 'message': message}), 200
+
+    def remove_pem_blacklisted(self, hotkey: str):
+        """
+        Lift a permissionless entity miner's blacklist: it relays orders and is paid its shares again, including those
+        of the weeks it was blacklisted. Mothership only; broadcast to the other validators. Requires tier 500 access.
+
+        Example:
+        curl -X DELETE "http://localhost:48888/admin/entity-blacklist/<hotkey>" -H "Authorization: Bearer YOUR_API_KEY"
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if not self.can_access_tier(api_key, 500):
+            return jsonify({'error': 'Entity blacklist endpoint requires tier 500 access'}), 403
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            success, message = self._entity_client.set_pem_blacklisted(hotkey, False)
+        except Exception as e:
+            logger.error(f"Error updating entity blacklist: {e}")
+            return jsonify({'error': f'Internal server error: {str(e)}'}), 500
+        if not success:
+            return jsonify({'error': message}), 404 if 'not blacklisted' in message else 400
+        return jsonify({'status': 'success', 'message': message}), 200
+
+    def close_permissionless_entity_miner(self):
+        """
+        Close a permissionless entity miner at its own request, for good: validators refuse the orders it relays,
+        traders cannot name it as their referral, and its referral and terminal shares stay with its traders. If it holds
+        no other role its entity slot is freed. Processed by the mothership and broadcast to the other validators.
+
+        Example:
+        curl -X POST http://localhost:48888/entity/close \\
+          -H "Content-Type: application/json" \\
+          -d '{
+            "entity_coldkey": "5FxY...",
+            "entity_hotkey": "5GhDr...",
+            "network": "finney",
+            "nonce": "a-single-use-string",
+            "timestamp": 1700000000000,
+            "signature": "<the coldkey signature over the sorted JSON of close_pem (true), entity_coldkey, entity_hotkey, network, nonce and timestamp, hex without 0x>"
+          }'
+
+        close_pem is signed but not sent, so the signature verifies on no other endpoint.
+        """
+        if not self._entity_client:
+            return jsonify({'error': 'Entity management not available'}), 503
+        try:
+            data = request.get_json(silent=True)
+            if not isinstance(data, dict):
+                return jsonify({'error': 'Invalid JSON body'}), 400
+            for field in ('entity_coldkey', 'entity_hotkey', 'network', 'nonce', 'timestamp', 'signature'):
+                if field not in data:
+                    return jsonify({'error': f'Missing required field: {field}'}), 400
+            if data['network'] != self.network:
+                return jsonify({'error': f"This request is for network {data['network']}; this validator serves {self.network}"}), 400
+            entity_coldkey, entity_hotkey = data['entity_coldkey'], data['entity_hotkey']
+            try:
+                keypair = Keypair(ss58_address=entity_coldkey)
+                signature = bytes.fromhex(data['signature'])
+                timestamp = int(data['timestamp'])
+            except Exception:
+                return jsonify({'error': 'entity_coldkey must be an SS58 address, signature a hex string and '
+                                         'timestamp an integer'}), 400
+            message = json.dumps({
+                "close_pem": True,
+                "entity_coldkey": entity_coldkey,
+                "entity_hotkey": entity_hotkey,
+                "network": data['network'],
+                "nonce": data['nonce'],
+                "timestamp": data['timestamp']
+            }, sort_keys=True).encode('utf-8')
+            try:
+                is_valid = keypair.verify(message, signature)
+            except ValueError:  # a signature of the wrong length
+                is_valid = False
+            if not is_valid:
+                return jsonify({'error': 'Invalid signature. Request unauthorized'}), 401
+            if not self._verify_coldkey_owns_hotkey(entity_coldkey, entity_hotkey):
+                return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
+            nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
+                address=f"{entity_coldkey}::{entity_hotkey}", nonce=str(data['nonce']), timestamp=timestamp)
+            if not nonce_ok:
+                return jsonify({'error': nonce_error}), 401
+            success, result = self._entity_client.close_permissionless_entity_miner(entity_hotkey)
+        except Exception as e:
+            logger.error(f"Error closing permissionless entity miner: {e}")
+            logger.error(traceback.format_exc())
+            return jsonify({'error': 'Internal server error'}), 500
+        if not success:
+            return jsonify({'error': result}), 400
+        return jsonify({'status': 'success', 'message': result}), 200
 
     def eliminate_hotkey(self, hotkey: str):
         """
@@ -4421,6 +5304,12 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 end_time_ms
             )
 
+            # Only the entity's own key or an admin key reads a subaccount's payout
+            if payout_data and not self.can_access_tier(api_key, ValiConfig.ADMIN_API_TIER):
+                payout_entity, _ = parse_synthetic_hotkey(payout_data.get('hotkey') or '')
+                if payout_entity is None or self.api_key_to_alias.get(api_key) != payout_entity:
+                    return jsonify({'error': "This API key can only read its own entity's subaccounts"}), 403
+
             if payout_data:
                 # An entity key reads only its own subaccounts; admin and other keys as before
                 auth_error, _ = self._authorize_hotkey_read(payout_data.get('hotkey') or '', tier_required=200)
@@ -4479,7 +5368,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             required_fields = ['entity_coldkey', 'entity_hotkey', 'endpoint_url', 'nonce', 'timestamp', 'signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field} (signed requests need vanta-cli >= {ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION})'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             entity_coldkey = data['entity_coldkey']
             entity_hotkey = data['entity_hotkey']

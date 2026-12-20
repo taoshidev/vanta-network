@@ -132,7 +132,7 @@ class EntityCollateralClient(RPCClientBase):
         """
         return self._server.get_cached_collateral_rpc(entity_hotkey)
 
-    def offset_collateral_cache(self, entity_hotkey: str, theta: float) -> None:
+    def offset_collateral_cache(self, entity_hotkey: str, theta: float, balance_if_missing: Optional[float] = None) -> None:
         """
         Adjust the cached collateral balance for an entity by a signed amount.
 
@@ -143,8 +143,10 @@ class EntityCollateralClient(RPCClientBase):
         Args:
             entity_hotkey: The entity's hotkey.
             theta: Signed amount in theta. Positive increments; negative decrements.
+            balance_if_missing: The balance to offset from for an entity not in the cache yet;
+                without it a missing entity is left out.
         """
-        return self._server.offset_collateral_cache_rpc(entity_hotkey, theta)
+        return self._server.offset_collateral_cache_rpc(entity_hotkey, theta, balance_if_missing)
 
     def compute_entity_required_collateral(self, entity_hotkey: str) -> float:
         """

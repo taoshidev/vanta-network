@@ -41,7 +41,12 @@ from miner_config import MinerConfig
 from entity_management.entity_utils import pro_account_size_error, subaccount_creation_error
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig
+from vanta_cli.src.config import VANTA_CLI_VERSION
+from vali_objects.enums.order_error_code_enum import OrderErrorCode
 from vanta_api.miner_rest_server import MinerRestServer
+from shared_objects.pem_envelope import EnvelopeError, verify_envelope
+from time_util.time_util import TimeUtil
+from vali_objects.vali_dataclasses.order_signal import Signal
 from shared_objects.log import logger
 
 try:
@@ -418,7 +423,93 @@ class EntityMinerRestServer(MinerRestServer):
         self.app.route("/api/create-hl-subaccount", methods=["POST"])(self.create_subaccount_endpoint)
         self.app.route("/api/update-subaccount-leverage-tier", methods=["POST"])(self.update_subaccount_leverage_tier_endpoint)
         self.app.route("/api/promote", methods=["POST"])(self.promote_endpoint)
-        print("[ENTITY-GW-INIT] 10 endpoints registered (3 inherited + 7 entity-specific)")
+        self.app.route("/api/pem/submit-order", methods=["POST"])(self.pem_submit_order_endpoint)
+        self.app.route("/api/profile", methods=["POST"])(self.update_profile_endpoint)
+        print("[ENTITY-GW-INIT] 12 endpoints registered (3 inherited + 9 entity-specific)")
+
+    def pem_submit_order_endpoint(self):
+        """
+        Relay an order a trader signed to validators, as a permissionless entity miner (docs/pem_envelope.md).
+
+        The envelope is forwarded unchanged in SendSignal.origin_payload / origin_signature, signed by this miner's
+        dendrite. It is checked here first so an order the validators would refuse fails fast: the trader's
+        signature, that the payload names this miner's hotkey as relay_hotkey and this miner's netuid, and the
+        freshness window. The validators repeat every check and also require this hotkey to be registered with
+        the permissionless_entity_miner role.
+
+        Request body (JSON):
+        {
+            "origin_payload": "{\"miner_order_uuid\":\"...\",\"netuid\":8,...}",  // the exact string the trader signed
+            "origin_signature": "3608e544..."                                     // hex sr25519 signature by origin_hotkey
+        }
+
+        Response: as /api/submit-order, plus origin_hotkey and relay_hotkey. 400 for an envelope this miner
+        refuses or the validators reject, 401 without a valid API key, 503 if this miner has no order placer or the
+        order could not be confirmed (retryable: the network was unreachable, or sending failed).
+        """
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+        if self.order_placer is None:
+            return jsonify({'success': False, 'error': 'Order relaying is not available on this miner',
+                            'error_code': OrderErrorCode.UNAVAILABLE.value}), 503
+
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({'success': False, 'error': 'Invalid request: expected a JSON object',
+                            'error_code': OrderErrorCode.INVALID_REQUEST.value}), 400
+        origin_payload = data.get('origin_payload')
+        origin_signature = data.get('origin_signature')
+        try:
+            envelope = verify_envelope(origin_payload, origin_signature)
+        except EnvelopeError as e:
+            return jsonify({'success': False, 'error': f'Invalid order envelope: {e}', 'error_code': OrderErrorCode.INVALID_ENVELOPE.value}), 400
+
+        relay_hotkey = self.order_placer.wallet.hotkey.ss58_address
+        netuid = self.order_placer.config.netuid
+        now_ms = TimeUtil.now_in_millis()
+        if envelope.relay_hotkey != relay_hotkey:
+            error = f"The envelope names relay_hotkey {envelope.relay_hotkey}, not this miner's {relay_hotkey}"
+            error_code = OrderErrorCode.RELAY_MISMATCH.value
+        elif envelope.netuid != netuid:
+            error = f"The envelope is for netuid {envelope.netuid}, not {netuid}"
+            error_code = OrderErrorCode.WRONG_NETUID.value
+        elif not (now_ms - ValiConfig.PEM_ENVELOPE_MAX_AGE_MS <= envelope.timestamp_ms
+                  <= now_ms + ValiConfig.PEM_ENVELOPE_MAX_FUTURE_MS):
+            error = (f"The envelope's timestamp_ms {envelope.timestamp_ms} is outside the "
+                     f"{ValiConfig.PEM_ENVELOPE_MAX_AGE_MS // 1000}s window. The trader must sign the order again")
+            error_code = OrderErrorCode.ENVELOPE_EXPIRED.value
+        else:
+            error, error_code = None, None
+        if error:
+            return jsonify({'success': False, 'error': error, 'error_code': error_code}), 400
+
+        try:
+            signal = Signal.model_validate(envelope.signal)
+        except Exception as e:
+            return jsonify({'success': False, 'error': f'Invalid signal data: {e}', 'error_code': OrderErrorCode.INVALID_SIGNAL.value}), 400
+
+        try:
+            result = self.order_placer.process_a_signal_for_rest(
+                order_uuid=envelope.miner_order_uuid,
+                signal=signal,
+                origin_payload=origin_payload,
+                origin_signature=origin_signature,
+            )
+        except Exception as e:
+            logger.error(f"[PEM] Error relaying order {envelope.miner_order_uuid} for {envelope.origin_hotkey}: {e}")
+            return jsonify({
+                'success': False,
+                'order_uuid': envelope.miner_order_uuid,
+                'error': f'Internal error processing order: {str(e)}'
+            }), 500
+
+        logger.info(f"[PEM] Relayed order {envelope.miner_order_uuid} for {envelope.origin_hotkey}: "
+                    f"success={result.get('success')}")
+        result = {**result, 'origin_hotkey': envelope.origin_hotkey, 'relay_hotkey': relay_hotkey}
+        # 503 when the order could not be confirmed (the network was unreachable, or the miner failed while sending):
+        # it may or may not be live. 400 is a rejection
+        return jsonify(result), 200 if result.get('success') else (503 if result.get('retryable') else 400)
 
     # ==================== HL Address Mapping ====================
 
@@ -1254,7 +1345,7 @@ class EntityMinerRestServer(MinerRestServer):
                 "nonce": nonce,
                 "timestamp": timestamp,
                 "signature": signature,
-                "version": ValiConfig.VANTA_CLI_SIGNED_ENTITY_REQUESTS_VERSION
+                "version": VANTA_CLI_VERSION
             }
             if leverage_tier is not None:
                 payload["leverage_tier"] = leverage_tier
@@ -1453,6 +1544,87 @@ class EntityMinerRestServer(MinerRestServer):
             return jsonify(response_data), 200
         error_message = response_data.get('error', response_data.get('message', 'Unknown error from validator'))
         return jsonify({'status': 'error', 'message': error_message}), resp.status_code
+
+    def update_profile_endpoint(self):
+        """
+        POST /api/profile - Set or clear the display name of this entity's hotkey or one of its subaccounts.
+
+        Request body (JSON):
+        {
+            "display_name": str | null,  // Required; 1 to 32 printable characters, or null to clear it
+            "subaccount_id": int         // Optional; omitted names the entity hotkey itself
+        }
+
+        The gateway signs the request with the entity coldkey and forwards it to the validator's POST /profile,
+        processed by the mothership, which checks that the coldkey owns the entity hotkey and, for a subaccount, that
+        the subaccount exists, and refuses a name another account holds.
+        """
+        import requests as http_requests
+
+        api_key = self._get_api_key_safe()
+        if not self.is_valid_api_key(api_key):
+            return jsonify({'error': 'Unauthorized access'}), 401
+
+        request_data = request.get_json(silent=True)
+        if not isinstance(request_data, dict) or 'display_name' not in request_data:
+            return jsonify({'status': 'error', 'message': 'Missing required field: display_name'}), 400
+        display_name = request_data['display_name']
+        if display_name is not None and not isinstance(display_name, str):
+            return jsonify({'status': 'error', 'message': 'display_name must be a string or null'}), 400
+        subaccount_id = request_data.get('subaccount_id')
+        if subaccount_id is not None and (not isinstance(subaccount_id, int) or isinstance(subaccount_id, bool)
+                                          or subaccount_id < 0):
+            return jsonify({'status': 'error', 'message': 'subaccount_id must be a non-negative integer'}), 400
+
+        if not self._coldkey or not self._hotkey or not self._validator_url:
+            return jsonify({'status': 'error', 'message': 'Wallet not configured'}), 500
+        order_placer = getattr(self, 'order_placer', None)
+        if order_placer is None:
+            return jsonify({'status': 'error', 'message': 'Network not configured'}), 500
+        # The validator's network: it refuses a request signed for the other one
+        network = "finney" if order_placer.config.netuid == 8 else "test"
+
+        entity_hotkey = self._hotkey.ss58_address
+        target = entity_hotkey if subaccount_id is None else f"{entity_hotkey}_{subaccount_id}"
+        try:
+            # The validator rebuilds these fields plus the unsent action to verify; nonce + timestamp make it single use
+            signed_fields = {
+                "display_name": display_name,
+                "miner_coldkey": self._coldkey.ss58_address,
+                "miner_hotkey": target,
+                "network": network,
+                "nonce": secrets.token_urlsafe(),
+                "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
+            }
+            message = json.dumps({**signed_fields, "action": "set_display_name"}, sort_keys=True).encode('utf-8')
+            signature = self._coldkey.sign(message).hex()
+        except Exception as e:
+            logger.error(f"Error signing message: {e}")
+            return jsonify({'status': 'error', 'message': f'Wallet error: {str(e)}'}), 500
+
+        payload = {**signed_fields, "signature": signature, "version": VANTA_CLI_VERSION}
+        try:
+            resp = http_requests.post(
+                f"{self._validator_url}/profile",
+                json=payload,
+                headers={"Content-Type": "application/json"},
+                timeout=60,
+            )
+        except Exception as e:
+            logger.error(f"Error reaching validator for profile update: {e}")
+            return jsonify({'status': 'error', 'message': f'Validator unreachable: {str(e)}'}), 502
+
+        try:
+            response_data = resp.json()
+        except json.JSONDecodeError:
+            return jsonify({'status': 'error', 'message': 'Invalid JSON response from validator'}), 500
+
+        if resp.status_code == 200 and response_data.get('successfully_processed'):
+            logger.info(f"[ENTITY-GW] display name of {target} set to {response_data.get('display_name')!r}")
+            return jsonify(response_data), 200
+        error_message = (response_data.get('error_message') or response_data.get('error')
+                         or response_data.get('message') or 'Unknown error from validator')
+        return jsonify({'status': 'error', 'message': error_message}), resp.status_code if resp.status_code != 200 else 400
 
     def promote_endpoint(self):
         """

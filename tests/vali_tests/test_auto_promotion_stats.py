@@ -359,6 +359,7 @@ def test_a_candidate_shows_what_the_refresh_decided(manager):
         "fast_track_target": ValiConfig.AUTO_PROMOTION_FAST_TRACK_EQUITY_RETURN,
         "first_funded_order_ms": None,
         "peak_leverage_use": 0.0,
+        "peak_risk_score": 0.0,
         "fast_track_held_since_ms": None,
         "fast_track_hold_ms": ChallengePeriodManager.AUTO_PROMOTION_FAST_TRACK_HOLD_MS,
         "trading_days": DAYS,
@@ -368,7 +369,8 @@ def test_a_candidate_shows_what_the_refresh_decided(manager):
     }
     assert {key: type(value) for key, value in section.items()} == {
         "on_promotion_rules": bool, "fast_track_target": float, "first_funded_order_ms": type(None),
-        "peak_leverage_use": float, "fast_track_held_since_ms": type(None), "fast_track_hold_ms": int,
+        "peak_leverage_use": float, "peak_risk_score": float,
+        "fast_track_held_since_ms": type(None), "fast_track_hold_ms": int,
         "trading_days": int, "calmar": float, "daily_consistency": float, "as_of_ms": int,
     }
     stats = _stats(manager)
@@ -582,6 +584,17 @@ def test_what_is_shown_is_a_copy(manager):
     _refresh(manager, {HOTKEY: _ledger(low=0.96)})
     manager.get_auto_promotion(HOTKEY)["fast_track_target"] = 0.0
     assert manager.get_auto_promotion(HOTKEY)["fast_track_target"] == ValiConfig.AUTO_PROMOTION_FAST_TRACK_EQUITY_RETURN
+
+
+@pytest.mark.parametrize("daily_loss_limit,score", [(None, 1.3), (0.03, 0.065 / 0.03)])
+def test_the_risk_score_is_the_peak_risk_leverage_over_the_accounts_daily_loss_limit(manager, daily_loss_limit, score):
+    _seed(manager)
+    manager.miner_states[HOTKEY].intraday_drawdown_threshold_override = daily_loss_limit
+    account = _account()
+    account.peak_risk_leverage = 0.065
+    _refresh(manager, {HOTKEY: _ledger(low=0.96)}, {HOTKEY: account})
+
+    assert manager.get_auto_promotion(HOTKEY)["peak_risk_score"] == pytest.approx(score)
 
 
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
