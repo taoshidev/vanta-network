@@ -3082,7 +3082,7 @@ This section is only included if the subaccount is eliminated.
     - `stop_price`: Trigger price for STOP_LIMIT orders (if applicable)
     - `stop_condition`: Trigger direction for STOP_LIMIT orders — `"GTE"` (trigger when price >= stop_price) or `"LTE"` (trigger when price <= stop_price)
     - `slippage`: Slippage cost applied to this order (if applicable)
-  - `unfilled_orders`: Dictionary of unfilled orders within this position
+  - `unfilled_orders`: Dictionary of the open bracket orders of this position. Always the full set, not only those newer than `positions_time_ms`; omitted when there are none
   - `fee_history`: Dictionary of fee events within this position
     - `time_ms`: Timestamp of fee
     - `fee_type`: transaction, carry, or interest
