@@ -132,6 +132,10 @@ class ContractClient(RPCClientBase):
         """What opening a standard miner's account would give now, by drawdown tier. Read only."""
         return self._server.quote_standard_miner_opening_rpc(hotkey, leverage_tier, for_burn, coldkey)
 
+    def standard_miner_account_status(self, hotkey: str) -> Dict[str, Any]:
+        """Where a hotkey's standard account stands (mothership): status (StandardAccountStatus) and its fields."""
+        return self._invoke_rpc("standard_miner_account_status_rpc", args=(hotkey,))
+
     def has_pending_burn(self, hotkey: str) -> bool:
         """Whether an account opening's burn for this hotkey is not settled yet (mothership)."""
         return self._invoke_rpc("has_pending_burn_rpc", args=(hotkey,))

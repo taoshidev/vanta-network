@@ -263,6 +263,9 @@ def bare_contract_manager() -> ValidatorContractManager:
     m._burn_intents_lock = threading.Lock()
     m._burn_intents_unreadable = False
     m._save_burn_intents = MagicMock()
+    m._burn_refusals = {}
+    m._burn_refusals_lock = threading.Lock()
+    m._save_burn_refusals = MagicMock()
     m._opening_lock = threading.Lock()
     m._opening_generation = 0
     m._test_burn_start = None

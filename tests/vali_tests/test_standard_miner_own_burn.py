@@ -12,7 +12,7 @@ import threading
 import unittest
 import uuid
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 from bittensor_wallet import Keypair
 from flask import Flask
@@ -24,7 +24,10 @@ from tests.vali_tests.test_standard_miner_burned_collateral import (HOTKEY, LOCK
 from tests.vali_tests.test_standard_miner_open_endpoint import NO_BURN_NO_REFERRAL, _client, _quote_client
 from time_util.time_util import TimeUtil
 from vali_objects.contract import miner_burn, opening_burn, validator_contract_manager
+from vali_objects.contract.contract_client import ContractClient
+from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
+from vali_objects.enums.standard_account_status_enum import StandardAccountStatus
 from vali_objects.contract.validator_contract_manager import NotInMetagraph
 from vali_objects.miner_account.standard_miner import OpeningRejected, StandardMinerAccount, open_account
 from vali_objects.vali_config import ValiConfig
@@ -477,6 +480,57 @@ class TestOpeningOnTheMinersBurn(TestBase):
                 self.assertIn(f"fall {LOCKED * (1 - share):.4f} theta short", message)
                 self.assertIn("top-up burn", message)
                 self.assertEqual("send the same request again" in message, retry)
+
+    def test_a_final_refusal_of_counted_burns_is_kept_until_the_account_opens_and_alerted(self):
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+        self.refusal = "All 2,300 standard account slots are taken"
+        self.m.open_standard_miner_account(HOTKEY, 3, netuid=NETUID, coldkey="5Coldkey", burn_tx_hashes=[tx(1)])
+        entry = self.m._burn_refusals[HOTKEY]
+        self.assertEqual((entry["code"], entry["retry"], entry["burned_theta"], entry["burn_tx_hashes"],
+                          entry["coldkey"]), (OpeningRefusalCode.REFUSED.value, False, LOCKED, [tx(1)], "5Coldkey"))
+        self.assertIn("slots are taken", entry["message"])
+        self.m._save_burn_refusals.assert_called()
+        self.assertEqual(self.m._alert.call_count, 1)
+        self.assertIn(f"counted {LOCKED:.4f} theta", self.m._alert.call_args.args[0])
+        # Refused again within the hour: recorded, not alerted again
+        self.refusal = "All 2,300 standard account slots are taken"
+        self._open(tx(1))
+        self.assertEqual(self.m._alert.call_count, 1)
+        # It opens: the refusal is dropped
+        opened, message, _ = self._open(tx(1))
+        self.assertTrue(opened, message)
+        self.assertNotIn(HOTKEY, self.m._burn_refusals)
+
+    def test_a_refusal_that_may_pass_is_kept_unalerted_and_one_before_the_read_keeps_the_count(self):
+        size = 50_000
+        self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms, collateral_theta=None: (
+            open_account(collateral_theta, PRICE, 3, "all_markets", NOW_MS, percentage=LOCKED * PRICE / size,
+                         account_size=size), False)
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * 0.98 * RAO)))
+        self._open(tx(1))
+        entry = self.m._burn_refusals[HOTKEY]
+        self.assertEqual((entry["code"], entry["retry"]), (OpeningRefusalCode.COLLATERAL_SHORT.value, True))
+        self.assertAlmostEqual(entry["shortfall_theta"], LOCKED * 0.02, places=6)
+        # Refused before the burns were read: the code is the new one, the theta the one counted before
+        self.m.OPENING_LOCK_WAIT_S = 0.0
+        self.m._burn_read_lock.acquire()
+        try:
+            self._open(tx(1))
+        finally:
+            self.m._burn_read_lock.release()
+        entry = self.m._burn_refusals[HOTKEY]
+        self.assertEqual((entry["code"], entry["retry"], entry["shortfall_theta"]),
+                         (OpeningRefusalCode.BUSY.value, True, None))
+        self.assertAlmostEqual(entry["burned_theta"], LOCKED * 0.98, places=6)
+        self.m._alert.assert_not_called()
+
+    def test_an_opening_on_deposited_collateral_records_no_refusal(self):
+        self.refusal = "All 2,300 standard account slots are taken"
+        self.m.get_miner_collateral_balance = MagicMock(return_value=10.0)
+        opened, _, answer = self.m.open_standard_miner_account(HOTKEY, 3)
+        self.assertFalse(opened)
+        self.assertIsNone(answer)
+        self.assertEqual(self.m._burn_refusals, {})
 
     def test_a_burn_that_does_not_count_is_refused_before_the_opening_turn(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO), hotkey=OTHER_HOTKEY))
@@ -1035,6 +1089,163 @@ class TestTheRecordAndTheQuote(unittest.TestCase):
             self.assertEqual(m.get_miner_collateral_balance(HOTKEY, max_retries=1), 10.0)
         self.assertEqual(m._chain_read_failures, {})
 
+
+def refusal_entry(**overrides) -> dict:
+    return {"code": OpeningRefusalCode.SLOTS_FULL.value, "retry": True, "message": "All slots are taken",
+            "refused_ms": NOW_MS, "burned_theta": LOCKED, "shortfall_theta": None, "burn_tx_hashes": [tx(1)],
+            "burn_extrinsics": None, "coldkey": "5Coldkey", **overrides}
+
+
+class TestABurnLostToElimination(unittest.TestCase):
+    """The settler alerts once when a hotkey with a refused opening on its own burns is eliminated before it opens."""
+
+    def setUp(self):
+        m = bare_contract_manager()
+        m._alert = MagicMock()
+        m._elimination_client = MagicMock()
+        m._elimination_client.get_elimination.return_value = None
+        m._miner_account_client = MagicMock()
+        m._miner_account_client.get_account.return_value = None
+        m._burn_refusals[HOTKEY] = refusal_entry()
+        self.m = m
+
+    def test_alerted_once_when_the_hotkey_is_eliminated_before_its_account_opens(self):
+        self.m.alert_lost_burns()
+        self.m._alert.assert_not_called()
+        self.m._elimination_client.get_elimination.return_value = {"reason": EliminationReason.DEREGISTERED.value}
+        self.m.alert_lost_burns()
+        self.assertEqual(self.m._alert.call_count, 1)
+        alert = self.m._alert.call_args.args[0]
+        for part in ("DEREGISTERED", f"{LOCKED:.4f} theta", tx(1), "5Coldkey", "never open an account"):
+            self.assertIn(part, alert)
+        entry = self.m._burn_refusals[HOTKEY]
+        self.assertEqual(entry["lost_reason"], EliminationReason.DEREGISTERED.value)
+        self.assertIsNotNone(entry["lost_ms"])
+        self.m._save_burn_refusals.assert_called()
+        self.m.alert_lost_burns()
+        self.assertEqual(self.m._alert.call_count, 1)
+
+    def test_burns_never_read_are_named_as_such(self):
+        self.m._burn_refusals[HOTKEY] = refusal_entry(burned_theta=None, code=OpeningRefusalCode.CHAIN_READ_FAILED.value)
+        self.m._elimination_client.get_elimination.return_value = {"reason": EliminationReason.DEREGISTERED.value}
+        self.m.alert_lost_burns()
+        self.assertIn("burns never read as counting", self.m._alert.call_args.args[0])
+
+    def test_an_account_that_opened_is_not_a_lost_burn(self):
+        self.m._elimination_client.get_elimination.return_value = {"reason": EliminationReason.DEREGISTERED.value}
+        self.m._miner_account_client.get_account.return_value = SimpleNamespace(standard_account=burned())
+        self.m.alert_lost_burns()
+        self.m._alert.assert_not_called()
+        self.assertNotIn("lost_ms", self.m._burn_refusals[HOTKEY])
+
+
+class TestTheAccountStatus(unittest.TestCase):
+    """standard_miner_account_status: public, so an account gives only its drawdown tier and how it ended."""
+
+    def setUp(self):
+        m = bare_contract_manager()
+        m._elimination_client = MagicMock()
+        m._elimination_client.get_elimination.return_value = None
+        m._miner_account_client = MagicMock()
+        m._miner_account_client.get_account.return_value = None
+        m._challenge_period_client = MagicMock()
+        m._challenge_period_client.has_miner.return_value = True
+        self.m = m
+
+    def _status(self, hotkey=HOTKEY):
+        return self.m.standard_miner_account_status(hotkey)
+
+    def _account(self, **overrides):
+        self.m._miner_account_client.get_account.return_value = SimpleNamespace(standard_account=burned(**overrides))
+
+    def test_none(self):
+        self.assertEqual(self._status(), {"status": StandardAccountStatus.NONE.value})
+
+    def test_pending_while_the_opening_on_deposited_collateral_is_confirmed(self):
+        self.m._burn_intents[HOTKEY] = {"record": burned().to_dict()}
+        status = self._status()
+        self.assertEqual((status["status"], status["code"]),
+                         (StandardAccountStatus.PENDING.value, OpeningRefusalCode.DEPOSIT_OPENING_PENDING.value))
+
+    def test_pending_while_a_request_for_the_hotkey_runs_and_no_lock_is_made_for_a_read(self):
+        lock = self.m._account_lock(HOTKEY)
+        with lock:
+            status = self._status()
+        self.assertEqual((status["status"], status["code"]),
+                         (StandardAccountStatus.PENDING.value, OpeningRefusalCode.BUSY.value))
+        self.assertEqual(self._status()["status"], StandardAccountStatus.NONE.value)
+        self._status("5SomeOtherHotkey")
+        self.assertNotIn("5SomeOtherHotkey", self.m._account_locks)
+
+    def test_refused_gives_the_refusal_and_the_burns_but_not_the_coldkey(self):
+        self.m._burn_refusals[HOTKEY] = refusal_entry(shortfall_theta=0.01)
+        self.assertEqual(self._status(), {
+            "status": StandardAccountStatus.REFUSED.value, "code": OpeningRefusalCode.SLOTS_FULL.value, "retry": True,
+            "message": "All slots are taken", "refused_ms": NOW_MS, "burned_theta": LOCKED, "shortfall_theta": 0.01,
+            "burn_tx_hashes": [tx(1)], "burn_extrinsics": None})
+
+    def test_an_eliminated_hotkey_with_a_refused_burn_has_lost_it(self):
+        self.m._burn_refusals[HOTKEY] = refusal_entry()
+        self.m._elimination_client.get_elimination.return_value = {"reason": EliminationReason.DEREGISTERED.value}
+        status = self._status()
+        self.assertEqual((status["status"], status["reason"], status["retry"], status["burn_lost"],
+                          status["burned_theta"]),
+                         (StandardAccountStatus.ELIMINATED.value, EliminationReason.DEREGISTERED.value, False, True,
+                          LOCKED))
+
+    def test_eliminated_with_nothing_on_record(self):
+        self.m._elimination_client.get_elimination.return_value = {"reason": EliminationReason.DEREGISTERED.value}
+        self.assertEqual(self._status(), {"status": StandardAccountStatus.ELIMINATED.value,
+                                          "reason": EliminationReason.DEREGISTERED.value})
+
+    def test_opened_gives_only_the_drawdown_tier(self):
+        self._account()
+        self.m._challenge_period_client.has_miner.return_value = False
+        self.assertEqual(self._status(), {"status": StandardAccountStatus.OPENED.value,
+                                          "drawdown_tier": burned().drawdown_tier, "needs_completion": True})
+        # An opening running for an open account does not hide it
+        with self.m._account_lock(HOTKEY):
+            self.assertEqual(self._status()["status"], StandardAccountStatus.OPENED.value)
+
+    def test_closed_by_its_miner_or_eliminated(self):
+        closed = EliminationReason.ACCOUNT_CLOSED.value
+        self._account(closed_at_ms=NOW_MS, closed_reason=closed)
+        self.m._elimination_client.get_elimination.return_value = {"reason": closed}
+        self.assertEqual(self._status()["status"], StandardAccountStatus.CLOSED.value)
+        drawdown = EliminationReason.MAX_TOTAL_DRAWDOWN.value
+        self._account(closed_at_ms=NOW_MS, closed_reason=drawdown)
+        self.m._elimination_client.get_elimination.return_value = {"reason": drawdown}
+        self.assertEqual(self._status(), {"status": StandardAccountStatus.ELIMINATED.value,
+                                          "drawdown_tier": burned().drawdown_tier, "reason": drawdown})
+
+    def test_only_the_mothership_answers(self):
+        self.m.is_mothership = False
+        self.assertIn("error", self._status())
+
+
+class TestTheAccountStatusEndpoint(unittest.TestCase):
+
+    def setUp(self):
+        server = object.__new__(validator_rest_server.ValidatorRestServer)
+        server._contract_client = create_autospec(ContractClient, instance=True)
+        app = Flask(__name__)
+        app.config['TESTING'] = True
+        app.route("/account/status/<hotkey>", methods=["GET"])(server.account_status)
+        self.status = server._contract_client.standard_miner_account_status
+        self.client = app.test_client()
+
+    def test_the_mothership_status_is_returned_as_given(self):
+        self.status.return_value = {"status": "refused", "code": "slots_full", "retry": True}
+        response = self.client.get("/account/status/5Hotkey")
+        self.assertEqual((response.status_code, response.get_json()),
+                         (200, {"status": "refused", "code": "slots_full", "retry": True}))
+        self.status.assert_called_once_with("5Hotkey")
+
+    def test_another_validator_or_no_answer_is_503(self):
+        self.status.return_value = {"error": "Account status is only given by the mothership validator"}
+        self.assertEqual(self.client.get("/account/status/5Hotkey").status_code, 503)
+        self.status.side_effect = RuntimeError("down")
+        self.assertEqual(self.client.get("/account/status/5Hotkey").status_code, 503)
 
 if __name__ == "__main__":
     unittest.main()

@@ -46,6 +46,7 @@ from vali_objects.miner_account.standard_miner import (StandardMinerAccount, Ope
                                                           elimination_slash_proportion)
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.opening_refusal_code_enum import OpeningRefusalCode
+from vali_objects.enums.standard_account_status_enum import StandardAccountStatus
 from shared_objects.rpc.rpc_client_base import RPCCallTimeoutError
 from shared_objects.subtensor_ops.metagraph_utils import is_validator_stake_weight
 from entity_management.entity_client import EntityClient
@@ -141,6 +142,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._burn_intents_lock = threading.Lock()
         self._burn_intents_unreadable = False
         self._burn_intents: Dict[str, dict] = self._load_burn_intents()
+        # The latest refusal of each hotkey's opening on the miner's own burns, until its account opens (mothership):
+        # what GET /account/status answers, and what the settler alerts on if the hotkey is eliminated first, as such a
+        # burn can then never open an account
+        self._burn_refusals_lock = threading.Lock()
+        self._burn_refusals: Dict[str, dict] = self._load_burn_refusals()
         # Reads of the burns miners make themselves and send with their openings (miner_burn): a websocket of their
         # own, one read at a time, never the collateral signing connection or its lock; the burns read as counting are
         # kept, so an opening sent again reads only the rest
@@ -928,6 +934,40 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         message += (f". Your burn of {burned_theta:.4f} theta stays this hotkey's for its opening: "
                                     f"sign a new opening naming the same burns"
                                     + (" and a top-up burn" if "shortfall_theta" in answer else ""))
+                if bound_to_burns:
+                    # Kept until the account opens, for GET /account/status and for the settler, which alerts if the
+                    # hotkey is eliminated first. burned_theta is the theta last counted: a refusal before the burns
+                    # were read (busy, a node error) keeps the count of an earlier one
+                    now_ms = TimeUtil.now_in_millis()
+                    try:
+                        with self._burn_refusals_lock:
+                            entry = dict(self._burn_refusals.get(hotkey) or {})
+                            entry.update(refused_ms=now_ms, code=answer["code"], retry=answer["retry"],
+                                         message=message, coldkey=coldkey,
+                                         shortfall_theta=answer.get("shortfall_theta"),
+                                         burn_tx_hashes=list(burn_tx_hashes or []) or None,
+                                         burn_extrinsics=list(burn_extrinsics or []) or None)
+                            if burned_theta is not None:
+                                entry.update(burned_theta=burned_theta,
+                                             burn_tx_hashes=list(burns["burn_tx_hashes"] or []) or None,
+                                             burn_extrinsics=list(burns["burn_extrinsics"] or []) or None)
+                            entry.setdefault("burned_theta", None)
+                            # A final refusal of burns that counted: the miner paid and the account is not open. Alerted
+                            # at most every BURN_ALERT_REPEAT_MS for the hotkey
+                            alert = (burned_theta is not None and not answer["retry"]
+                                     and now_ms - (entry.get("alerted_ms") or 0) >= self.BURN_ALERT_REPEAT_MS)
+                            if alert:
+                                entry["alerted_ms"] = now_ms
+                            self._burn_refusals[hotkey] = entry
+                            self._save_burn_refusals()
+                    except Exception as save_error:
+                        alert = False
+                        logger.error(f"Could not record the refused opening of {hotkey}: {save_error}")
+                    if alert:
+                        self._alert(f"The opening of {hotkey} was refused after its burns counted {burned_theta:.4f} "
+                                    f"theta ({entry['burn_tx_hashes'] or []} {entry['burn_extrinsics'] or []}), and "
+                                    f"the same request cannot pass ({answer['code']}): {e}. The burn opens an account "
+                                    f"only on a new signed opening, and is lost if the hotkey is deregistered first")
                 return False, message, (answer if bound_to_burns else None)
             opened, message, account = self._complete_opening(hotkey, record, already_opened)
             if opened and bound_to_burns and not record.burned_by_miner:
@@ -1134,6 +1174,12 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         self._trade_all_markets(hotkey)
         record = self._miner_account_client.open_standard_account(hotkey, record)
         self._drop_burn_intent(hotkey)
+        with self._burn_refusals_lock:
+            if self._burn_refusals.pop(hotkey, None) is not None:
+                try:
+                    self._save_burn_refusals()
+                except Exception as e:
+                    logger.error(f"Could not drop the refused opening of {hotkey} now that it opened: {e}")
         if not repeat:
             # Sent as soon as the record exists: a failure in the state step costs the miner a retry, not the
             # peers their copy of the record
@@ -1247,6 +1293,34 @@ class ValidatorContractManager(ValidatorBroadcastBase):
     def has_pending_burn(self, hotkey: str) -> bool:
         """Whether an account opening's burn for this hotkey is not settled yet."""
         return hotkey in self._burn_intents
+
+    def _burn_refusals_file(self) -> str:
+        return (ValiBkpUtils.get_vali_dir(running_unit_tests=self.running_unit_tests)
+                + "standard_miner_burn_refusals.json")
+
+    def _load_burn_refusals(self) -> Dict[str, dict]:
+        """The refused openings on the miner's own burns on disk. They only inform the status read and the alerts, so an
+        unreadable file is logged and started afresh, pausing nothing."""
+        path = self._burn_refusals_file()
+        if not os.path.exists(path):
+            return {}
+        try:
+            with open(path) as f:
+                return dict(json.load(f))
+        except Exception as e:
+            logger.error(f"Could not read the refused account openings in {path}: {e}; starting with none")
+            return {}
+
+    def _save_burn_refusals(self) -> None:
+        """Called under _burn_refusals_lock: written beside the file, flushed, then moved into place."""
+        path = self._burn_refusals_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp = path + ".tmp"
+        with open(temp, "w") as f:
+            json.dump(self._burn_refusals, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
 
     def _owner_secrets(self) -> tuple[str, str]:
         return ValiUtils.get_secret("collateral_owner_address"), ValiUtils.get_secret("collateral_owner_private_key")
@@ -1422,6 +1496,39 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 self.settle_pending_burns()
             except Exception as e:
                 logger.error(f"Opening burn settler pass failed: {e}")
+            try:
+                self.alert_lost_burns()
+            except Exception as e:
+                logger.error(f"Refused opening check failed: {e}")
+
+    def alert_lost_burns(self) -> None:
+        """Every refused opening on the miner's own burns whose hotkey has since been eliminated (deregistered, most
+        often: a hotkey with no account earns nothing and is pruned first) without its account opening: that burn can
+        never open one, as an eliminated hotkey never opens or registers again. Alerted once, with what was burned, for
+        a refund by hand; the refusal is kept, marked lost, for the status read."""
+        for hotkey in list(self._burn_refusals):
+            entry = self._burn_refusals.get(hotkey)
+            if entry is None or entry.get("lost_ms") is not None:
+                continue
+            elimination = self._elimination_client.get_elimination(hotkey)
+            if elimination is None:
+                continue
+            account = self._miner_account_client.get_account(hotkey)
+            if account is not None and account.standard_account is not None:
+                continue  # it opened after all: an account's end is its own
+            with self._burn_refusals_lock:
+                if hotkey not in self._burn_refusals:
+                    continue
+                entry = self._burn_refusals[hotkey]
+                entry.update(lost_ms=TimeUtil.now_in_millis(), lost_reason=elimination.get("reason"))
+                self._save_burn_refusals()
+            burned = (f"{entry['burned_theta']:.4f} theta" if entry.get("burned_theta") is not None
+                      else "burns never read as counting")
+            self._alert(f"{hotkey} was eliminated ({elimination.get('reason')}) without its account opening, after "
+                        f"it burned for one ({burned}: {entry.get('burn_tx_hashes') or []} "
+                        f"{entry.get('burn_extrinsics') or []}, coldkey {entry.get('coldkey')}). That burn can never "
+                        f"open an account. Its last opening was refused ({entry.get('code')}): {entry.get('message')}. "
+                        f"Refund it by hand if warranted")
 
     def settle_pending_burns(self) -> None:
         """Every pending opening burn: sent again and read; once landed, its account opens (eligibility re-checked) with
@@ -1546,6 +1653,52 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             return "The account is at or past a loss limit: it is being eliminated, not closed"
         return None
 
+
+    def standard_miner_account_status(self, hotkey: str) -> dict:
+        """Mothership only: where the hotkey's standard account stands, as `status` (StandardAccountStatus). Read only
+        and public, so an account gives only its drawdown tier and how it ended, as the quote does; a refused opening on
+        the miner's own burns gives its refusal (code, retry, message, refused_ms), the theta its burns last counted and
+        the burns it named, which are public on chain. Not the coldkey."""
+        if not self.running_unit_tests and not self.is_mothership:
+            return {"error": "Account status is only given by the mothership validator"}
+        account = self._miner_account_client.get_account(hotkey)
+        record = account.standard_account if account else None
+        elimination = self._elimination_client.get_elimination(hotkey)
+        eliminated_as = elimination.get("reason") if elimination is not None else None
+        if record is not None:
+            ended_as = eliminated_as or record.closed_reason
+            if ended_as == EliminationReason.ACCOUNT_CLOSED.value:
+                return {"status": StandardAccountStatus.CLOSED.value, "drawdown_tier": record.drawdown_tier,
+                        "reason": ended_as}
+            if ended_as is not None or record.is_closed:
+                return {"status": StandardAccountStatus.ELIMINATED.value, "drawdown_tier": record.drawdown_tier,
+                        "reason": ended_as}
+            return {"status": StandardAccountStatus.OPENED.value, "drawdown_tier": record.drawdown_tier,
+                    "needs_completion": not self._challenge_period_client.has_miner(hotkey)}
+        if hotkey in self._burn_intents:
+            return {"status": StandardAccountStatus.PENDING.value,
+                    "code": OpeningRefusalCode.DEPOSIT_OPENING_PENDING.value,
+                    "reason": "The opening on deposited collateral is being confirmed; the account opens once its burn "
+                              "lands"}
+        with self._account_locks_guard:
+            lock = self._account_locks.get(hotkey)  # never created here: a read of any hotkey must not add one
+        if lock is not None and lock.locked() and eliminated_as is None:
+            return {"status": StandardAccountStatus.PENDING.value, "code": OpeningRefusalCode.BUSY.value,
+                    "reason": "A request for this hotkey (an opening, or a withdrawal) is being processed"}
+        refusal = self._burn_refusals.get(hotkey)
+        if refusal is not None:
+            reply = {"status": (StandardAccountStatus.ELIMINATED if eliminated_as is not None
+                                else StandardAccountStatus.REFUSED).value,
+                     **{field: refusal.get(field) for field in ("code", "retry", "message", "refused_ms",
+                                                                "burned_theta", "shortfall_theta", "burn_tx_hashes",
+                                                                "burn_extrinsics")}}
+            if eliminated_as is not None:
+                # An eliminated hotkey never opens: the burn can no longer open an account
+                reply.update(reason=eliminated_as, retry=False, burn_lost=True)
+            return reply
+        if eliminated_as is not None:
+            return {"status": StandardAccountStatus.ELIMINATED.value, "reason": eliminated_as}
+        return {"status": StandardAccountStatus.NONE.value}
 
     def quote_standard_miner_opening(self, hotkey: str, leverage_tier: int, for_burn: bool = False,
                                      coldkey: Optional[str] = None) -> dict:

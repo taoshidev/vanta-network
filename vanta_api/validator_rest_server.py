@@ -402,6 +402,7 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         self.app.route("/asset-selection/update/", methods=["POST"])(self.update_asset_selection)
         self.app.route("/account/open", methods=["POST"])(self.open_account)
         self.app.route("/account/quote/<hotkey>", methods=["GET"])(self.quote_account_opening)
+        self.app.route("/account/status/<hotkey>", methods=["GET"])(self.account_status)
         self.app.route("/account/close", methods=["POST"])(self.close_account)
         self.app.route("/profile", methods=["POST"])(self.update_profile)
         self.app.route("/miner-selections", methods=["GET"])(self.get_miner_selections)
@@ -1726,6 +1727,32 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         if "error" in quote:
             return jsonify(quote), 503
         return jsonify(quote)
+
+    def account_status(self, hotkey):
+        """
+        Where this hotkey's standard account stands, as "status" (StandardAccountStatus): none, pending (an opening or
+        a withdrawal is being processed, or the opening on deposited collateral is being confirmed: code), refused (the
+        last opening naming the miner's own burns was refused and none opened: code, retry, message, refused_ms, the
+        theta its burns last counted and the burns named), opened (drawdown_tier, needs_completion), closed or
+        eliminated (reason; a hotkey eliminated with a refused opening on record carries that refusal and
+        burn_lost: true, as an eliminated hotkey never opens). Read only and public, from the mothership, like the
+        quote: no account details beyond the drawdown tier.
+
+        Example:
+        curl "http://localhost:48888/account/status/5GhDr..."
+
+        A validator other than the mothership, or a service that did not answer, is a 503.
+        """
+        if not self.contract_manager:
+            return jsonify({'error': 'Collateral operations not available'}), 503
+        try:
+            status = self.contract_manager.standard_miner_account_status(hotkey)
+        except Exception as e:
+            logger.error(f"Account status of {hotkey} could not be read: {e}")
+            return jsonify({'error': 'A validator service did not answer; try again shortly'}), 503
+        if "error" in status:
+            return jsonify(status), 503
+        return jsonify(status)
 
     def asset_selection(self):
         """Process asset selection request."""
