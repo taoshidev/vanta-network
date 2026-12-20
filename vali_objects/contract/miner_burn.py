@@ -24,9 +24,11 @@ A burn on another hotkey or subnet counts for nothing, so a burn seen on chain c
 a hotkey opens one account for good, so a burn opens at most one. One extrinsic counts once however it is named (an EVM
 transaction is also an extrinsic of its block, with a substrate hash of its own).
 
-Burns are read from an archive node (ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS): a pruning node keeps a block's
-events for minutes, and serves an empty list rather than an error once they are gone, so every extrinsic named must
-show its ExtrinsicSuccess or ExtrinsicFailed event, or the read is a node error to retry, never "nothing burned".
+Burns are read on the validator's own node (--collateral.chain_endpoint) while it is healthy, else, or when it cannot
+serve them, on an archive node (ValiConfig.STANDARD_MINER_BURN_READ_ENDPOINTS): a pruning node keeps a block's state
+(its events, an EVM receipt) for under an hour, and serves an empty list or no receipt rather than an error once it is
+gone, so every extrinsic named must show its ExtrinsicSuccess or ExtrinsicFailed event, or the read is a node error to
+retry, never "nothing burned".
 """
 import hashlib
 import re
@@ -44,11 +46,13 @@ _TX_HASH = re.compile(r"^0x[0-9a-f]{64}$")
 
 class BurnRejected(ValueError):
     """A burn that does not count, or not yet, with the reason for the miner. retry: whether the same request may pass
-    later (not final yet, not on chain yet, a locator to correct, a read that failed), rather than never."""
+    later (not final yet, not on chain yet, a locator to correct, a read that failed), rather than never. not_final: the
+    burn was found in a block not finalized yet, which any node says alike."""
 
-    def __init__(self, message: str, retry: bool = False):
+    def __init__(self, message: str, retry: bool = False, not_final: bool = False):
         super().__init__(message)
         self.retry = retry
+        self.not_final = not_final
 
 
 def normalize_tx_hash(value) -> Optional[str]:
@@ -216,7 +220,7 @@ def read_burn(tx_hash: str, hotkey: str, netuid: int, reads: _Reads,
     _not_before(tx_hash, number, min_block)
     if number > reads.evm_finalized():
         raise BurnRejected(f"The burn {tx_hash} is not final yet; send the request again in a minute (nothing more is "
-                           f"burned)", retry=True)
+                           f"burned)", retry=True, not_final=True)
     reads.check()
     if _hex(reads.web3.eth.get_block(number)["hash"]) != _hex(receipt["blockHash"]):
         raise BurnRejected(f"The burn {tx_hash} is not on the finalized chain", retry=True)
@@ -246,7 +250,7 @@ def read_extrinsic_burn(ext_hash: str, block_hash: str, hotkey: str, netuid: int
     _not_before(ext_hash, number, min_block)
     if number > reads.finalized():
         raise BurnRejected(f"The burn {ext_hash} is not final yet; send the request again in a minute (nothing more is "
-                           f"burned)", retry=True)
+                           f"burned)", retry=True, not_final=True)
     if _hex(reads.rpc("chain_getBlockHash", [number]) or "") != block_hash:
         raise BurnRejected(f"The block {block_hash} is not on the finalized chain; send the block the burn {ext_hash} "
                            f"landed in", retry=True)

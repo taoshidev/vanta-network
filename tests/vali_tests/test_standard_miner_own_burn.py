@@ -9,6 +9,7 @@ test_standard_miner_burned_collateral.py. The chain is faked at the web3 and sub
 """
 import json
 import threading
+import time
 import unittest
 import uuid
 from types import SimpleNamespace
@@ -480,6 +481,80 @@ class TestOpeningOnTheMinersBurn(TestBase):
                 self.assertIn(f"fall {LOCKED * (1 - share):.4f} theta short", message)
                 self.assertIn("top-up burn", message)
                 self.assertEqual("send the same request again" in message, retry)
+
+    def _with_node(self, healthy: bool = True) -> FakeChain:
+        """The validator's own node (--collateral.chain_endpoint) in front of the archive node (self.chain)."""
+        node = FakeChain()
+        self.m._collateral_subtensor_endpoint = "ws://10.0.0.5:9944"
+        self.m._node_collateral_manager = object()
+        self.m.collateral_manager = self.m._node_collateral_manager if healthy else object()
+        self.m._burn_web3 = MagicMock(side_effect=lambda **kw: node if kw.get("node") else self.chain)
+        self.m._burn_reader = MagicMock(side_effect=lambda **kw: node if kw.get("node") else self.chain)
+        return node
+
+    def _read_on_archive(self) -> bool:
+        return any(not call.kwargs.get("node") for call in self.m._burn_reader.call_args_list)
+
+    def test_burns_are_read_on_the_collateral_node_while_it_is_healthy(self):
+        node = self._with_node()
+        node.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))  # the archive node holds no such burn
+        one = node.extrinsic(1, alpha_burned(2, 1 * RAO), block=BLOCK + 1)
+        opened, message, account = self._open(tx(1), extrinsics=[one], blocks={one: block_hash(BLOCK + 1)})
+        self.assertTrue(opened, message)
+        self.assertFalse(self._read_on_archive())
+
+    def test_a_burn_older_than_the_state_the_node_keeps_is_read_on_the_archive(self):
+        node = self._with_node()
+        one = self.chain.extrinsic(1, alpha_burned(2, int(LOCKED * RAO)))
+        self.chain.burn(tx(2), alpha_burned(3, 1 * RAO), block=BLOCK + 1)
+        node.extrinsics = dict(self.chain.extrinsics)  # a pruned node: the blocks, not their events or receipts
+        opened, message, account = self._open(tx(2), extrinsics=[one], blocks={one: block_hash(BLOCK)})
+        self.assertTrue(opened, message)
+        self.assertTrue(self._read_on_archive())
+
+    def test_what_the_chain_holds_the_node_says_alone(self):
+        node = self._with_node()
+        node.burn(tx(1), alpha_burned(3, int(LOCKED * RAO), hotkey=OTHER_HOTKEY))
+        opened, message, answer = self._open(tx(1))
+        self.assertEqual((opened, answer["code"]), (False, OpeningRefusalCode.BURN_NOT_COUNTED))
+        node.burn(tx(2), alpha_burned(3, int(LOCKED * RAO)), block=node.finalized + 5)
+        opened, message, answer = self._open(tx(2))
+        self.assertEqual((opened, answer["code"], answer["retry"]), (False, OpeningRefusalCode.BURN_NOT_READY, True))
+        self.assertFalse(self._read_on_archive())
+
+    def test_an_unhealthy_node_is_not_read(self):
+        node = self._with_node(healthy=False)
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+        opened, message, _ = self._open(tx(1))
+        self.assertTrue(opened, message)
+        self.assertFalse(any(call.kwargs.get("node") for call in self.m._burn_reader.call_args_list))
+
+    def test_a_node_that_cannot_connect_is_dropped_and_the_archive_read(self):
+        self._with_node()
+        self.m._node_burn_substrate = MagicMock()
+        connection = self.m._node_burn_substrate
+        self.m._burn_reader = MagicMock(side_effect=lambda **kw: (_ for _ in ()).throw(ConnectionError("refused"))
+                                        if kw.get("node") else self.chain)
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+        opened, message, _ = self._open(tx(1))
+        self.assertTrue(opened, message)
+        connection.close.assert_called_once()
+        self.assertIsNone(self.m._node_burn_substrate)
+
+    def test_while_the_archive_node_limits_reads_the_collateral_node_still_reads(self):
+        node = self._with_node()
+        self.m._burn_reads_paused_until = time.monotonic() + 100
+        node.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))
+        opened, message, _ = self._open(tx(1))
+        self.assertTrue(opened, message)
+        # A burn the node no longer holds waits for the archive's back-off
+        self.chain.burn(tx(2), alpha_burned(3, int(LOCKED * RAO)))
+        self.m._miner_account_client.get_account.return_value = None
+        opened, message, answer = self.m.open_standard_miner_account(OTHER_HOTKEY, 3, netuid=NETUID,
+                                                                     burn_tx_hashes=[tx(2)])
+        self.assertEqual((opened, answer["code"], answer["retry"]),
+                         (False, OpeningRefusalCode.CHAIN_RATE_LIMITED, True))
+        self.assertGreater(answer["retry_after_s"], 0)
 
     def test_a_final_refusal_of_counted_burns_is_kept_until_the_account_opens_and_alerted(self):
         self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * RAO)))

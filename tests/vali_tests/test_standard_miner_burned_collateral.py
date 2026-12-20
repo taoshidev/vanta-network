@@ -264,6 +264,8 @@ def bare_contract_manager() -> ValidatorContractManager:
     m._burn_intents_unreadable = False
     m._save_burn_intents = MagicMock()
     m._burn_refusals = {}
+    m._collateral_subtensor_endpoint, m._node_collateral_manager = None, None  # no node of its own
+    m._node_burn_substrate, m._node_burn_evm = None, None
     m._burn_refusals_lock = threading.Lock()
     m._save_burn_refusals = MagicMock()
     m._opening_lock = threading.Lock()
