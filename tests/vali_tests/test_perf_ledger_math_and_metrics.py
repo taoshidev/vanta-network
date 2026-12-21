@@ -279,7 +279,7 @@ class TestPerfLedgerMathAndMetrics(TestBase):
                 base_time + (8 * MS_IN_24_HOURS),  # Still open at end
                 51000.0, 53000.0, OrderType.LONG  # ~3.9% gain
             )
-            open_position.is_closed_position = False
+            open_position.close_ms = None
             open_position.orders = open_position.orders[:-1]  # Remove close order
             self.position_client.save_miner_position(open_position)
 
