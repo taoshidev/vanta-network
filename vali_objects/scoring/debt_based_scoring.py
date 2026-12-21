@@ -536,7 +536,7 @@ class DebtBasedScoring:
     ) -> tuple[dict[str, list[PayoutSettlement]], dict[str, dict[int, float]]]:
         """Split each standard account's weekly payout with the permissionless entity miners it owes. A settlement's
         payout_penalized is the trader's miner_share (miner_shares, else 1) of its gross payout F. The referral named
-        at opening is paid (pem_take - PEM_TERMINAL_SHARE) x F, whoever relays; PEM_TERMINAL_SHARE x F goes to the
+        at opening is paid (pem_take - terminal_share) x F, whoever relays. The week's terminal_share x F goes to the
         relays of the week's orders, in proportion to the profit each one's orders realized (a relay whose orders lost
         on balance gets none, and the part earned by orders sent directly, or relayed by the trader itself, is paid to
         no one, as is all of it when no group made a profit). The trader keeps F less what the PEMs are paid, at most
@@ -546,7 +546,6 @@ class DebtBasedScoring:
         week's payout_penalized set to the trader's part (new objects; those given are not changed) and each PEM's
         shares, {pem: {week_start_ms: usd}}. A breakdown dict given is filled with each share's source:
         {pem: {week_start_ms: {trader: {"gross_usd", "trader_usd", "referral_usd", "terminal_usd"}}}}."""
-        terminal_share = ValiConfig.PEM_TERMINAL_SHARE
         split_settlements, pem_shares = {}, {}
         for hotkey, weeks in settlements.items():
             miner_share = (miner_shares or {}).get(hotkey) or 1.0  # in (0, 1], StandardMinerAccount checks it
@@ -559,6 +558,9 @@ class DebtBasedScoring:
                 if gross <= 0:
                     split_weeks.append(week)
                     continue
+                terminal_share = (ValiConfig.PEM_TERMINAL_SHARE
+                                  if week.start_ms >= ValiConfig.PEM_TERMINAL_SHARE_START_MS
+                                  else ValiConfig.PEM_TERMINAL_SHARE_LEGACY)
                 shares, referral_usd = {}, 0.0
                 if referral_take is not None:
                     referral_usd = max(0.0, referral_take - terminal_share) * gross

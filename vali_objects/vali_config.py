@@ -1023,7 +1023,10 @@ class ValiConfig:
     # Share of a standard account's gross weekly payout paid to the permissionless entity miners that relayed its orders
     # (the terminal share), split by the profit each relay's orders realized that week; a referral PEM is paid its
     # pem_take less this, whoever relays. A part no relay earns is paid to no one (it goes to the other miners)
-    PEM_TERMINAL_SHARE = 0.01
+    # Weights recompute historical settlements. Select the rate by the start of the earning week.
+    PEM_TERMINAL_SHARE_LEGACY = 0.01
+    PEM_TERMINAL_SHARE_START_MS = 1798416000000  # Monday 2026-12-28 00:00 UTC
+    PEM_TERMINAL_SHARE = 0.05
     # Freshness window for a trader-signed order relayed by a permissionless entity miner (docs/pem_envelope.md):
     # its timestamp_ms may be at most this far behind or ahead of the validator's clock
     PEM_ENVELOPE_MAX_AGE_MS = 60_000
