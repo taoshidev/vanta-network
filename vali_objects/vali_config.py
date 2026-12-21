@@ -794,7 +794,7 @@ class ValiConfig:
     STANDARD_MINER_MINER_SHARE = 0.8
     # From the start, once this many standard accounts are open (record not closed, hotkey not eliminated, those opened
     # before the start included), a new opening is refused until one closes
-    STANDARD_MINER_SLOT_CAP = 2_300
+    STANDARD_MINER_SLOT_CAP = 210
     # A launch promotion takes this share off the collateral percentage of an opening processed from
     # STANDARD_MINER_PROMO_START_MS up to (not including) STANDARD_MINER_PROMO_END_MS, once per coldkey: a coldkey that
     # had the discount, on an account since closed or eliminated too, opens its later accounts at the full percentage.
