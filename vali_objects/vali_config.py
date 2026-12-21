@@ -802,9 +802,9 @@ class ValiConfig:
     # reads the times, so a new end takes effect once the mothership runs it.
     STANDARD_MINER_PROMO_DISCOUNT = 0.2
     STANDARD_MINER_PROMO_START_MS = 1797552000000  # 2026-12-18 00:00:00 UTC
-    STANDARD_MINER_PROMO_END_MS = 1798156800000  # 2026-12-25 00:00:00 UTC
+    STANDARD_MINER_PROMO_END_MS = 1798934400000  # 2027-01-03 00:00:00 UTC
     STANDARD_MINER_PROMO_START_MS_TESTNET = 1797465600000  # 2026-12-17 00:00:00 UTC, a day ahead of mainnet for testing
-    STANDARD_MINER_PROMO_END_MS_TESTNET = 1798156800000  # 2026-12-25 00:00:00 UTC
+    STANDARD_MINER_PROMO_END_MS_TESTNET = 1798934400000  # 2027-01-03 00:00:00 UTC
     # When the drawdown tiers start (ms). None = off: openings keep the leverage tier pricing, the $5K minimum and the
     # standard tier. Only the mothership reads it. Set it in a release after the one carrying the code, once every
     # validator runs that one.
