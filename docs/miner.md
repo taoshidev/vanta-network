@@ -73,9 +73,9 @@ A miner whose hotkey registered after 2026-11-14 00:00 UTC trades on the standar
 
 The tier's limits apply until the pro challenge; from the pro challenge on, every tier has the same limits (see Stages).
 
-**Account limit.** At most 2,300 standard accounts can be open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included). While 2,300 are open a new opening is refused; one can open again once an account closes or is eliminated. Openings are counted and priced one at a time; a request that cannot get its turn within 15 seconds is refused with nothing taken, and can be sent again.
+**Account limit.** The number of standard accounts open at a time (neither closed nor eliminated, those opened before 2026-12-12 00:00 UTC included) is limited; the [quote](validator_rest_server.md#quote-account-opening) gives the limit as `slot_cap`. While that many are open a new opening is refused; one can open again once an account closes or is eliminated. Openings are counted and priced one at a time; a request that cannot get its turn within 15 seconds is refused with nothing taken, and can be sent again.
 
-**Launch promotion.** An account opened from 2026-12-18 00:00 UTC until 2026-12-25 00:00 UTC locks 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once (one it had from 2026-12-12 counts): its later accounts lock the full percentage, even if the discounted account is later closed or eliminated. A refused opening uses up nothing. The quote shows whether your opening gets the discount and when the promotion ends.
+**Launch promotion.** An account opened from 2026-12-18 00:00 UTC until 2027-01-03 00:00 UTC locks 20% less collateral: 0.8% for Standard, 1.12% for Medium and 1.52% for High ($800, $1,120 and $1,520 for a $100,000 account). Each coldkey gets the discount once (one it had from 2026-12-12 counts): its later accounts lock the full percentage, even if the discounted account is later closed or eliminated. A refused opening uses up nothing. The quote shows whether your opening gets the discount and when the promotion ends.
 
 The theta that backed the account size at the opening price is **locked**: locked theta = account size × collateral percentage ÷ theta price at opening. It is the only collateral ever at risk. Anything above it, deposited then or later, is unlocked and can be withdrawn at any time without a slash, whatever your positions.
 
@@ -928,7 +928,7 @@ Before asking for confirmation the command shows the quote:
 - each drawdown tier's limits and collateral percentage
 - the deposit for each account size, and which sizes your collateral covers
 - the share of every payout you are paid
-- whether all 2,300 account slots are taken, in which case nothing can open
+- whether all account slots are taken, in which case nothing can open
 - whether an opening now burns its collateral ([burn rules](#accounts-opened-under-the-burn-rules))
 
 The request carries the percentage you confirmed, so a price that rose in between is refused rather than charged. Once the account is open, the command prints its size, its drawdown tier, the locked theta (or, under the burn rules, the collateral burned, its dollar cost and when it is refunded) and the theta price at opening.
