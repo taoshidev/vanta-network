@@ -470,7 +470,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms, collateral_theta=None: (
             open_account(collateral_theta, PRICE, 3, "all_markets", NOW_MS, percentage=LOCKED * PRICE / size,
                          account_size=size), False)
-        for n, (share, retry) in enumerate(((0.98, True), (0.8, False)), start=1):
+        for n, (share, retry) in enumerate(((0.96, True), (0.8, False)), start=1):
             with self.subTest(share=share):
                 self.chain.burn(tx(n), alpha_burned(3, int(LOCKED * share * RAO)), block=BLOCK + n)
                 self.m._burn_read_times.clear()
@@ -481,6 +481,14 @@ class TestOpeningOnTheMinersBurn(TestBase):
                 self.assertIn(f"fall {LOCKED * (1 - share):.4f} theta short", message)
                 self.assertIn("top-up burn", message)
                 self.assertEqual("send the same request again" in message, retry)
+        # Within the 3% buffer it opens, and its cost is what the opening needs, not all that was burned
+        self.chain.burn(tx(3), alpha_burned(3, int(LOCKED * 0.98 * RAO)), block=BLOCK + 3)
+        self.m._burn_read_times.clear()
+        opened, message, account = self._open(tx(3))
+        self.assertTrue(opened, message)
+        self.assertAlmostEqual(account["burned_theta"], LOCKED * 0.97)
+        self.assertIn(f"the {LOCKED * 0.01:.4f} theta burned above what the account needed is not part of its cost",
+                      message)
 
     def _with_node(self, healthy: bool = True) -> FakeChain:
         """The validator's own node (--collateral.chain_endpoint) in front of the archive node (self.chain)."""
@@ -581,11 +589,11 @@ class TestOpeningOnTheMinersBurn(TestBase):
         self.m._standard_miner_opening.side_effect = lambda hotkey, tier, *terms, collateral_theta=None: (
             open_account(collateral_theta, PRICE, 3, "all_markets", NOW_MS, percentage=LOCKED * PRICE / size,
                          account_size=size), False)
-        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * 0.98 * RAO)))
+        self.chain.burn(tx(1), alpha_burned(3, int(LOCKED * 0.96 * RAO)))
         self._open(tx(1))
         entry = self.m._burn_refusals[HOTKEY]
         self.assertEqual((entry["code"], entry["retry"]), (OpeningRefusalCode.COLLATERAL_SHORT.value, True))
-        self.assertAlmostEqual(entry["shortfall_theta"], LOCKED * 0.02, places=6)
+        self.assertAlmostEqual(entry["shortfall_theta"], LOCKED * 0.04, places=6)
         # Refused before the burns were read: the code is the new one, the theta the one counted before
         self.m.OPENING_LOCK_WAIT_S = 0.0
         self.m._burn_read_lock.acquire()
@@ -596,7 +604,7 @@ class TestOpeningOnTheMinersBurn(TestBase):
         entry = self.m._burn_refusals[HOTKEY]
         self.assertEqual((entry["code"], entry["retry"], entry["shortfall_theta"]),
                          (OpeningRefusalCode.BUSY.value, True, None))
-        self.assertAlmostEqual(entry["burned_theta"], LOCKED * 0.98, places=6)
+        self.assertAlmostEqual(entry["burned_theta"], LOCKED * 0.96, places=6)
         self.m._alert.assert_not_called()
 
     def test_an_opening_on_deposited_collateral_records_no_refusal(self):

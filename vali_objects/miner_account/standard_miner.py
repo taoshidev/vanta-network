@@ -315,8 +315,9 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
     """Lock the theta the account size requires at the collateral percentage and this price; collateral beyond it
     stays free. The size is the one given (chosen by the miner from the tiers' start), else the collateral's USD value
     over the percentage, from the minimum up to the maximum size. Without a percentage, the leverage tier's applies.
-    miner_share is the share of every payout the miner will be paid. opening_coldkey and promo_discount are recorded
-    as given: the percentage is the one charged, any launch discount already taken off."""
+    A given size needs and locks STANDARD_MINER_COLLATERAL_BUFFER less than the percentage; a refusal asks for the full
+    percentage. miner_share is the share of every payout the miner will be paid. opening_coldkey and promo_discount are
+    recorded as given: the percentage is the one quoted, any launch discount already taken off."""
     if not ValiConfig.is_valid_standard_leverage_tier(leverage_tier):
         raise OpeningRejected(f"The leverage tier must be one of {list(ValiConfig.STANDARD_LEVERAGE_TIERS)}")
     if percentage is None:
@@ -333,8 +334,10 @@ def open_account(collateral_theta, price_usd, leverage_tier, asset_class: str, o
             raise _collateral_short_error(collateral_usd, ValiConfig.STANDARD_MINER_MIN_ACCOUNT_SIZE, percentage)
     else:
         account_size = float(account_size)
-        if collateral_usd < account_size * percentage * (1 - 1e-9):  # collateral worth exactly the deposit opens
+        needed_pct = percentage * (1 - ValiConfig.STANDARD_MINER_COLLATERAL_BUFFER)
+        if collateral_usd < account_size * needed_pct * (1 - 1e-9):  # collateral worth exactly what is needed opens
             raise _collateral_short_error(collateral_usd, account_size, percentage)
+        percentage = needed_pct
     return StandardMinerAccount(
         opened_at_ms=opened_at_ms, opening_leverage_tier=leverage_tier, asset_class=asset_class,
         account_size=account_size, locked_theta=min(collateral_theta, account_size * percentage / price_usd),

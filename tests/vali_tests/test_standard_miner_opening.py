@@ -106,10 +106,10 @@ class TestOpenAccount(TestBase):
         opened = open_account(10.0, PRICE, TIER, "all_markets", NOW_MS, drawdown_tier="medium", percentage=0.014,
                               account_size=50_000, miner_share=0.8)
         self.assertEqual((opened.account_size, opened.drawdown_tier, opened.miner_share), (50_000.0, "medium", 0.8))
-        self.assertAlmostEqual(opened.locked_theta, 7.0)  # $700 of the $1,000
-        # Collateral worth exactly the deposit opens and locks all of it
-        exact = open_account(2.5, PRICE, TIER, "all_markets", NOW_MS, percentage=0.01, account_size=25_000)
-        self.assertAlmostEqual(exact.locked_theta, 2.5)
+        self.assertAlmostEqual(opened.locked_theta, 6.79)  # $679 of the $1,000: 3% less than the $700 deposit
+        # Collateral worth exactly what the size needs opens and locks all of it
+        exact = open_account(2.425, PRICE, TIER, "all_markets", NOW_MS, percentage=0.01, account_size=25_000)
+        self.assertAlmostEqual(exact.locked_theta, 2.425)
         with self.assertRaises(OpeningRejected) as rejected:
             open_account(3.0, PRICE, TIER, "all_markets", NOW_MS, percentage=0.014, account_size=25_000)
         self.assertEqual(str(rejected.exception),
@@ -117,6 +117,26 @@ class TestOpenAccount(TestBase):
         # Without them: the leverage tier's percentage, a size from the collateral, the standard tier, paid in full
         older = open_account(5.5, PRICE, TIER, "crypto", NOW_MS)
         self.assertEqual((older.drawdown_tier, older.miner_share), ("standard", 1.0))
+
+    def test_an_opening_needs_and_locks_3_percent_less_than_the_quoted_deposit(self):
+        # In dollars for $25K, $50K and $100K, written out so that no price changes by accident
+        full = {"standard": (242.50, 485.00, 970.00), "medium": (339.50, 679.00, 1_358.00),
+                "high": (460.75, 921.50, 1_843.00)}
+        with_the_launch_discount = {"standard": (194.00, 388.00, 776.00), "medium": (271.60, 543.20, 1_086.40),
+                                    "high": (368.60, 737.20, 1_474.40)}
+        for discount, prices in ((0.0, full), (0.2, with_the_launch_discount)):
+            for tier, needed_usd in prices.items():
+                pct = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER[tier] * (1 - discount)
+                for account_size, needed in zip((25_000, 50_000, 100_000), needed_usd):
+                    with self.subTest(discount=discount, tier=tier, account_size=account_size):
+                        opened = open_account(needed / PRICE, PRICE, 3, "all_markets", NOW_MS, percentage=pct,
+                                              account_size=account_size)
+                        self.assertAlmostEqual(opened.locked_theta * PRICE, needed)
+                        # A cent less is refused, and the refusal asks for the full deposit
+                        with self.assertRaises(OpeningRejected) as rejected:
+                            open_account((needed - 0.01) / PRICE, PRICE, 3, "all_markets", NOW_MS, percentage=pct,
+                                         account_size=account_size)
+                        self.assertIn(f"needs ${account_size * pct:,.2f} at", str(rejected.exception))
 
     def test_the_confirmed_percentage_check(self):
         check_confirmed_collateral_pct(0.014, 0.014)
@@ -800,6 +820,7 @@ class TestOpeningTransport(TestBase):
 TIER_MINERS = {tier: f"{tier}_tier_miner" for tier in ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS}
 SECOND = "second_miner_registered_after_cutoff"
 TIERED_PCT = ValiConfig.STANDARD_MINER_COLLATERAL_PCT_BY_DRAWDOWN_TIER
+TAKEN = 0.97  # the share of the quoted deposit an opening needs and locks
 BOOST_II = ValiConfig.STANDARD_MINER_LEVERAGE_TIER
 PROMO_END_MS = 4_102_444_800_000  # 2100-01-01 00:00:00 UTC: the launch promotion runs through every test that keeps it
 
@@ -863,8 +884,8 @@ class TestTieredOpening(TestBase):
                 self.assertEqual(opened_record.drawdown_tier, tier)
                 self.assertEqual(opened_record.miner_share, ValiConfig.STANDARD_MINER_MINER_SHARE)
                 self.assertEqual(opened_record.account_size, 50_000)
-                # The size's deposit is locked; the rest of the $1,000 is free
-                self.assertAlmostEqual(opened_record.locked_theta, 50_000 * TIERED_PCT[tier] / PRICE)
+                # The size's deposit less 3% is locked; the rest of the $1,000 is free
+                self.assertAlmostEqual(opened_record.locked_theta, 50_000 * TIERED_PCT[tier] * TAKEN / PRICE)
                 stats = self.challenge_period_client.get_drawdown_stats(hotkey)
                 self.assertEqual((stats["intraday_drawdown_threshold"], stats["static_drawdown_threshold"]),
                                  ValiConfig.STANDARD_MINER_DRAWDOWN_TIERS[tier])
@@ -894,7 +915,31 @@ class TestTieredOpening(TestBase):
         self.assertTrue(opened, message)
         opened_record = StandardMinerAccount.from_dict(record_dict)
         self.assertEqual(opened_record.account_size, 100_000)
-        self.assertAlmostEqual(opened_record.locked_theta, 10.0)
+        self.assertAlmostEqual(opened_record.locked_theta, 9.7)
+
+    def test_a_theta_price_drop_of_up_to_3_percent_since_the_quote_still_opens(self):
+        def quoted_50k_medium():
+            sizes = self.mothership.quote_standard_miner_opening(NEW, BOOST_II)["tiers"]["medium"]["sizes"]
+            return next(size for size in sizes if size["account_size"] == 50_000)
+
+        self.mothership.set_test_collateral_balance(NEW, int(7 * RAO))  # exactly the $700 quoted at $100 per theta
+        size = quoted_50k_medium()
+        self.assertEqual((size["deposit_usd"], size["burn_theta"], size["locked_theta"], size["can_open"]),
+                         (700.0, 7.0, 7.0, True))
+        # Down 3.1%: refused by the quote and the opening, which both ask for the full deposit
+        self.mothership._theta_price = Mock(return_value=96.9)
+        short = "The collateral is worth $678.30; a $50,000 account needs $700.00 at 1.40% collateral"
+        size = quoted_50k_medium()
+        self.assertEqual((size["deposit_usd"], size["can_open"], size["reason"]), (700.0, False, short))
+        self.assertEqual(self._open(NEW, "medium", TIERED_PCT["medium"]), (False, short, None))
+        # Down 3%: the quote still asks for the full deposit, says the size opens, and it does
+        self.mothership._theta_price.return_value = 97.0
+        size = quoted_50k_medium()
+        self.assertEqual((size["deposit_usd"], size["locked_theta"], size["can_open"]), (700.0, 7.0, True))
+        self.assertAlmostEqual(size["burn_theta"], 700 / 97)
+        opened, message, record_dict = self._open(NEW, "medium", TIERED_PCT["medium"])
+        self.assertTrue(opened, message)
+        self.assertAlmostEqual(StandardMinerAccount.from_dict(record_dict).locked_theta, 7.0)
 
     def test_the_size_is_one_of_the_fixed_sizes(self):
         for account_size in (5_000, 30_000, 200_000, 50_000.0, True):
@@ -991,7 +1036,7 @@ class TestTieredOpening(TestBase):
             opened, message, record_dict = self._open(SECOND)
             self.assertTrue(opened, message)
         self.assertAlmostEqual(StandardMinerAccount.from_dict(record_dict).locked_theta,
-                               50_000 * TIERED_PCT["standard"] / PRICE)
+                               50_000 * TIERED_PCT["standard"] * TAKEN / PRICE)
 
     def test_two_openings_for_the_last_slot(self):
         self.account_client.set_standard_account("first_open_miner", record())
@@ -1017,13 +1062,13 @@ class TestTieredOpening(TestBase):
 
     def test_the_launch_discount_goes_once_to_each_coldkey(self):
         promo_pct = TIERED_PCT["medium"] * (1 - ValiConfig.STANDARD_MINER_PROMO_DISCOUNT)
-        # A coldkey's first account opens at the discount: $560 of the $1,000 is locked
+        # A coldkey's first account opens at the discount: $543.20 (3% less than $560) of the $1,000 is locked
         opened, message, first = self._open(NEW, "medium", promo_pct, coldkey="coldkey_a")
         self.assertTrue(opened, message)
         self.assertTrue(message.endswith(", with the 20% launch discount"), message)
         first = StandardMinerAccount.from_dict(first)
         self.assertEqual((first.promo_discount, first.opening_coldkey), (0.2, "coldkey_a"))
-        self.assertAlmostEqual(first.locked_theta, 50_000 * promo_pct / PRICE)
+        self.assertAlmostEqual(first.locked_theta, 50_000 * promo_pct * TAKEN / PRICE)
         # Its next account pays the full percentage, so the discounted one it confirmed is refused
         self.assertEqual(self._open(SECOND, "medium", promo_pct, coldkey="coldkey_a")[:2],
                          (False, "The collateral percentage is now 1.40%, above the 1.12% you confirmed; run the "
@@ -1033,7 +1078,7 @@ class TestTieredOpening(TestBase):
         self.assertNotIn("launch discount", message)
         second = StandardMinerAccount.from_dict(second)
         self.assertEqual((second.promo_discount, second.opening_coldkey), (0.0, "coldkey_a"))
-        self.assertAlmostEqual(second.locked_theta, 50_000 * TIERED_PCT["medium"] / PRICE)
+        self.assertAlmostEqual(second.locked_theta, 50_000 * TIERED_PCT["medium"] * TAKEN / PRICE)
         # An opening with no coldkey has nobody to give the discount to
         opened, message, unsigned = self._open(TIER_MINERS["medium"])
         self.assertEqual(StandardMinerAccount.from_dict(unsigned).promo_discount, 0.0)

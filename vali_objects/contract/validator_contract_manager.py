@@ -1816,7 +1816,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
         def quoted_size(drawdown_tier: str, percentage: float, account_size: int) -> dict:
             # burn_theta: what a miner that burns the theta itself (miner_burn) burns for this size at today's price,
-            # whatever its deposit covers
+            # whatever its deposit covers. Every amount is at the full percentage, what the miner prepares; can_open
+            # is what the opening checks, which needs STANDARD_MINER_COLLATERAL_BUFFER less
             size = {"account_size": account_size, "deposit_usd": round(account_size * percentage, 2),
                     "locked_theta": None, "can_open": False, "reason": None,
                     "burn_theta": account_size * percentage / price_usd if price_usd else None}
@@ -1824,8 +1825,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 # Sizing a burn: whether burning burn_theta opens this size now, whatever the deposit or the
                 # registration (a hotkey not registered yet burns with its registration)
                 try:
-                    size.update(locked_theta=quoted(drawdown_tier, percentage, account_size,
-                                                    collateral=size["burn_theta"]).locked_theta, can_open=True)
+                    quoted(drawdown_tier, percentage, account_size, collateral=size["burn_theta"])
+                    size.update(locked_theta=size["burn_theta"], can_open=True)
                 except OpeningRejected as e:
                     size["reason"] = str(e)
                 return size
@@ -1834,7 +1835,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                                   "(burn_theta)")
                 return size
             try:
-                size.update(locked_theta=quoted(drawdown_tier, percentage, account_size).locked_theta, can_open=True)
+                quoted(drawdown_tier, percentage, account_size)
+                size.update(locked_theta=min(collateral_theta, size["burn_theta"]), can_open=True)
             except OpeningRejected as e:
                 size["reason"] = str(e)
             return size

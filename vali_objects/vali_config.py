@@ -792,6 +792,10 @@ class ValiConfig:
     STANDARD_MINER_LEVERAGE_TIER = 3
     STANDARD_MINER_ACCOUNT_SIZES = (25_000, 50_000, 100_000)
     STANDARD_MINER_MINER_SHARE = 0.8
+    # An opening needs and takes this share less collateral than the percentages above (0.8% becomes 0.8% x 0.97 =
+    # 0.776%), so that a theta price drop after the quote does not leave the miner short. The quote and the docs keep
+    # the full percentage, which is what the miner prepares.
+    STANDARD_MINER_COLLATERAL_BUFFER = 0.03
     # From the start, once this many standard accounts are open (record not closed, hotkey not eliminated, those opened
     # before the start included), a new opening is refused until one closes
     STANDARD_MINER_SLOT_CAP = 210
