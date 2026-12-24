@@ -562,7 +562,8 @@ class EntityManager(ValidatorBroadcastBase):
 
                     # Slash registration fee
                     try:
-                        slash_success = self._contract_client.slash_miner_collateral(entity_hotkey, registration_fee)
+                        slash_success = self._contract_client.slash_miner_collateral(
+                            entity_hotkey, registration_fee, in_full=True)
                     except Exception:
                         slash_success = None
                         raise
@@ -875,7 +876,6 @@ class EntityManager(ValidatorBroadcastBase):
                 f"${ValiConfig.MAX_SUBACCOUNT_ACCOUNT_SIZE}"
             ), False
 
-        current_balance = self._entity_collateral_client.get_cached_collateral(entity_hotkey)
         required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(entity_hotkey)
 
         # Map hl_all to all markets for non-hyperliquid TODO remove after migration
@@ -922,7 +922,8 @@ class EntityManager(ValidatorBroadcastBase):
             pro_fee_theta = (ValiConfig.promotion_fee_theta(pro_account_size, account_size, intraday_drawdown_threshold)
                              if initial_bucket.is_pro and not collateral_exempt else 0)
 
-            # Verify collateral balance
+            # Verify collateral balance, read under the lock so that two creations at once cannot spend the same theta
+            current_balance = self._entity_collateral_client.get_cached_collateral(entity_hotkey)
             try:
                 if not self.running_unit_tests:
                     t0 = time.time()

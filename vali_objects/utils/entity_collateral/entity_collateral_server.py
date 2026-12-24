@@ -97,9 +97,13 @@ class EntityCollateralServer(RPCServerBase):
         """Adjust cached collateral by signed theta — positive increments, negative decrements (RPC method)."""
         return self._manager.offset_collateral_cache(entity_hotkey, theta, balance_if_missing)
 
-    def compute_entity_required_collateral_rpc(self, entity_hotkey: str) -> float:
+    def set_withdrawing_theta_rpc(self, entity_hotkey: str, theta: float) -> None:
+        """Keep theta out of the cached balance while its withdrawal is under way, 0 once over (RPC method)."""
+        return self._manager.set_withdrawing_theta(entity_hotkey, theta)
+
+    def compute_entity_required_collateral_rpc(self, entity_hotkey: str, include_pending: bool = False) -> float:
         """Compute required collateral for an entity (RPC method)."""
-        return self._manager.compute_entity_required_collateral(entity_hotkey)
+        return self._manager.compute_entity_required_collateral(entity_hotkey, include_pending)
 
     def can_open_position_rpc(
         self,

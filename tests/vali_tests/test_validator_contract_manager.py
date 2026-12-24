@@ -485,6 +485,27 @@ class TestSlashBurnProportion(TestBase):
             int(slash_rao * ValiConfig.SLASH_BURN_PROPORTION),
         )
 
+    def test_in_full_takes_the_whole_amount_or_nothing(self):
+        from unittest.mock import patch
+
+        max_theta = ValiConfig.MAX_COLLATERAL_BALANCE_THETA
+        cases = (
+            # balance, amount, in_full, slashed (None: refused)
+            (99.0, 100.0, False, 99.0), (99.0, 100.0, True, None),
+            (100.0 - 1e-7, 100.0, True, 100.0 - 1e-7), (100.0, 100.0, True, 100.0),
+            (5 * max_theta, 2 * max_theta, False, max_theta), (5 * max_theta, 2 * max_theta, True, 2 * max_theta),
+        )
+        for balance, amount, in_full, slashed in cases:
+            with self.subTest(balance=balance, amount=amount, in_full=in_full), \
+                    patch.object(ValiUtils, "get_secret", return_value="secret"):
+                m = self._make_manager(balance)
+                self.assertEqual(m.slash_miner_collateral("5HK", amount, in_full=in_full), slashed is not None)
+                if slashed is None:
+                    m.collateral_manager.slash.assert_not_called()
+                    m.collateral_manager.burn.assert_not_called()
+                else:
+                    self.assertEqual(m.collateral_manager.slash.call_args.kwargs["amount"], int(slashed * 10 ** 9))
+
     def test_burn_failure_still_reports_slash_success(self):
         from unittest.mock import patch
 
@@ -522,6 +543,8 @@ class TestSlashBurnProportion(TestBase):
         m = self._make_manager(500.0)
         m.is_mothership = False
         self.assertTrue(m.slash_miner_collateral("5HK", 100.0))
+        # The mothership may have taken it already, so a balance that does not cover it is no refusal here
+        self.assertTrue(m.slash_miner_collateral("5HK", 600.0, in_full=True))
         self.assertTrue(m.slash_miner_collateral_proportion("5HK", 0.5))
         m.collateral_manager.slash.assert_not_called()
         m.collateral_manager.burn.assert_not_called()

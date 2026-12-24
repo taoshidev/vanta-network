@@ -1781,6 +1781,37 @@ class TestSubaccountCreationRollback(unittest.TestCase):
                 # The successful retry holds its fees: registration, plus the pro fee for a pro bucket
                 self.assertAlmostEqual(self._net_cache_offset(), -(info.reg_fee_theta + info.pro_fee_theta))
 
+    def test_creations_at_once_do_not_spend_the_same_collateral(self):
+        """The balance covers two of five $100K subaccounts at 50 theta each."""
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import MagicMock
+
+        balance = [120.0]
+
+        def read(_):
+            theta = balance[0]
+            time.sleep(0.02)
+            return theta
+
+        def offset(_, theta):
+            balance[0] += theta
+
+        self.manager._entity_collateral_client.get_cached_collateral.side_effect = read
+        self.manager._entity_collateral_client.offset_collateral_cache.side_effect = offset
+        self.manager.running_unit_tests = False
+        self.manager._websocket_client = MagicMock()
+        self.manager.broadcast_subaccount_dashboard = self.manager.broadcast_subaccount_registration = MagicMock()
+
+        with ThreadPoolExecutor(5) as pool:
+            requests = [pool.submit(self.manager.create_subaccount_ex, self.ENTITY, 100_000, "crypto")
+                        for _ in range(5)]
+            created = [request.result() for request in requests]
+
+        self.assertEqual([success for success, *_ in created].count(True), 2, created)
+        self.assertEqual(len(self.manager.entities[self.ENTITY].subaccounts), 2)
+        self.assertAlmostEqual(balance[0], 20.0)
+
     def test_a_pro_creation_broadcasts_once_after_registration(self):
         """apply_bucket_account_size does not broadcast during creation; peers get the finished record once."""
         from unittest.mock import MagicMock

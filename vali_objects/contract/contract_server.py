@@ -128,9 +128,9 @@ class ContractServer(RPCServerBase):
         """Slash miner's collateral by a proportion."""
         return self._manager.slash_miner_collateral_proportion(miner_hotkey, slash_proportion)
 
-    def slash_miner_collateral_rpc(self, miner_hotkey: str, slash_amount: float = None) -> bool:
-        """Slash miner's collateral by a raw theta amount."""
-        return self._manager.slash_miner_collateral(miner_hotkey, slash_amount)
+    def slash_miner_collateral_rpc(self, miner_hotkey: str, slash_amount: float = None, in_full: bool = False) -> bool:
+        """Slash miner's collateral by a raw theta amount; in_full takes all of it or nothing."""
+        return self._manager.slash_miner_collateral(miner_hotkey, slash_amount, in_full)
 
     def get_miner_collateral_balance_rpc(self, miner_address: str, max_retries: int = 4) -> Optional[float]:
         """Get a miner's current collateral balance in theta tokens."""
@@ -237,8 +237,8 @@ class ContractServer(RPCServerBase):
     def process_withdrawal_request(self, amount: float, miner_coldkey: str, miner_hotkey: str) -> Dict[str, Any]:
         return self._manager.process_withdrawal_request(amount, miner_coldkey, miner_hotkey)
 
-    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float = None) -> bool:
-        return self._manager.slash_miner_collateral(miner_hotkey, slash_amount)
+    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float = None, in_full: bool = False) -> bool:
+        return self._manager.slash_miner_collateral(miner_hotkey, slash_amount, in_full)
 
     def slash_miner_collateral_proportion(self, miner_hotkey: str, slash_proportion: float) -> bool:
         return self._manager.slash_miner_collateral_proportion(miner_hotkey, slash_proportion)

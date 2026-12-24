@@ -42,6 +42,9 @@ class EntityCollateralManager(CacheController):
     - Disk persistence via JSON
     """
 
+    # Longer than a withdrawal takes: one whose end never arrived (a restart) stops counting after it
+    WITHDRAWAL_MAX_MS = 60 * 60 * 1000
+
     def __init__(
         self,
         *,
@@ -82,6 +85,10 @@ class EntityCollateralManager(CacheController):
         # Slash tracking: synthetic_hotkey -> {cumulative_realized_loss, cumulative_slashed}
         self._slash_tracking: Dict[str, Dict[str, float]] = {}
         self._slash_lock = threading.RLock()
+        # Slash under way: entity_hotkey -> theta marked as slashed that may not have left the on-chain balance yet
+        self._slashing_theta: Dict[str, float] = {}
+        # Withdrawal under way: entity_hotkey -> (theta, when it began)
+        self._withdrawing: Dict[str, Tuple[float, int]] = {}
 
         # File locations
         self._cache_file = ValiBkpUtils.get_entity_collateral_cache_file_location(running_unit_tests)
@@ -122,6 +129,9 @@ class EntityCollateralManager(CacheController):
             try:
                 balance_theta = self._contract_client.get_miner_collateral_balance(entity_hotkey)
                 if balance_theta is not None:
+                    # Fees still to be slashed stay reserved; an entity that owes more than it holds has nothing left
+                    fees_theta, losses_theta = self._pending_theta(entity_hotkey)
+                    balance_theta = 0.0 if fees_theta + losses_theta > balance_theta else balance_theta - fees_theta
                     with self._cache_lock:
                         self._collateral_cache[entity_hotkey] = balance_theta
                     refreshed += 1
@@ -134,7 +144,7 @@ class EntityCollateralManager(CacheController):
 
     def get_cached_collateral(self, entity_hotkey: str) -> Optional[float]:
         """
-        Get the cached collateral balance for an entity (fast local lookup).
+        Get the cached collateral balance for an entity (fast local lookup), less a withdrawal under way.
 
         Args:
             entity_hotkey: The entity's hotkey.
@@ -143,7 +153,22 @@ class EntityCollateralManager(CacheController):
             Deposited collateral in theta, or None if entity not found in cache.
         """
         with self._cache_lock:
-            return self._collateral_cache.get(entity_hotkey)
+            cached = self._collateral_cache.get(entity_hotkey)
+            theta, began_ms = self._withdrawing.get(entity_hotkey, (0.0, 0))
+        if cached is None or TimeUtil.now_in_millis() - began_ms > self.WITHDRAWAL_MAX_MS:
+            return cached
+        return max(0.0, cached - theta)
+
+    def set_withdrawing_theta(self, entity_hotkey: str, theta: float) -> None:
+        """
+        Take theta off the cached balance while its withdrawal is checked and sent, 0 once that is over, so that the
+        entity cannot spend it on a subaccount meanwhile. Set before the withdrawal reads what the entity owes: a
+        subaccount is then paid from what the withdrawal leaves, or its fee is among what the withdrawal must leave.
+        """
+        with self._cache_lock:
+            self._withdrawing.pop(entity_hotkey, None)
+            if theta > 0:
+                self._withdrawing[entity_hotkey] = (theta, TimeUtil.now_in_millis())
 
     def get_entity_collateral_headroom(self, entity_hotkey: str) -> Optional[float]:
         """
@@ -249,7 +274,7 @@ class EntityCollateralManager(CacheController):
 
     # ==================== Cross-Margin Calculation ====================
 
-    def compute_entity_required_collateral(self, entity_hotkey: str) -> float:
+    def compute_entity_required_collateral(self, entity_hotkey: str, include_pending: bool = False) -> float:
         """
         Compute the total required collateral for an entity in theta.
 
@@ -269,6 +294,9 @@ class EntityCollateralManager(CacheController):
 
         Args:
             entity_hotkey: The entity's hotkey.
+            include_pending: Add what the entity owes and process_pending_slashes has not taken yet (fees and
+                realized losses): what a withdrawal must leave in the on-chain balance. The cached balance already
+                has the fees taken off.
 
         Returns:
             Total required collateral in theta.
@@ -299,6 +327,13 @@ class EntityCollateralManager(CacheController):
                 payout_scale = sa_info.get("payout_scale")
                 multiplier = ValiConfig.PRO_TRANSITION_PAYOUT_MULTIPLIER if payout_scale is None else payout_scale
             total_required_theta += ValiConfig.margin_theta(margin_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+
+        if include_pending:
+            # The slash under way is recorded before its marks take it out of the pending ones and dropped after a
+            # failed slash puts them back, so it is read before and after them
+            slashing_theta = self._slashing_theta.get(entity_hotkey, 0.0)
+            total_required_theta += sum(self._pending_theta(entity_hotkey))
+            total_required_theta += max(slashing_theta, self._slashing_theta.get(entity_hotkey, 0.0))
 
         return total_required_theta
 
@@ -589,6 +624,82 @@ class EntityCollateralManager(CacheController):
                 return 0.0
             return tracking.get("cumulative_slashed", 0.0)
 
+    def _pending_slashes(self, entity_data: dict
+                         ) -> Tuple[Dict[int, float], Dict[int, float], Dict[str, float], Dict[str, float]]:
+        """
+        What an entity owes and has not been slashed for: registration fees and pro promotion fees (subaccount id ->
+        theta), and realized losses (synthetic hotkey -> USD, then the same in theta).
+        """
+        subaccounts = entity_data.get("subaccounts", {}) if isinstance(entity_data, dict) else {}
+        synthetic_hotkeys = {s.get("synthetic_hotkey") for s in subaccounts.values() if isinstance(s, dict)}
+
+        # Recompute realized loss per subaccount from position state (source of truth).
+        # Tracked cumulative_realized_loss (from try_slash_on_elimination or test
+        # injection) is used as a floor so those paths still work without positions.
+        exempt_hotkeys = {
+            s.get("synthetic_hotkey")
+            for s in subaccounts.values()
+            if isinstance(s, dict) and s.get("reg_fee_theta", 0) == 0
+        }
+        pending_loss_usd: Dict[str, float] = {}  # synthetic hotkey -> USD
+        # Losses are slashed at the rate the subaccount's margin is held at (see
+        # compute_entity_required_collateral): PRO_MARGIN_CPT in PRO_FUNDED, MARGIN_CPT otherwise,
+        # times the payout multiplier in PRO_CHALLENGE_FROM_STANDARD.
+        pending_loss_theta: Dict[str, float] = {}  # synthetic hotkey -> theta
+        records = {s.get("synthetic_hotkey"): s for s in subaccounts.values() if isinstance(s, dict)}
+        eligible_hotkeys = {hk for hk in synthetic_hotkeys if hk and hk not in exempt_hotkeys}
+        buckets = self._challenge_period_client.get_miner_buckets(list(eligible_hotkeys))
+        for synthetic_hotkey in eligible_hotkeys:
+            bucket = buckets.get(synthetic_hotkey)
+            if not bucket or not bucket.is_subaccount_earning:
+                continue
+            max_slash = self.get_max_slash(synthetic_hotkey, bucket, records.get(synthetic_hotkey))
+            if max_slash <= 0:
+                continue
+            computed_loss = self._compute_realized_loss_from_positions(synthetic_hotkey)
+            # Held for the record alone: the lookups above are RPC calls, and every margin calculation takes this lock
+            with self._slash_lock:
+                tracking = self._slash_tracking.setdefault(synthetic_hotkey, {
+                    "cumulative_realized_loss": 0.0,
+                    "cumulative_slashed": 0.0,
+                })
+                cumulative_realized_loss = max(tracking["cumulative_realized_loss"], computed_loss)
+                cumulative_slashed = tracking["cumulative_slashed"]
+                tracking["cumulative_realized_loss"] = cumulative_realized_loss
+
+            slash_usd = self._get_loss_slash_usd(cumulative_realized_loss, cumulative_slashed, max_slash)
+            if slash_usd > 0:
+                pending_loss_usd[synthetic_hotkey] = slash_usd
+                multiplier = 1.0
+                if bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
+                    payout_scale = records.get(synthetic_hotkey, {}).get("payout_scale")
+                    multiplier = (ValiConfig.PRO_TRANSITION_PAYOUT_MULTIPLIER
+                                  if payout_scale is None else payout_scale)
+                pending_loss_theta[synthetic_hotkey] = ValiConfig.margin_theta(
+                    slash_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+
+        pending_reg_theta: Dict[int, float] = {} # subaccount id -> theta
+        pending_pro_theta: Dict[int, float] = {} # subaccount id -> theta
+        for subaccount_id, subaccount_info in subaccounts.items():
+            if not isinstance(subaccount_info, dict):
+                continue
+            reg_fee_theta = subaccount_info.get("reg_fee_theta") or 0.0
+            reg_fee_slashed_ms = subaccount_info.get("reg_fee_slashed_ms")
+            if reg_fee_theta > 0 and reg_fee_slashed_ms is None:
+                pending_reg_theta[int(subaccount_id)] = reg_fee_theta
+            # Floored at zero so a bad record can never slash a negative promotion fee,
+            # which would hand the entity collateral back.
+            pro_fee_theta = max(0.0, subaccount_info.get("pro_fee_theta_pending") or 0.0)
+            if pro_fee_theta > 0:
+                pending_pro_theta[int(subaccount_id)] = pro_fee_theta
+        return pending_reg_theta, pending_pro_theta, pending_loss_usd, pending_loss_theta
+
+    def _pending_theta(self, entity_hotkey: str) -> Tuple[float, float]:
+        """Theta an entity owes in fees and in realized losses (see _pending_slashes)."""
+        pending_reg_theta, pending_pro_theta, _, pending_loss_theta = self._pending_slashes(
+            self._entity_client.get_entity_data(entity_hotkey))
+        return sum(pending_reg_theta.values()) + sum(pending_pro_theta.values()), sum(pending_loss_theta.values())
+
     def process_pending_slashes(self) -> str | None:
         all_entities = self._entity_client.get_all_entities()
         if not all_entities:
@@ -600,69 +711,10 @@ class EntityCollateralManager(CacheController):
 
         for entity_hotkey, entity_data in all_entities.items():
             try:
-                subaccounts = entity_data.get("subaccounts", {}) if isinstance(entity_data, dict) else {}
-                synthetic_hotkeys = {s.get("synthetic_hotkey") for s in subaccounts.values() if isinstance(s, dict)}
-
-                # Recompute realized loss per subaccount from position state (source of truth).
-                # Tracked cumulative_realized_loss (from try_slash_on_elimination or test
-                # injection) is used as a floor so those paths still work without positions.
-                exempt_hotkeys = {
-                    s.get("synthetic_hotkey")
-                    for s in subaccounts.values()
-                    if isinstance(s, dict) and s.get("reg_fee_theta", 0) == 0
-                }
-                pending_loss_usd: Dict[str, float] = {}  # synthetic hotkey -> USD
-                # Losses are slashed at the rate the subaccount's margin is held at (see
-                # compute_entity_required_collateral): PRO_MARGIN_CPT in PRO_FUNDED, MARGIN_CPT otherwise,
-                # times the payout multiplier in PRO_CHALLENGE_FROM_STANDARD.
-                pending_loss_theta: Dict[str, float] = {}  # synthetic hotkey -> theta
-                records = {s.get("synthetic_hotkey"): s for s in subaccounts.values() if isinstance(s, dict)}
-                eligible_hotkeys = {hk for hk in synthetic_hotkeys if hk and hk not in exempt_hotkeys}
-                buckets = self._challenge_period_client.get_miner_buckets(list(eligible_hotkeys))
-                with self._slash_lock:
-                    for synthetic_hotkey in eligible_hotkeys:
-                        bucket = buckets.get(synthetic_hotkey)
-                        if not bucket or not bucket.is_subaccount_earning:
-                            continue
-                        max_slash = self.get_max_slash(synthetic_hotkey, bucket, records.get(synthetic_hotkey))
-                        if max_slash <= 0:
-                            continue
-                        tracking = self._slash_tracking.setdefault(synthetic_hotkey, {
-                            "cumulative_realized_loss": 0.0,
-                            "cumulative_slashed": 0.0,
-                        })
-
-                        computed_loss = self._compute_realized_loss_from_positions(synthetic_hotkey)
-                        cumulative_realized_loss = max(tracking["cumulative_realized_loss"], computed_loss)
-                        cumulative_slashed = tracking["cumulative_slashed"]
-                        tracking["cumulative_realized_loss"] = cumulative_realized_loss
-
-                        slash_usd = self._get_loss_slash_usd(cumulative_realized_loss, cumulative_slashed, max_slash)
-                        if slash_usd > 0:
-                            pending_loss_usd[synthetic_hotkey] = slash_usd
-                            multiplier = 1.0
-                            if bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
-                                payout_scale = records.get(synthetic_hotkey, {}).get("payout_scale")
-                                multiplier = (ValiConfig.PRO_TRANSITION_PAYOUT_MULTIPLIER
-                                              if payout_scale is None else payout_scale)
-                            pending_loss_theta[synthetic_hotkey] = ValiConfig.margin_theta(
-                                slash_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+                self._slashing_theta.pop(entity_hotkey, None)
+                pending_reg_theta, pending_pro_theta, pending_loss_usd, pending_loss_theta = (
+                    self._pending_slashes(entity_data))
                 total_pending_loss_theta = sum(pending_loss_theta.values())
-
-                pending_reg_theta: Dict[int, float] = {} # subaccount id -> theta
-                pending_pro_theta: Dict[int, float] = {} # subaccount id -> theta
-                for subaccount_id, subaccount_info in subaccounts.items():
-                    if not isinstance(subaccount_info, dict):
-                        continue
-                    reg_fee_theta = subaccount_info.get("reg_fee_theta") or 0.0
-                    reg_fee_slashed_ms = subaccount_info.get("reg_fee_slashed_ms")
-                    if reg_fee_theta > 0 and reg_fee_slashed_ms is None:
-                        pending_reg_theta[int(subaccount_id)] = reg_fee_theta
-                    # Floored at zero so a bad record can never slash a negative promotion fee,
-                    # which would hand the entity collateral back.
-                    pro_fee_theta = max(0.0, subaccount_info.get("pro_fee_theta_pending") or 0.0)
-                    if pro_fee_theta > 0:
-                        pending_pro_theta[int(subaccount_id)] = pro_fee_theta
                 total_pending_reg_theta = sum(pending_reg_theta.values())
                 total_pending_pro_theta = sum(pending_pro_theta.values())
 
@@ -673,6 +725,9 @@ class EntityCollateralManager(CacheController):
                 # Mark before slash so that if the process crashes after the on-chain
                 # call succeeds but before tracking is written, we don't double-slash.
                 # On failure we revert both marks so the slash is retried next iteration.
+                # A withdrawal leaves it in until it lands or its marks are reverted; if the slash
+                # call raises, whether it landed is not known and that lasts until the next pass.
+                self._slashing_theta[entity_hotkey] = theta_slash
                 now_ms = TimeUtil.now_in_millis()
                 for subaccount_id in pending_reg_theta:
                     self._entity_client.set_reg_fee_time(entity_hotkey, subaccount_id, now_ms)
@@ -683,7 +738,8 @@ class EntityCollateralManager(CacheController):
                         self._slash_tracking[synthetic_hotkey]["cumulative_slashed"] += usd
                 self._save_slash_tracking_to_disk()
 
-                success = self._contract_client.slash_miner_collateral(entity_hotkey, theta_slash)
+                # In full: a balance that does not cover it leaves all of it owed
+                success = self._contract_client.slash_miner_collateral(entity_hotkey, theta_slash, in_full=True)
                 if success:
                     refreshed += 1
                     total_theta_slashed += theta_slash
@@ -711,6 +767,7 @@ class EntityCollateralManager(CacheController):
                         f"{sorted(set(pending_reg_theta) | set(pending_pro_theta))}); marks reverted"
                     )
                     logger.error(msg)
+                self._slashing_theta.pop(entity_hotkey, None)
 
                 # Refresh collateral cache is called before slash pending
                 # need to offset cache until on-chain value is read in next daemon cycle

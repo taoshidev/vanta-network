@@ -947,8 +947,9 @@ class TestWithdrawEndpoint(TestBase):
         fields = {"amount": 31.0, "miner_coldkey": self.coldkey.ss58_address, "miner_hotkey": self.hotkey.ss58_address,
                   "nonce": uuid.uuid4().hex, "timestamp": TimeUtil.now_in_millis()}
         to_sign = {**fields, "close_account": True} if signed_close else fields
-        signature = self.coldkey.sign(json.dumps(to_sign, sort_keys=True).encode("utf-8")).hex()
-        body = {**fields, "signature": signature, "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        message = json.dumps(to_sign, sort_keys=True).encode("utf-8")
+        body = {**fields, "signature": self.coldkey.sign(message).hex(),
+                "hotkey_signature": self.hotkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         if sent_close is not None:
             body["close_account"] = sent_close
         response = self.client.post("/collateral/withdraw", json=body)

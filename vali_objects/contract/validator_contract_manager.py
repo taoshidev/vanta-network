@@ -2227,8 +2227,17 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 logger.error(error_msg)
                 return {"successfully_processed": False, "error_message": error_msg}
 
+            # An entity's fees and realized losses still to be slashed stay in, with the margin of its open positions,
+            # whatever account its hotkey holds as well. Other miners require nothing here
+            required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(
+                miner_hotkey, include_pending=True)
+            if theta_current_balance - amount < required_min_theta:
+                error_msg = f"Insufficient collateral: {theta_current_balance - amount:.2f} theta after withdrawal < {required_min_theta:.2f} theta required"
+                logger.error(f"{error_msg}")
+                return {"successfully_processed": False, "error_message": error_msg}
+
             free_above = self.max_theta
-            record = self._miner_account_client.get_standard_account(miner_hotkey)
+            record = None if required_min_theta > 0 else self._miner_account_client.get_standard_account(miner_hotkey)
             if record is not None and record.burns_collateral:
                 # The collateral the account opened on was burned: nothing in the contract is at risk, open or closed
                 result = self._query_locked_withdrawal(amount, miner_hotkey, 0.0, False, theta_current_balance)
@@ -2247,7 +2256,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 if result is not None:
                     logger.info(f"{miner_hotkey} Query withdrawal request results: {result}")
                     return result
-            elif not is_synthetic_hotkey(miner_hotkey):
+            elif required_min_theta <= 0 and not is_synthetic_hotkey(miner_hotkey):
                 # A miner on the existing rules with a fixed size withdraws as a standard miner does while it is open;
                 # once eliminated, the path below applies as for every other miner
                 size_lock = getattr(self._miner_account_client.get_account(miner_hotkey), "size_lock", None)
@@ -2262,12 +2271,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         logger.info(f"{miner_hotkey} Query withdrawal request results: {result}")
                         return result
                     free_above = at_risk
-
-            required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(miner_hotkey)
-            if theta_current_balance - amount < required_min_theta:
-                error_msg = f"Insufficient collateral: {theta_current_balance - amount:.2f} theta after withdrawal < {required_min_theta:.2f} theta required"
-                logger.error(f"{error_msg}")
-                return {"successfully_processed": False, "error_message": error_msg}
 
             positions = self._position_client.get_positions_for_one_hotkey(miner_hotkey)
             open_positions = [pos for pos in positions if pos.is_open_position]
@@ -2478,10 +2481,18 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         try:
             logger.info("Received withdrawal request")
             with self._account_lock(miner_hotkey):
-                query_result = self.query_withdrawal_request(amount, miner_hotkey)
-                if not query_result["successfully_processed"]:
-                    return query_result
-                return self._withdraw(miner_coldkey, miner_hotkey, query_result, close_account)
+                # From before the check until the transfer has landed or failed, an entity cannot spend it elsewhere
+                self._entity_collateral_client.set_withdrawing_theta(miner_hotkey, amount)
+                try:
+                    query_result = self.query_withdrawal_request(amount, miner_hotkey)
+                    if not query_result["successfully_processed"]:
+                        return query_result
+                    return self._withdraw(miner_coldkey, miner_hotkey, query_result, close_account)
+                finally:
+                    try:
+                        self._entity_collateral_client.set_withdrawing_theta(miner_hotkey, 0.0)
+                    except Exception as e:  # it lapses by itself; the outcome of the withdrawal stands
+                        logger.error(f"The end of the withdrawal of {miner_hotkey} was not recorded: {e}")
         except Exception as e:
             error_msg = f"Withdrawal processing execution failed: {str(e)}"
             logger.error(error_msg)
@@ -2599,15 +2610,18 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         slash_amount = min(current_balance_theta, self.max_theta) * slash_proportion
         return self.slash_miner_collateral(miner_hotkey, slash_amount)
 
-    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float) -> bool:
+    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float, in_full: bool = False) -> bool:
         """
         Slash miner's collateral by a raw theta amount
 
         Args:
             miner_hotkey: miner hotkey to slash from
+            in_full: take the whole amount or nothing (what an entity owes, which a part of it does not settle),
+                instead of what the balance and max theta allow
 
         Non-mothership validators only log the slash and burn they would perform and return True,
-        so callers proceed as they do on the mothership.
+        so callers proceed as they do on the mothership. They do so with in_full too: the balance they
+        read may be what the mothership's slash left.
         """
         if slash_amount is None or slash_amount < 0:
             logger.error(f"Invalid collateral slash amount: {slash_amount}")
@@ -2649,8 +2663,13 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     logger.info(f"No slashing available for {miner_hotkey}, balance is {current_balance_theta}")
                     return False
 
+                if in_full and current_balance_theta < slash_amount - 1e-6:
+                    logger.error(f"{miner_hotkey} holds {current_balance_theta} Theta, less than the {slash_amount} "
+                                 f"Theta it owes; nothing is slashed")
+                    return False
+
                 # Ensure we don't slash more than the current balance or max theta
-                slash_amount = min(slash_amount, current_balance_theta, self.max_theta)
+                slash_amount = min(slash_amount, current_balance_theta, slash_amount if in_full else self.max_theta)
                 if slash_amount <= 0:
                     logger.info(f"No slashing required for {miner_hotkey} (calculated amount: {slash_amount})")
                     return True

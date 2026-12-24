@@ -274,6 +274,8 @@ def bare_contract_manager() -> ValidatorContractManager:
     m._slack_notifier = None
     m.BURN_WAIT_S = 0.0
     m.BURN_POLL_S = 0.0
+    m._entity_collateral_client = MagicMock()
+    m._entity_collateral_client.compute_entity_required_collateral.return_value = 0.0  # not an entity
     return m
 
 

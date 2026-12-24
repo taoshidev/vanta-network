@@ -127,14 +127,17 @@ print(requests.get(f"https://validator.mainnet.vantatrading.io{path}", headers=h
 | `POST /account/open` | `account_open` | `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp`, plus `drawdown_tier`, `account_size`, `confirmed_collateral_pct`, `burn_collateral`, `burn_extrinsics`, `burn_tx_hashes`, `netuid` and `referral_hotkey` when sent; `burn_blocks` is not signed (see [Open Account](#open-account); a request without them may still be signed without the `action`, as vanta-cli before 3.4.0 signs it) |
 | `POST /profile` | `set_display_name` | `display_name`, `miner_coldkey`, `miner_hotkey`, `network`, `nonce`, `timestamp` (see [Set Display Name](#set-display-name)) |
 
+`POST /entity/register`, and `POST /account/open` unless it names burns, also carry `hotkey_signature`: the signature, hex, of the same message by the hotkey the request names, given in its standard SS58 form (prefix 42). So does [`POST /collateral/withdraw`](#withdraw-collateral). A request that takes collateral held under a hotkey needs the signature of that hotkey's key.
+
 ```python
 import json, secrets, time
 import bittensor as bt
 
-coldkey = bt.wallet(name="my_wallet").coldkey
+wallet = bt.wallet(name="my_wallet", hotkey="my_hotkey")
+coldkey, hotkey = wallet.coldkey, wallet.hotkey
 body = {
     "entity_coldkey": coldkey.ss58_address,
-    "entity_hotkey": "5GhDr3xy...abc",
+    "entity_hotkey": hotkey.ss58_address,
     "role": "entity_miner",
     "network": "finney",
     "nonce": secrets.token_urlsafe(),
@@ -142,10 +145,11 @@ body = {
 }
 message = json.dumps({"action": "entity_register", **body}, sort_keys=True).encode("utf-8")
 body["signature"] = coldkey.sign(message).hex()
+body["hotkey_signature"] = hotkey.sign(message).hex()
 ```
 
 - Each nonce is accepted once per coldkey, hotkey and action within the 5-minute window of the validator's `NonceManager`; the timestamp must fall inside that window.
-- `401`: a bad signature, a reused nonce, a timestamp outside the window, or a request signed before the validator's REST server last started (sign it again).
+- `401`: a bad signature (the coldkey's or the hotkey's), a reused nonce, a timestamp outside the window, or a request signed before the validator's REST server last started (sign it again).
 - `400`: a missing field (the error asks for the latest vanta-cli, with the update steps), a malformed SS58 key, a signature that is not hex, or a timestamp that is not an integer.
 - The latest vanta-cli and the entity miner gateway sign requests this way.
 - `POST /entity/close` and `POST /account/close` sign `close_pem` / `close_account` (`true`) in place of an `action`, with `network` / `netuid` (see [Close Permissionless Entity Miner](#close-permissionless-entity-miner) and [Close Account](#close-account)).
@@ -940,11 +944,12 @@ Process a collateral withdrawal request.
   "nonce": "a-single-use-string",
   "timestamp": 1751409821967,
   "signature": "1234567890abcdef...",
-  "version": "3.2.0"
+  "hotkey_signature": "abcdef1234567890...",
+  "version": "3.6.0"
 }
 ```
 
-The signature is hex without a `0x` prefix.
+The signatures are hex without a `0x` prefix.
 
 **Response:**
 ```json
@@ -964,6 +969,7 @@ The signature is hex without a `0x` prefix.
 - `nonce` (string): Request nonce
 - `timestamp` (int): Request timestamp
 - `signature` (string): The coldkey's signature over the sorted JSON of `amount`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` and, when it is true, `close_account` (a false value is neither signed nor needed)
+- `hotkey_signature` (string): The signature of the same message by the key of `miner_hotkey`, given in its standard SS58 form (prefix 42). Without it the request is a 400 that asks to update vanta-cli; a wrong one is a 401
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 - `close_account` (bool, optional): A standard account's, or a fixed-size account's, consent to a withdrawal that closes it (one [Query Withdrawal](#query-withdrawal) answers with `closes_account: true`). Without it such a withdrawal is refused with the closing terms in `error_message`. With it, the mothership validator (the only one that processes a closing withdrawal) cancels any pending limit orders (every position must already be closed), records the elimination `ACCOUNT_CLOSED` with the slash, pays out the rest of the balance and answers `account_closed: true`. A closed hotkey never trades again, no operator reversal reopens it, and payouts it has not yet received are forfeited.
 
@@ -1047,7 +1053,8 @@ A miner whose hotkey registered after the standard account cutoff block opens it
   "nonce": "a-single-use-string",
   "timestamp": 1751409821967,
   "signature": "1234567890abcdef...",
-  "version": "3.4.0"
+  "hotkey_signature": "abcdef1234567890...",
+  "version": "3.6.0"
 }
 ```
 
@@ -1092,7 +1099,8 @@ A miner whose hotkey registered after the standard account cutoff block opens it
 - `netuid` (int, optional): the subnet the request is signed for (8 on mainnet, 116 on testnet). An opening under the burn rules needs this validator's; vanta-cli always sends it
 - `referral_hotkey` (string, optional): The SS58 hotkey of the permissionless entity miner that referred the miner. Signed with the other fields when sent. It must hold the `permissionless_entity_miner` role, be active (not closed or blacklisted), not be eliminated, and not be `miner_hotkey`; otherwise the opening is refused before anything is burned or locked. It is recorded on the account (`referral_hotkey`) and never changes; a repeated request for an account already open keeps the referral it opened with
 - `signature` (string): The coldkey's signature, hex, over the sorted JSON of `action` (`"account_open"`, signed but not sent), `leverage_tier`, `miner_coldkey`, `miner_hotkey`, `nonce`, `timestamp` and, when sent, `drawdown_tier`, `account_size`, `confirmed_collateral_pct`, `burn_collateral`, `burn_extrinsics`, `burn_tx_hashes`, `netuid` and `referral_hotkey` (never `burn_blocks`). A request carrying none of those eight may be signed without the `action` (vanta-cli before 3.4.0); one carrying any of them must include it
-- `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by the coldkey signature, whoever posts it
+- `hotkey_signature` (string): The signature, hex, of the same message by the key of `miner_hotkey`, given in its standard SS58 form (prefix 42). Required unless the request carries `burn_extrinsics` or `burn_tx_hashes`: an opening on burns takes nothing from the deposit
+- `version` (string): The vanta-cli version. A client other than vanta-cli, such as a permissionless entity miner's backend posting an opening its trader signed, sends a version at or above `ValiConfig.VANTA_CLI_MINIMUM_VERSION`; the request is authorized by its signatures, whoever posts it
 
 From 2026-12-12 00:00 UTC the account size is the one chosen, and the drawdown tier's collateral percentage of it (1.0% Standard, 1.4% Medium, 1.9% High) is locked at the opening theta price; an opening from 2026-12-18 00:00 UTC until 2027-01-03 00:00 UTC locks 20% less (`promo_discount` in the record), once per `miner_coldkey` (one discounted from 2026-12-12 counts), and a coldkey's later accounts lock the full percentage. An opening needs, and locks, 3% less than the quoted percentage: a buffer, so that a theta price drop after the quote does not leave the miner short. Openings are refused while all standard account slots are taken (`slot_cap` in the [quote](#quote-account-opening)), and the account's miner is paid 80% of every payout (`miner_share` in the record). Before 2026-12-12 00:00 UTC the size is the collateral's USD value at the opening theta price divided by the leverage tier's percentage (0.7% / 1.1% / 1.5%), from $5,000 up to $100,000, the theta that backs it is locked, and the miner is paid in full.
 
@@ -1563,7 +1571,7 @@ The entity management endpoints enable entity miners to register, create subacco
 
 Register a new entity, or add a role to a registered entity. An entity registers as an entity miner (`entity_miner`: creates and manages subaccounts), as a permissionless entity miner (`permissionless_entity_miner`: relays orders its traders sign with their own hotkeys, see [entity_miner.md](entity_miner.md#permissionless-entity-miners)), or both. Each role costs a 1,000 Theta registration fee, slashed from the entity's collateral. Processed by the mothership only.
 
-**Authentication:** Coldkey signature (no API key required), see [Signed Coldkey Requests](#signed-coldkey-requests).
+**Authentication:** Coldkey and hotkey signatures (no API key required), see [Signed Coldkey Requests](#signed-coldkey-requests).
 
 **Request Body:**
 ```json
@@ -1576,7 +1584,8 @@ Register a new entity, or add a role to a registered entity. An entity registers
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
   "signature": "<coldkey_signature>",
-  "version": "3.5.0"
+  "hotkey_signature": "<hotkey_signature>",
+  "version": "3.6.0"
 }
 ```
 
@@ -1588,7 +1597,7 @@ Register a new entity, or add a role to a registered entity. An entity registers
 - `network` (string, required): the network the request is for, `finney` (mainnet) or `test` (testnet). It must be the validator's own, so a body signed for one network can't be used on the other (400 otherwise). vanta-cli signs its `--network`
 - `nonce` (string, required) and `timestamp` (int, ms, required): single use within a 5-minute window, so every request is freshly signed. A request signed before the server last started is refused (401), since the nonces used before a restart are not kept
 - `signature` (string, required): The coldkey's signature, hex without `0x`, over the sorted JSON (Python's `json.dumps(fields, sort_keys=True)`) of `action` (`"entity_register"`, signed but not sent), `entity_coldkey`, `entity_hotkey`, `network`, `nonce`, `role`, `timestamp`, and `pem_take` when the request carries it
-
+- `hotkey_signature` (string, required): The signature of the same message by the key of `entity_hotkey`, given in its standard SS58 form (prefix 42)
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 
 Each coldkey-signed endpoint signs its own `action` (or, for the closes, its own consent field), so no request verifies on another endpoint. A missing field is a 400 asking for the latest vanta-cli; `VANTA_CLI_MINIMUM_VERSION` is unchanged.
@@ -1616,7 +1625,8 @@ curl -X POST http://localhost:48888/entity/register \
     "nonce": "a-single-use-string",
     "timestamp": 1733300000000,
     "signature": "1234567890abcdef...",
-    "version": "3.5.0"
+    "hotkey_signature": "abcdef1234567890...",
+    "version": "3.6.0"
   }'
 ```
 
@@ -3268,7 +3278,7 @@ curl -X POST http://localhost:48888/entity/subaccount/payout \
 ```bash
 curl -X POST http://localhost:48888/entity/register \
   -H "Content-Type: application/json" \
-  -d '{"entity_coldkey": "5FxY...", "entity_hotkey": "5GhDr...", "role": "entity_miner", "network": "finney", "nonce": "a-single-use-string", "timestamp": 1733300000000, "signature": "1234567890abcdef..."}'
+  -d '{"entity_coldkey": "5FxY...", "entity_hotkey": "5GhDr...", "role": "entity_miner", "network": "finney", "nonce": "a-single-use-string", "timestamp": 1733300000000, "signature": "1234567890abcdef...", "hotkey_signature": "abcdef1234567890...", "version": "3.6.0"}'
 ```
 
 **2. Create subaccounts** (coldkey-signed):
@@ -3307,18 +3317,23 @@ HEADERS = {
     "Authorization": f"Bearer {API_KEY}",
     "Content-Type": "application/json"
 }
-coldkey = bt.wallet(name="my_wallet").coldkey
+wallet = bt.wallet(name="my_wallet", hotkey="my_hotkey")
+coldkey, hotkey = wallet.coldkey, wallet.hotkey
 
 def signed(action, fields):
     body = {**fields, "nonce": secrets.token_urlsafe(), "timestamp": int(time.time() * 1000)}
     message = json.dumps({"action": action, **body}, sort_keys=True).encode("utf-8")
     body["signature"] = coldkey.sign(message).hex()
+    if action == "entity_register":
+        body["hotkey_signature"] = hotkey.sign(message).hex()
+        body["version"] = "3.6.0"
     return body
 
-keys = {"entity_coldkey": coldkey.ss58_address, "entity_hotkey": "5GhDr3xy...abc"}
+keys = {"entity_coldkey": coldkey.ss58_address, "entity_hotkey": hotkey.ss58_address}
 
 # Register entity
-response = requests.post(f"{BASE_URL}/entity/register", json=signed("entity_register", keys))
+response = requests.post(f"{BASE_URL}/entity/register", json=signed(
+    "entity_register", {**keys, "role": "entity_miner", "network": "finney"}))
 print(f"Entity registered: {response.json()}")
 
 # Create subaccount

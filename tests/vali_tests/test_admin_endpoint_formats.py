@@ -139,8 +139,8 @@ class TestAdminEndpointFormats(unittest.TestCase):
     def _withdraw_body(self, amount):
         body = {"amount": amount, "miner_coldkey": COLDKEY.ss58_address, "miner_hotkey": MINER.ss58_address,
                 "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000)}
-        body["signature"] = COLDKEY.sign(json.dumps(body, sort_keys=True, allow_nan=True).encode("utf-8")).hex()
-        return body
+        message = json.dumps(body, sort_keys=True, allow_nan=True).encode("utf-8")
+        return {**body, "signature": COLDKEY.sign(message).hex(), "hotkey_signature": MINER.sign(message).hex()}
 
     def test_withdraw_amount_is_finite(self):
         for amount in ("inf", "nan", "1e999"):

@@ -59,10 +59,11 @@ def _server():
 
 
 def _signed(action, fields):
-    """A body with a fresh nonce and timestamp, signed by COLDKEY over the fields and the action."""
+    """A body with a fresh nonce and timestamp, signed by COLDKEY over the fields and the action, and by ENTITY, whose
+    signature only a registration needs."""
     body = {**fields, "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000)}
     message = json.dumps({**body, "action": action}, sort_keys=True).encode("utf-8")
-    return {**body, "signature": COLDKEY.sign(message).hex()}
+    return {**body, "signature": COLDKEY.sign(message).hex(), "hotkey_signature": ENTITY.sign(message).hex()}
 
 
 class TestSignedEntityRequests(unittest.TestCase):
@@ -94,8 +95,8 @@ class TestSignedEntityRequests(unittest.TestCase):
         self.assertEqual(self._post("/entity/register", body).status_code, 401)
         self.server._entity_client.register_entity.assert_called_once()
 
-    def test_register_requires_nonce_and_timestamp(self):
-        for missing in ("nonce", "timestamp"):
+    def test_register_requires_nonce_timestamp_and_the_hotkeys_signature(self):
+        for missing in ("nonce", "timestamp", "hotkey_signature"):
             with self.subTest(missing=missing):
                 body = _signed("entity_register", self.registration)
                 del body[missing]
@@ -111,7 +112,7 @@ class TestSignedEntityRequests(unittest.TestCase):
     def test_timestamp_outside_the_window_is_refused(self):
         body = {**self.registration, "nonce": uuid.uuid4().hex, "timestamp": int(time.time() * 1000) - 3_600_000}
         message = json.dumps({**body, "action": "entity_register"}, sort_keys=True).encode("utf-8")
-        body["signature"] = COLDKEY.sign(message).hex()
+        body.update(signature=COLDKEY.sign(message).hex(), hotkey_signature=ENTITY.sign(message).hex())
         self.assertEqual(self._post("/entity/register", body).status_code, 401)
 
     def test_malformed_keys_and_signature_are_400(self):

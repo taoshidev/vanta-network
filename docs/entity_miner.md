@@ -53,8 +53,8 @@ The PEM's interface creates the trader's keys **on the trader's device** and pre
 | Register the hotkey on the subnet | The trader's coldkey (`register_limit`; with a burn, in one `utility.batch_all` with it) | The chain |
 | Deposit collateral | The trader's coldkey signs the stake transfer extrinsic | `POST /collateral/deposit` |
 | Or, instead of the deposit, burn the theta | The trader's coldkey signs `add_stake_burn` (or `burn_alpha`) on its hotkey and this subnet, alone or in a `utility.batch_all` with the registration; an EVM wallet may instead call the staking precompile | The chain |
-| Open the standard account | The trader's coldkey signs the opening request, naming the PEM as `referral_hotkey`, with the burn's extrinsic hash in `burn_extrinsics` when the theta was burned (it can be signed with the burn, before it is submitted) | `POST /account/open`, with `burn_blocks` once the burn is finalized |
-| Withdraw collateral | The trader's coldkey signs the withdrawal request | `POST /collateral/withdraw` |
+| Open the standard account | The trader's coldkey signs the opening request, naming the PEM as `referral_hotkey`, with the burn's extrinsic hash in `burn_extrinsics` when the theta was burned (it can be signed with the burn, before it is submitted). On a deposit the trader's hotkey signs the same message too (`hotkey_signature`) | `POST /account/open`, with `burn_blocks` once the burn is finalized |
+| Withdraw collateral | The trader's coldkey and hotkey sign the withdrawal request (`signature`, `hotkey_signature`) | `POST /collateral/withdraw` |
 
 These endpoints check the `version` field against `ValiConfig.VANTA_CLI_MINIMUM_VERSION`, so a PEM's client sends a version at or above it. See [validator_rest_server.md](validator_rest_server.md).
 
@@ -251,11 +251,12 @@ slash_on_realized_loss(entity_hotkey, hotkey, remaining)
 
 ```
 balance_after = current_balance - withdrawal_amount
+owed_theta    = registration fees + promotion fees + realized losses, not slashed yet
 
-if balance_after < required_theta → WITHDRAWAL REJECTED
+if balance_after < required_theta + owed_theta → WITHDRAWAL REJECTED
 ```
 
-If the entity has no open positions, `required_theta = 0` and the full balance is withdrawable.
+If the entity has no open positions, `required_theta = 0`, and once it owes nothing the full balance is withdrawable. What is owed is slashed about every 30 minutes, all of it at once. A balance that does not cover all of it is left as it is and counts as zero for new subaccounts, promotions and the cross-margin requirement, until a deposit covers what is owed. Theta being withdrawn cannot pay for a subaccount or a promotion in the meantime.
 
 ### Configuration Reference
 

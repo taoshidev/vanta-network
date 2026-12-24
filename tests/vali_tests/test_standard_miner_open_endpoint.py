@@ -57,9 +57,9 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening = self.server._contract_client.open_standard_miner_account
 
     def _body(self, signed=None, drop=(), action="account_open", **after_signing):
-        """A correctly signed request. `signed` overrides fields before signing, `drop` removes them before
-        signing, `action` is signed but not sent (None signs without one, as vanta-cli before 3.4.0), `after_signing`
-        overrides fields after signing."""
+        """A request correctly signed by the coldkey and the hotkey. `signed` overrides fields before signing, `drop`
+        removes them before signing, `action` is signed but not sent (None signs without one, as vanta-cli before
+        3.4.0), `after_signing` overrides fields after signing."""
         fields = {
             "leverage_tier": 2,
             "miner_coldkey": self.coldkey.ss58_address,
@@ -71,7 +71,8 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         for field in drop:
             fields.pop(field, None)
         message = json.dumps({**fields, "action": action} if action else fields, sort_keys=True).encode("utf-8")
-        body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        body = {**fields, "signature": self.coldkey.sign(message).hex(),
+                "hotkey_signature": self.hotkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         body.update(after_signing)
         return body
 
@@ -89,9 +90,9 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                                              **NO_BURN_NO_REFERRAL)
 
     def test_the_request_the_cli_signs_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000),
+        payload = {**opening_request(self.coldkey, self.hotkey, 3, "medium", 0.014, 50_000),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "signature", "version"})
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "signature", "hotkey_signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
@@ -99,18 +100,18 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                                              confirmed_collateral_pct=0.014, **NO_BURN_NO_REFERRAL)
         # Before the drawdown tiers start the CLI sends no size
         self.opening.reset_mock()
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 2, "standard", 0.011),
+        payload = {**opening_request(self.coldkey, self.hotkey, 2, "standard", 0.011),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "version"})
+        self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"signature", "hotkey_signature", "version"})
         self.assertEqual(self._post(payload)[0], 200)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 2, coldkey=self.coldkey.ss58_address,
                                              drawdown_tier="standard", confirmed_collateral_pct=0.011,
                                              **NO_BURN_NO_REFERRAL)
 
     def test_the_request_the_cli_sends_to_finish_an_opening_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3),
+        payload = {**opening_request(self.coldkey, self.hotkey, 3),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
-        self.assertEqual(set(payload), set(REQUIRED_FIELDS) | {"signature", "version"})
+        self.assertEqual(set(payload), set(REQUIRED_FIELDS) | {"signature", "hotkey_signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
@@ -149,11 +150,11 @@ class TestOpenAccountEndpoint(unittest.TestCase):
                                              burn_consent=True, netuid=116, referral_hotkey=None)
 
     def test_the_request_the_cli_signs_with_the_burn_consent_is_accepted(self):
-        payload = {**opening_request(self.coldkey, self.hotkey.ss58_address, 3, "medium", 0.014, 50_000, netuid=8,
+        payload = {**opening_request(self.coldkey, self.hotkey, 3, "medium", 0.014, 50_000, netuid=8,
                                      burn_collateral=True),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         self.assertEqual(set(payload), set(SIGNED_FIELDS) | {"account_size", "burn_collateral", "netuid", "signature",
-                                                              "version"})
+                                                              "hotkey_signature", "version"})
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
         self.opening.assert_called_once_with(self.hotkey.ss58_address, 3, coldkey=self.coldkey.ss58_address,
@@ -179,7 +180,7 @@ class TestOpenAccountEndpoint(unittest.TestCase):
         self.opening.assert_not_called()
 
     def test_missing_fields_are_400(self):
-        for field in REQUIRED_FIELDS + ("signature",):
+        for field in REQUIRED_FIELDS + ("signature", "hotkey_signature"):
             with self.subTest(field=field):
                 body = self._body()
                 del body[field]

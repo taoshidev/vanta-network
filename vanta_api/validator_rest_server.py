@@ -17,6 +17,7 @@ from multiprocessing import current_process
 import gzip
 import traceback
 from bittensor_wallet import Keypair
+from scalecodec.utils.ss58 import ss58_encode
 
 from entity_management.entity_client import EntityClient
 from time_util.time_util import MS_IN_24_HOURS, TimeUtil
@@ -1522,10 +1523,11 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields for signed withdrawal
-            required_fields = ['amount', 'miner_coldkey', 'miner_hotkey', 'nonce', 'timestamp', 'signature']
+            required_fields = ['amount', 'miner_coldkey', 'miner_hotkey', 'nonce', 'timestamp', 'signature',
+                               'hotkey_signature']
             for field in required_fields:
                 if field not in data:
-                    return jsonify({'error': f'Missing required field: {field}'}), 400
+                    return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
 
             # A withdrawal that closes an account with locked collateral is signed with its consent
             close_account = data.get('close_account', False)
@@ -1559,6 +1561,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Withdrawal request unauthorized'}), 401
+            if not self._signed_by_hotkey(data['miner_hotkey'], message, data['hotkey_signature']):
+                return jsonify({'error': 'Invalid hotkey signature. Withdrawal request unauthorized'}), 401
 
             # Verify coldkey-hotkey ownership using subtensor
             owns_hotkey = self._verify_coldkey_owns_hotkey(data['miner_coldkey'], data['miner_hotkey'])
@@ -1880,7 +1884,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
             "signature": "<the coldkey signature, hex without 0x>",
-            "version": "3.4.0"
+            "hotkey_signature": "<the hotkey's signature of the same message>",
+            "version": "3.6.0"
           }'
 
         leverage_tier is one of ValiConfig.STANDARD_LEVERAGE_TIERS and version the vanta-cli version. drawdown_tier
@@ -1905,7 +1910,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         action,
         "account_open", which is not sent, and leverage_tier, miner_coldkey, miner_hotkey, nonce, timestamp and
         whichever of the optional fields the request carries; a request carrying none of them may be signed without
-        the action (vanta-cli before 3.4.0). nonce and timestamp are single use within the NonceManager window, so
+        the action (vanta-cli before 3.4.0). hotkey_signature is the hotkey's signature of the same message; only a
+        request naming burns goes without it. nonce and timestamp are single use within the NonceManager window, so
         every request is freshly signed; an opening bound to burns (burn_extrinsics or burn_tx_hashes) is valid an hour
         and across a restart, its nonce is used only once it opens or is refused for good (the 400 says "retry"), and
         one signed before the newest received for its hotkey is refused. Sending the request again for an opened
@@ -2032,6 +2038,15 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Account opening request unauthorized'}), 401
 
+            # An opening on deposited collateral is signed by the hotkey too; burns are read for the hotkey they name
+            bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
+            if not bound_to_burns:
+                if 'hotkey_signature' not in data:
+                    return jsonify({'error': f'Missing required field: hotkey_signature (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
+                coldkey_signed = json.dumps(message, sort_keys=True).encode('utf-8')
+                if not self._signed_by_hotkey(data['miner_hotkey'], coldkey_signed, data['hotkey_signature']):
+                    return jsonify({'error': 'Invalid hotkey signature. Account opening request unauthorized'}), 401
+
             owns_hotkey = self._verify_coldkey_owns_hotkey(data['miner_coldkey'], data['miner_hotkey'])
             if not owns_hotkey:
                 return jsonify({'error': 'Coldkey does not own the specified hotkey'}), 403
@@ -2040,7 +2055,6 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             # An opening bound to the miner's own burns stays valid for STANDARD_MINER_BURN_OPEN_TTL_MS and across a
             # restart, and one refused may be sent again as it is (a hotkey opens one account for good, on terms its
             # coldkey signed, so a replay changes nothing); any other, 5 minutes and once
-            bound_to_burns = 'burn_tx_hashes' in data or 'burn_extrinsics' in data
             nonces = self.burn_open_nonce_manager if bound_to_burns else self.nonce_manager
             nonce_ok, nonce_error = nonces.is_valid_request(
                 address=nonce_key,
@@ -3311,7 +3325,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
             "network": "finney",
             "nonce": "a-single-use-string",
             "timestamp": 1700000000000,
-            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when sent}, sort_keys=True)>"
+            "signature": "<hex sr25519 signature by the coldkey over json.dumps({action: 'entity_register', entity_coldkey, entity_hotkey, role, nonce, timestamp, and pem_take when sent}, sort_keys=True)>",
+            "hotkey_signature": "<the entity hotkey's signature of the same message>"
           }'
 
         role is an EntityRole value and is required. pem_take, the profit
@@ -3349,7 +3364,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 return jsonify({'error': vanta_cli_error}), 400
 
             # Validate required fields
-            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'network', 'nonce', 'timestamp', 'signature']
+            required_fields = ['entity_coldkey', 'entity_hotkey', 'role', 'network', 'nonce', 'timestamp', 'signature',
+                               'hotkey_signature']
             for field in required_fields:
                 if field not in data:
                     return jsonify({'error': f'Missing required field: {field} (update vanta-cli to {VANTA_CLI_VERSION}: {ValiConfig.VANTA_CLI_UPDATE_STEPS})'}), 400
@@ -3402,6 +3418,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
                 is_valid = False
             if not is_valid:
                 return jsonify({'error': 'Invalid signature. Entity registration unauthorized'}), 401
+            if not self._signed_by_hotkey(entity_hotkey, message, data['hotkey_signature']):
+                return jsonify({'error': 'Invalid hotkey signature. Entity registration unauthorized'}), 401
 
             nonce_ok, nonce_error = self.nonce_manager.is_valid_request(
                 address=f"{entity_coldkey}::{entity_hotkey}::entity_register",
@@ -5474,6 +5492,20 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
         except Exception as e:
             logger.error(f"Error looking up entity endpoint: {e}")
             return jsonify({'error': 'Internal server error looking up entity endpoint'}), 500
+
+    @staticmethod
+    def _signed_by_hotkey(hotkey: str, message: bytes, signature_hex) -> bool:
+        """
+        Whether signature_hex is the hotkey's own signature of message. What takes collateral held under a hotkey needs
+        it besides the coldkey's: owning a hotkey on chain does not show that the caller holds its key. The hotkey must
+        be in its standard SS58 form, the one its records are kept under (the same key can be written in others).
+        """
+        try:
+            keypair = Keypair(ss58_address=hotkey)
+            return (ss58_encode(keypair.public_key, 42) == hotkey
+                    and keypair.verify(message, bytes.fromhex(signature_hex.removeprefix('0x'))))
+        except Exception:  # not a hex string, or a signature of the wrong length
+            return False
 
     def _verify_coldkey_owns_hotkey(self, coldkey_ss58: str, hotkey_ss58: str) -> bool:
         """

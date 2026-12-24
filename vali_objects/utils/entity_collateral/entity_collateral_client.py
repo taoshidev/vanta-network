@@ -148,17 +148,28 @@ class EntityCollateralClient(RPCClientBase):
         """
         return self._server.offset_collateral_cache_rpc(entity_hotkey, theta, balance_if_missing)
 
-    def compute_entity_required_collateral(self, entity_hotkey: str) -> float:
+    def set_withdrawing_theta(self, entity_hotkey: str, theta: float) -> None:
+        """
+        Keep theta out of the cached balance while its withdrawal is under way.
+
+        Args:
+            entity_hotkey: The entity's hotkey.
+            theta: Amount being withdrawn in theta; 0 once it has landed or failed.
+        """
+        return self._server.set_withdrawing_theta_rpc(entity_hotkey, theta)
+
+    def compute_entity_required_collateral(self, entity_hotkey: str, include_pending: bool = False) -> float:
         """
         Compute the total required collateral for an entity.
 
         Args:
             entity_hotkey: The entity's hotkey.
+            include_pending: Add the fees and realized losses not slashed yet.
 
         Returns:
             Required collateral in theta.
         """
-        return self._server.compute_entity_required_collateral_rpc(entity_hotkey)
+        return self._server.compute_entity_required_collateral_rpc(entity_hotkey, include_pending)
 
     def get_cumulative_slashed(self, synthetic_hotkey: str) -> float:
         """

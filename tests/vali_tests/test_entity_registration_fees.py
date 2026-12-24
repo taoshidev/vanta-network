@@ -71,7 +71,7 @@ class TestEntityRegistrationFees(TestBase):
                 self.collateral.reset_mock()
                 success, message = self.m.register_entity(ENTITY, role=role, pem_take=take)
                 self.assertTrue(success, message)
-                self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, fee)
+                self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, fee, in_full=True)
                 # Reserved from the balance just read, which creates the cache entry for an entity not cached yet
                 self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -fee, balance_if_missing=5_000.0)
                 # A new entity has no subaccounts, so only the on-chain balance is read
@@ -110,7 +110,7 @@ class TestEntityRegistrationFees(TestBase):
         self.m.entity_whitelist[ENTITY] = {"roles": [PEM], "note": None, "added_at_ms": 1}
         success, message = self.m.register_entity(ENTITY, role=EM)
         self.assertTrue(success, message)
-        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, EM_FEE)
+        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, EM_FEE, in_full=True)
         self.assertEqual(self.m.entities[ENTITY].fee_waived_roles, [])
 
     # ==================== A registered entity adding a role ====================
@@ -121,7 +121,7 @@ class TestEntityRegistrationFees(TestBase):
         success, message = self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)
         self.assertTrue(success, message)
         self.collateral.get_entity_collateral_headroom.assert_called_once_with(ENTITY)
-        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE)
+        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE, in_full=True)
         self.collateral.offset_collateral_cache.assert_called_once_with(ENTITY, -PEM_FEE, balance_if_missing=5_000.0)
         self.assertEqual(self.m.entities[ENTITY].roles, [EM, PEM])
 
@@ -154,7 +154,7 @@ class TestEntityRegistrationFees(TestBase):
     def test_the_fee_is_reserved_before_the_slash(self):
         calls = []
         self.collateral.offset_collateral_cache.side_effect = lambda *a, **k: calls.append(("reserve", a, k))
-        self.contract.slash_miner_collateral.side_effect = lambda *a: calls.append(("slash", a)) or True
+        self.contract.slash_miner_collateral.side_effect = lambda *a, **k: calls.append(("slash", a, k)) or True
         self.assertTrue(self.m.register_entity(ENTITY, role=PEM, pem_take=0.2)[0])
         self.assertEqual([c[0] for c in calls], ["reserve", "slash"])
 
@@ -257,7 +257,7 @@ class TestEntityRegistrationFees(TestBase):
         self.assertTrue(success, message)
         self.m._elimination_client.get_elimination.assert_called_once_with(ENTITY)
         self.assertEqual(reserved_during_lookup, [False])
-        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE)
+        self.contract.slash_miner_collateral.assert_called_once_with(ENTITY, PEM_FEE, in_full=True)
 
     def test_a_retry_of_a_pem_registration_that_went_through_says_already_registered(self):
         # Even with the eliminations unreadable: the entity already holds the role, so they are not read

@@ -390,11 +390,12 @@ def withdraw(
     # Create message to sign (sorted JSON)
     message = json.dumps(withdrawal_data, sort_keys=True)
 
-    # Sign the message with coldkey
+    # Sign the message with coldkey and hotkey
     signature = coldkey.sign(message.encode('utf-8')).hex()
+    hotkey_signature = hotkey.sign(message.encode('utf-8')).hex()
 
-    # Prepare payload for withdrawal (include signature)
-    payload = {**withdrawal_data, "signature": signature}
+    # Prepare payload for withdrawal (include signatures)
+    payload = {**withdrawal_data, "signature": signature, "hotkey_signature": hotkey_signature}
 
     try:
         response = make_api_request("/collateral/withdraw", payload, base_url=base_url)
