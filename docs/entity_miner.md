@@ -1048,7 +1048,7 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
 
 | Method | Endpoint | Description                                                       |
 |---|---|-------------------------------------------------------------------|
-| POST | `/entity/register` | Register a new entity or add a role to one (requires coldkey signature + 1,000 Theta per role) |
+| POST | `/entity/register` | Register a new entity or add a role to one (requires coldkey and hotkey signatures + 1,000 Theta per role) |
 | POST | `/entity/create-subaccount` | Create a subaccount (requires coldkey signature + collateral)     |
 | GET | `/entity/<entity_hotkey>` | Get entity data and subaccount list                               |
 | GET | `/entities` | List all registered entities (an entity's key: its own entity only) |
@@ -1067,11 +1067,13 @@ All validator endpoints require a valid API key (tier 200) in the `Authorization
   "network": "finney",
   "nonce": "a-single-use-string",
   "timestamp": 1795000000000,
-  "signature": "<coldkey_signature>"
+  "signature": "<coldkey_signature>",
+  "hotkey_signature": "<hotkey_signature>",
+  "version": "3.6.0"
 }
 ```
 
-The signature is produced by signing `{"action": "entity_register", "entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey; `action` is signed but not sent in the body. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
+The signature is produced by signing `{"action": "entity_register", "entity_coldkey", "entity_hotkey", "network", "nonce", "role", "timestamp"}` (JSON, sorted keys) with the coldkey (`signature`) and with the hotkey (`hotkey_signature`); `action` is signed but not sent in the body. `network` (`finney` or `test`) must be the validator's own, so the request can't be used on the other network; `nonce` and `timestamp` make each request single use.
 
 To register the permissionless entity miner role, send `"role": "permissionless_entity_miner"` and `"pem_take": 0.2` (from 0.2 to 1.0, both included; outside that range a 400, before the signature check), and sign `pem_take` too; `pem_take` is refused for `entity_miner`. The mothership broadcasts each registration, and each role added, to the other validators.
 
