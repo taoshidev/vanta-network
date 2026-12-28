@@ -1008,6 +1008,18 @@ class TestEntityCollateral(TestBase):
         self.entity_client.set_reg_fee_time(entity_hotkey, subaccount["subaccount_id"], 1)
         self.assertTrue(self.contract_client.query_withdrawal_request(fee + 10, entity_hotkey)["successfully_processed"])
 
+    def test_a_fee_held_is_owed_until_it_is_released(self):
+        """Through the server."""
+        entity_hotkey, _, subaccount = self._register_entity_with_subaccount()
+        fee = subaccount["reg_fee_theta"]
+        required = self.entity_collateral_client.compute_entity_required_collateral
+        self.assertIsNone(self.entity_collateral_client.hold_collateral(entity_hotkey, 0.0))
+        hold = self.entity_collateral_client.hold_collateral(entity_hotkey, 7.0)
+        self.assertAlmostEqual(required(entity_hotkey, include_pending=True), fee + 7.0)
+        self.assertAlmostEqual(required(entity_hotkey), 0.0)
+        self.entity_collateral_client.release_collateral(hold)
+        self.assertAlmostEqual(required(entity_hotkey, include_pending=True), fee)
+
     # ==================== Validator.py Wiring Tests ====================
 
     def test_validator_py_retrieves_entity_collateral_client(self):
@@ -1671,6 +1683,25 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.assertAlmostEqual(self.manager.compute_entity_required_collateral(self.ENTITY), margin)
         self.assertFalse(self._withdraw(500.0)["successfully_processed"])
         self.assertTrue(self._withdraw(500.0 - margin - 0.01)["successfully_processed"])
+
+    def test_a_fee_held_while_it_is_checked_is_owed(self):
+        """A creation or promotion checks its fee and records it in separate steps: a withdrawal between them leaves
+        it in."""
+        hold = self.manager.hold_collateral(self.ENTITY, 100.0)
+        self.manager.hold_collateral("another entity", 50.0)
+        self.assertAlmostEqual(self._owed(), self.OWED + 100.0)
+        self.assertFalse(self._withdraw(320.01)["successfully_processed"])
+        self.manager.release_collateral(hold)
+        self.manager.release_collateral(hold)  # once
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertTrue(self._withdraw(420.0)["successfully_processed"])
+
+    def test_a_hold_whose_release_is_not_recorded_lapses(self):
+        self.manager.hold_collateral(self.ENTITY, 100.0)
+        later_ms = TimeUtil.now_in_millis() + self.manager.HOLD_MAX_MS + 1
+        with patch.object(TimeUtil, "now_in_millis", return_value=later_ms):
+            self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertEqual(self.manager._held, {})
 
     def _cached(self):
         return self.manager.get_cached_collateral(self.ENTITY)

@@ -14,6 +14,7 @@ This manager is wrapped by EntityCollateralServer which exposes methods via RPC.
 """
 
 import threading
+import uuid
 from typing import Dict, Optional, Tuple
 
 from time_util.time_util import TimeUtil
@@ -44,6 +45,8 @@ class EntityCollateralManager(CacheController):
 
     # Longer than a withdrawal takes: one whose end never arrived (a restart) stops counting after it
     WITHDRAWAL_MAX_MS = 60 * 60 * 1000
+    # Longer than a creation or promotion takes: a hold whose release never arrived stops counting after it
+    HOLD_MAX_MS = 10 * 60 * 1000
 
     def __init__(
         self,
@@ -89,6 +92,8 @@ class EntityCollateralManager(CacheController):
         self._slashing_theta: Dict[str, float] = {}
         # Withdrawal under way: entity_hotkey -> (theta, when it began)
         self._withdrawing: Dict[str, Tuple[float, int]] = {}
+        # Fee checked but not recorded yet: token -> (entity_hotkey, theta, when held)
+        self._held: Dict[str, Tuple[str, float, int]] = {}
 
         # File locations
         self._cache_file = ValiBkpUtils.get_entity_collateral_cache_file_location(running_unit_tests)
@@ -169,6 +174,34 @@ class EntityCollateralManager(CacheController):
             self._withdrawing.pop(entity_hotkey, None)
             if theta > 0:
                 self._withdrawing[entity_hotkey] = (theta, TimeUtil.now_in_millis())
+
+    def hold_collateral(self, entity_hotkey: str, theta: float) -> Optional[str]:
+        """
+        Count a fee as owed, for a withdrawal, from before the entity's balance is checked for it until
+        release_collateral once it is recorded or refused. Taken under the lock set_withdrawing_theta takes: a withdrawal
+        begun first is seen by the check, and one begun later sees the hold.
+        """
+        if theta <= 0:
+            return None
+        token = uuid.uuid4().hex
+        with self._cache_lock:
+            self._held[token] = (entity_hotkey, theta, TimeUtil.now_in_millis())
+        return token
+
+    def release_collateral(self, token: Optional[str]) -> None:
+        """End a hold taken by hold_collateral."""
+        if token is None:
+            return
+        with self._cache_lock:
+            self._held.pop(token, None)
+
+    def _held_theta(self, entity_hotkey: str) -> float:
+        now_ms = TimeUtil.now_in_millis()
+        with self._cache_lock:
+            for token, (_, _, held_ms) in list(self._held.items()):
+                if now_ms - held_ms > self.HOLD_MAX_MS:
+                    del self._held[token]
+            return sum(theta for hotkey, theta, _ in self._held.values() if hotkey == entity_hotkey)
 
     def get_entity_collateral_headroom(self, entity_hotkey: str) -> Optional[float]:
         """
@@ -299,8 +332,8 @@ class EntityCollateralManager(CacheController):
         Args:
             entity_hotkey: The entity's hotkey.
             include_pending: Add what the entity owes and process_pending_slashes has not taken yet (fees and
-                realized losses): what a withdrawal must leave in the on-chain balance. The cached balance already
-                has the fees taken off.
+                realized losses, and fees held while they are checked): what a withdrawal must leave in the on-chain
+                balance. The cached balance already has the fees taken off.
 
         Returns:
             Total required collateral in theta.
@@ -338,6 +371,8 @@ class EntityCollateralManager(CacheController):
             total_required_theta += ValiConfig.margin_theta(margin_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
 
         if include_pending:
+            # A hold is released only once its fee is recorded, so it is read before the records
+            total_required_theta += self._held_theta(entity_hotkey)
             # The slash under way is recorded before its marks take it out of the pending ones and dropped after a
             # failed slash puts them back, so it is read before and after them
             slashing_theta = self._slashing_theta.get(entity_hotkey, 0.0)

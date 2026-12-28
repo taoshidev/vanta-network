@@ -1812,6 +1812,41 @@ class TestSubaccountCreationRollback(unittest.TestCase):
         self.assertEqual(len(self.manager.entities[self.ENTITY].subaccounts), 2)
         self.assertAlmostEqual(balance[0], 20.0)
 
+    def test_fees_are_held_from_before_the_balance_check_until_they_are_recorded(self):
+        """So that a withdrawal checked in between leaves them in (TestWhatAnEntityOwes)."""
+        from unittest.mock import MagicMock
+
+        client = self.manager._entity_collateral_client
+        self.manager.running_unit_tests = False
+        self.manager._websocket_client = MagicMock()
+        self.manager.broadcast_subaccount_dashboard = self.manager.broadcast_subaccount_registration = MagicMock()
+        held, released = [], []
+
+        def release(token):
+            records = self.manager.entities[self.ENTITY].subaccounts.values()
+            released.append((held[token], [(s.reg_fee_theta, s.pro_fee_theta_pending) for s in records]))
+
+        client.hold_collateral.side_effect = lambda _, theta: held.append(theta) or len(held) - 1
+        client.release_collateral.side_effect = release
+
+        success, info, message, _ = self.manager.create_subaccount_ex(
+            self.ENTITY, 100_000, "crypto", bucket=MinerBucket.PRO_CHALLENGE_FROM_STANDARD.value,
+            pro_account_size=500_000)
+        self.assertTrue(success, message)
+        calls = [name for name, *_ in client.method_calls]
+        self.assertLess(calls.index("hold_collateral"), calls.index("get_cached_collateral"))
+        fees = (info.reg_fee_theta, info.pro_fee_theta_pending)
+        self.assertGreater(fees[1], 0)
+        # The promotion's hold, then the creation's, each released once the record holds its fee
+        self.assertEqual(released, [(fees[1], [fees]), (sum(fees), [fees])])
+
+        released.clear()
+        client.get_cached_collateral.return_value = 0.0
+        success, _, message, _ = self.manager.create_subaccount_ex(self.ENTITY, 100_000, "crypto")
+        self.assertFalse(success)
+        self.assertIn("Insufficient collateral", message)
+        self.assertEqual(released, [(held[-1], [fees])])  # refused, and released
+
     def test_a_pro_creation_broadcasts_once_after_registration(self):
         """apply_bucket_account_size does not broadcast during creation; peers get the finished record once."""
         from unittest.mock import MagicMock
