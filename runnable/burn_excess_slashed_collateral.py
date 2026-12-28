@@ -9,6 +9,11 @@ Background:
     burn extrinsic for the outstanding amount so that on-chain stake matches the
     EVM state.
 
+    slashedCollateral never goes down: a slash put back on its miner's balance,
+    because the withdrawal it belonged to was not paid, is still in it and must
+    not be burned. validation/collateral_operations.jsonl has every slash, burn
+    and force_deposit.
+
 Usage:
     python runnable/burn_excess_slashed_collateral.py \
         --wallet.name  <coldkey-name>   \

@@ -15,6 +15,7 @@ This manager is wrapped by EntityCollateralServer which exposes methods via RPC.
 
 import threading
 import uuid
+from bisect import bisect_right
 from typing import Dict, Optional, Tuple
 
 from time_util.time_util import TimeUtil
@@ -85,7 +86,7 @@ class EntityCollateralManager(CacheController):
         self._collateral_cache: Dict[str, float] = {}
         self._cache_lock = threading.RLock()
 
-        # Slash tracking: synthetic_hotkey -> {cumulative_realized_loss, cumulative_slashed}
+        # Slash tracking: synthetic_hotkey -> {cumulative_realized_loss, cumulative_slashed, written_off_loss}
         self._slash_tracking: Dict[str, Dict[str, float]] = {}
         self._slash_lock = threading.RLock()
         # Slash under way: entity_hotkey -> theta marked as slashed that may not have left the on-chain balance yet
@@ -276,7 +277,8 @@ class EntityCollateralManager(CacheController):
 
         Returns:
             Dict mapping synthetic_hotkey -> {cumulative_realized_loss, cumulative_slashed}, with eliminated_bucket and
-            eliminated_max_slash for a subaccount eliminated owing its slash (see try_slash_on_elimination).
+            eliminated_max_slash for a subaccount eliminated owing its slash (see try_slash_on_elimination), and
+            written_off_loss once its losses have been summed with those of its earlier accounts (see _pending_slashes).
         """
         try:
             data = ValiUtils.get_vali_json_file_dict(self._slash_file)
@@ -289,6 +291,8 @@ class EntityCollateralManager(CacheController):
                             "cumulative_realized_loss": float(v.get("cumulative_realized_loss", 0.0)),
                             "cumulative_slashed": float(v.get("cumulative_slashed", 0.0)),
                         }
+                        if v.get("written_off_loss") is not None:
+                            result[k]["written_off_loss"] = float(v["written_off_loss"])
                         if v.get("eliminated_bucket"):
                             result[k]["eliminated_bucket"] = str(v["eliminated_bucket"])
                             result[k]["eliminated_max_slash"] = float(v.get("eliminated_max_slash", 0.0))
@@ -674,21 +678,41 @@ class EntityCollateralManager(CacheController):
             bucket, max_slash = tracking.get("eliminated_bucket"), tracking.get("eliminated_max_slash", 0.0)
         return (MinerBucket(bucket), max_slash) if bucket else (None, 0.0)
 
-    def _compute_realized_loss_from_positions(self, synthetic_hotkey: str) -> float:
+    def _compute_realized_loss_from_positions(self, synthetic_hotkey: str) -> Tuple[float, float] | None:
         """
-        Sum realized losses across every position (open + closed) for a subaccount.
+        Sum realized losses across every position (open + closed) for a subaccount: those of its current account, and
+        those of the accounts it held before in an earning bucket, whose positions a promotion archived.
 
         Realized loss is defined as max(0, -position.realized_pnl); wins do not
-        offset losses. Returns 0.0 if the subaccount has no positions.
+        offset losses. Returns None if the positions could not be read.
         """
         try:
-            positions = self._position_client.get_positions_for_one_hotkey(synthetic_hotkey)
+            positions = self._position_client.get_positions_for_one_hotkey(synthetic_hotkey) or []
+            archived = self._archived_earning_positions(synthetic_hotkey, positions)
         except Exception as e:
             logger.warning(f"[ENTITY_COLLATERAL] Failed to fetch positions for {synthetic_hotkey}: {e}")
-            return 0.0
-        if not positions:
-            return 0.0
-        return sum(max(0.0, -p.realized_pnl) for p in positions)
+            return None
+        return (sum(max(0.0, -p.realized_pnl) for p in positions),
+                sum(max(0.0, -p.realized_pnl) for p in archived))
+
+    def _archived_earning_positions(self, synthetic_hotkey: str, positions: list) -> list:
+        """The archived positions a subaccount opened in an earning bucket on an account before its current one, whose
+        positions the caller has read. The archive is only read for a subaccount that held such an account."""
+        history = [(entry["start_time_ms"], MinerBucket(entry["bucket"]))
+                   for entry in self._challenge_period_client.get_bucket_history(synthetic_hotkey) or []
+                   if not entry.get("reverted_ms")]
+        current_account = max((i for i, (_, bucket) in enumerate(history) if bucket.switches_account), default=0)
+        if not any(bucket.is_subaccount_earning for _, bucket in history[:current_account]):
+            return []
+        current = {p.position_uuid for p in positions}
+        starts = [start_ms for start_ms, _ in history]
+
+        def opened_earning(position) -> bool:
+            entry = bisect_right(starts, position.open_ms) - 1
+            return entry >= 0 and history[entry][1].is_subaccount_earning
+
+        return [p for p in self._position_client.get_positions_for_one_hotkey(synthetic_hotkey, archived_positions=True)
+                if p.position_uuid not in current and opened_earning(p)]
 
     def get_cumulative_slashed(self, synthetic_hotkey: str) -> float:
         """
@@ -729,6 +753,7 @@ class EntityCollateralManager(CacheController):
         # times the payout multiplier in PRO_CHALLENGE_FROM_STANDARD.
         pending_loss_theta: Dict[str, float] = {}  # synthetic hotkey -> theta
         records = {s.get("synthetic_hotkey"): s for s in subaccounts.values() if isinstance(s, dict)}
+        write_off_set = False
         eligible_hotkeys = {hk for hk in synthetic_hotkeys if hk and hk not in exempt_hotkeys}
         buckets = self._challenge_period_client.get_miner_buckets(list(eligible_hotkeys))
         for synthetic_hotkey in eligible_hotkeys:
@@ -736,34 +761,52 @@ class EntityCollateralManager(CacheController):
             if bucket == MinerBucket.ELIMINATED:
                 # Owed until it is taken, on the bucket it was eliminated in; the queued loss is already all of it
                 bucket, max_slash = self._elimination_debt(synthetic_hotkey)
-                computed_loss = 0.0
+                losses = None
             elif bucket and bucket.is_subaccount_earning:
                 max_slash = self.get_max_slash(synthetic_hotkey, bucket, records.get(synthetic_hotkey))
-                computed_loss = self._compute_realized_loss_from_positions(synthetic_hotkey) if max_slash > 0 else 0.0
+                losses = self._compute_realized_loss_from_positions(synthetic_hotkey) if max_slash > 0 else None
             else:
                 continue
             if bucket is None or max_slash <= 0:
                 continue
+            earlier_loss = 0.0  # of the accounts before this one
             # Held for the record alone: the lookups above are RPC calls, and every margin calculation takes this lock
             with self._slash_lock:
                 tracking = self._slash_tracking.setdefault(synthetic_hotkey, {
                     "cumulative_realized_loss": 0.0,
                     "cumulative_slashed": 0.0,
+                    "written_off_loss": 0.0,
                 })
-                cumulative_realized_loss = max(tracking["cumulative_realized_loss"], computed_loss)
+                cumulative_realized_loss = tracking["cumulative_realized_loss"]
+                if losses is not None:
+                    current_loss, archived_loss = losses
+                    if "written_off_loss" not in tracking:
+                        # A record from before archived losses were counted: the ones it had missed are not charged
+                        tracking["written_off_loss"] = max(
+                            0.0, archived_loss - max(0.0, cumulative_realized_loss - current_loss))
+                        write_off_set = True
+                    earlier_loss = max(0.0, archived_loss - tracking["written_off_loss"])
+                    cumulative_realized_loss = max(cumulative_realized_loss, earlier_loss + current_loss)
+                    tracking["cumulative_realized_loss"] = cumulative_realized_loss
                 cumulative_slashed = tracking["cumulative_slashed"]
-                tracking["cumulative_realized_loss"] = cumulative_realized_loss
 
             slash_usd = self._get_loss_slash_usd(cumulative_realized_loss, cumulative_slashed, max_slash)
             if slash_usd > 0:
                 pending_loss_usd[synthetic_hotkey] = slash_usd
                 multiplier = 1.0
+                standard_usd = 0.0
                 if bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
                     payout_scale = records.get(synthetic_hotkey, {}).get("payout_scale")
                     multiplier = (ValiConfig.PRO_TRANSITION_PAYOUT_MULTIPLIER
                                   if payout_scale is None else payout_scale)
-                pending_loss_theta[synthetic_hotkey] = ValiConfig.margin_theta(
-                    slash_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+                    # Losses of the account before the promotion are taken at the rate its margin was held at
+                    standard_usd = self._get_loss_slash_usd(earlier_loss, cumulative_slashed, max_slash)
+                pending_loss_theta[synthetic_hotkey] = ValiConfig.margin_theta(standard_usd) + ValiConfig.margin_theta(
+                    slash_usd - standard_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+
+        if write_off_set:
+            # Before any new loss: worked out again after a restart, it would take that loss in
+            self._save_slash_tracking_to_disk()
 
         pending_reg_theta: Dict[int, float] = {} # subaccount id -> theta
         pending_pro_theta: Dict[int, float] = {} # subaccount id -> theta
@@ -955,8 +998,8 @@ class EntityCollateralManager(CacheController):
 
     def _get_loss_slash_usd(self, cumulative_realized_loss, cumulative_slashed, max_slash):
         target_slash = min(cumulative_realized_loss, max_slash)
-        slash_delta = max(0, target_slash - cumulative_slashed)
-        return slash_delta
+        slash_delta = target_slash - cumulative_slashed
+        return slash_delta if slash_delta > 1e-6 else 0.0  # less is what summing the same losses again rounds to
 
 
     def _to_slack_message(

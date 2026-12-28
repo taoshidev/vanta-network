@@ -562,6 +562,23 @@ class TestSlashBurnProportion(TestBase):
             self.assertTrue(m.slash_miner_collateral("5HK", 100.0))
         m.collateral_manager.slash.assert_called_once()
 
+    def test_a_slash_can_leave_its_burn_to_the_caller(self):
+        from unittest.mock import patch
+
+        m = self._make_manager(500.0)
+        with patch.object(ValiUtils, "get_secret", return_value="secret"):
+            self.assertTrue(m.slash_miner_collateral("5HK", 100.0, burn=False))
+            m.collateral_manager.slash.assert_called_once()
+            m.collateral_manager.burn.assert_not_called()
+
+            m.is_mothership = False
+            m._burn_slash("5HK", 100.0, "slash_op")
+            m.collateral_manager.burn.assert_not_called()
+            m.is_mothership = True
+            m._burn_slash("5HK", 100.0, "slash_op")
+        self.assertEqual(m.collateral_manager.burn.call_args.kwargs["amount"],
+                         int(100 * 10 ** 9 * ValiConfig.SLASH_BURN_PROPORTION))
+
     def test_slash_that_raises_but_landed_reports_success(self):
         """A slash whose confirmation failed but that was mined must not be retried."""
         from unittest.mock import MagicMock, patch

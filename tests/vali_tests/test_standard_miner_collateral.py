@@ -15,7 +15,8 @@ from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMod
 from tests.vali_tests.base_objects.test_base import TestBase
 from tests.vali_tests.test_standard_miner_opening import BLOCKS, CUTOFF, HOTKEYS, NEW, RAO, STAKE_WEIGHTS, TIER
 from time_util.time_util import TimeUtil
-from vali_objects.contract.validator_contract_manager import ValidatorContractManager
+from vali_objects.contract.payout import PayoutUnconfirmedError
+from vali_objects.contract.validator_contract_manager import CollateralBusyError, ValidatorContractManager
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.miner_bucket_enum import MinerBucket
@@ -249,6 +250,7 @@ class TestWithdrawals(TestBase):
         m.is_mothership = True
         m.is_testnet = False  # max_theta is then MAX_COLLATERAL_BALANCE_THETA
         m.running_unit_tests = False
+        m.SLASH_CONFIRM_INTERVAL_S = 0
         m._account_locks = {}
         m._account_locks_guard = threading.Lock()
         m.wallet = MagicMock()
@@ -605,11 +607,15 @@ class TestWithdrawals(TestBase):
         self.m._elimination_client.append_elimination_row.assert_called_once()
         self.m.collateral_manager.withdraw.assert_called_once()
 
-    def test_any_other_miner_still_has_a_failed_withdrawal_restore_its_slash(self):
+    def _legacy_in_drawdown(self, balance=95_000.0):
+        """A miner on the existing rules holding 1,500 theta, 1,000 of it penalty free."""
         self.m._miner_account_client.get_standard_account.return_value = None
-        self.m._miner_account_client.get_account.return_value = SimpleNamespace(balance=95_000.0, account_size=100_000.0, max_return=1.0)
+        self.m._miner_account_client.get_account.return_value = SimpleNamespace(balance=balance, account_size=100_000.0, max_return=1.0)
         self.m._challenge_period_client.get_miner_bucket.return_value = MinerBucket.MAINCOMP
         self.m.get_miner_collateral_balance.return_value = 1_500.0
+
+    def test_any_other_miner_still_has_a_failed_withdrawal_restore_its_slash(self):
+        self._legacy_in_drawdown()
         result = self.m.query_withdrawal_request(1_000.0, LEGACY)
         self.assertTrue(result["successfully_processed"], result)
         self.assertNotIn("closes_account", result)
@@ -621,11 +627,74 @@ class TestWithdrawals(TestBase):
         self.m.force_deposit.assert_called_once()
         self.assertAlmostEqual(self.m.force_deposit.call_args.args[0], expected_slash)
         self.m._elimination_client.append_elimination_row.assert_not_called()
-        # Nothing is restored for a slash that never ran
+        # A slash that never ran pays nothing out, and nothing is restored for it
         self.m.force_deposit.reset_mock()
+        self.m.collateral_manager.withdraw.reset_mock()
         self.m.collateral_manager.slash.side_effect = RuntimeError("chain down")
-        self.assertIn("transfer failed", self._error(1_000.0, LEGACY))
+        self.assertIn("nothing was withdrawn", self._error(1_000.0, LEGACY))
+        self.m.collateral_manager.withdraw.assert_not_called()
         self.m.force_deposit.assert_not_called()
+
+    def _sent(self):
+        return [name for name, *_ in self.m.collateral_manager.method_calls]
+
+    def test_a_slash_is_burned_only_once_the_payout_is_through(self):
+        self._legacy_in_drawdown()
+        slash = self.m.query_withdrawal_request(1_000.0, LEGACY)["slashed_amount"]
+        self.assertGreater(slash, 0.0)
+        # A payout that fails puts back exactly what was slashed, none of it burned, however often it is tried
+        pay = self.m.collateral_manager.withdraw.side_effect
+        self.m.collateral_manager.withdraw.side_effect = RuntimeError("transfer failed")
+        for _ in range(3):
+            self.assertIn("transfer failed", self._error(1_000.0, LEGACY))
+        self.assertEqual(self._sent(), ["slash", "withdraw"] * 3)
+        self.assertEqual([call.args for call in self.m.force_deposit.call_args_list], [(slash, LEGACY)] * 3)
+
+        self.m.collateral_manager.reset_mock()
+        self.m.collateral_manager.withdraw.side_effect = pay
+        processed = self.m.process_withdrawal_request(1_000.0, COLDKEY, LEGACY)
+        self.assertAlmostEqual(processed["returned_amount"], 1_000.0 - slash)
+        self.assertEqual(self._sent(), ["slash", "withdraw", "burn"])
+        self.assertEqual(self.m.collateral_manager.burn.call_args.kwargs["amount"], rao(slash))
+
+        # A slash that leaves nothing to pay out is burned as well
+        self._legacy_in_drawdown(balance=90_000.0)
+        self.m.collateral_manager.reset_mock()
+        self.m.get_miner_collateral_balance.return_value = 500.0
+        processed = self.m.process_withdrawal_request(500.0, COLDKEY, LEGACY)
+        self.assertEqual((processed["successfully_processed"], processed["returned_amount"]), (True, 0.0))
+        self.assertEqual(self._sent(), ["slash", "burn"])
+
+    def test_a_burn_that_fails_leaves_the_withdrawal_paid(self):
+        self._legacy_in_drawdown()
+        chain_write = self.m._chain_write
+
+        def busy(operation, *args, **kwargs):
+            if operation == "burn":
+                raise CollateralBusyError("another transaction is in progress")
+            return chain_write(operation, *args, **kwargs)
+
+        self.m.collateral_manager.burn.side_effect = RuntimeError("burn failed")
+        for busy_lock in (False, True):
+            with self.subTest(busy_lock=busy_lock), \
+                    patch.object(self.m, "_chain_write", side_effect=busy if busy_lock else chain_write):
+                processed = self.m.process_withdrawal_request(1_000.0, COLDKEY, LEGACY)
+                self.assertTrue(processed["successfully_processed"], processed)
+                self.assertGreater(processed["returned_amount"], 0.0)
+        self.m.force_deposit.assert_not_called()
+
+    def test_a_payout_that_may_have_landed_restores_and_burns_nothing(self):
+        self._legacy_in_drawdown()
+        slash = self.m.query_withdrawal_request(1_000.0, LEGACY)["slashed_amount"]
+        self.m._slack_notifier = MagicMock()
+        self.m.collateral_manager.withdraw.side_effect = PayoutUnconfirmedError("could not be read from the chain")
+        self.assertIn("could not be read from the chain", self._error(1_000.0, LEGACY))
+        self.assertEqual(self._sent(), ["slash", "withdraw"])
+        self.m.force_deposit.assert_not_called()
+        # An operator is told of the payout and of the slash taken with it
+        payout, slashed = [call.args[0] for call in self.m._slack_notifier.send_message.call_args_list]
+        self.assertIn("manual reconciliation", payout)
+        self.assertIn(f"{slash} Theta slashed", slashed)
 
 
 class TestEliminationSlash(TestBase):

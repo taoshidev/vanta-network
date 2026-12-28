@@ -25,8 +25,13 @@ from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMod
 from tests.vali_tests.base_objects.test_base import TestBase
 from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_bucket_enum import MinerBucket
+from vali_objects.enums.order_source_enum import OrderSource
+from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.utils.vali_utils import ValiUtils
-from vali_objects.vali_config import RPCConnectionMode, ValiConfig
+from vali_objects.vali_config import RPCConnectionMode, TradePair, ValiConfig
+from vali_objects.vali_dataclasses.order import Order
+from vali_objects.vali_dataclasses.position import Position
+from vali_objects.vali_dataclasses.price_source import PriceSource
 from time_util.time_util import TimeUtil
 
 
@@ -943,6 +948,42 @@ class TestEntityCollateral(TestBase):
         self.assertAlmostEqual(self.entity_collateral_client.compute_entity_required_collateral(
             entity_hotkey, include_pending=True), ValiConfig.margin_theta(self.max_slash_100k))
 
+    def test_a_real_promotion_leaves_the_loss_it_closed_owed(self):
+        """Through the servers: the loss a promotion realizes stays owed once its position is archived, and a loss on
+        the new account comes on top of it, at the Grow multiplier."""
+        entity_hotkey, synthetic_hotkey, info = self._register_entity_with_subaccount()
+        self.entity_client.set_reg_fee_time(entity_hotkey, info["subaccount_id"], TimeUtil.now_in_millis())
+        self._set_collateral_cache(entity_hotkey, 1_000.0)
+
+        def open_losing(loss):
+            now_ms = TimeUtil.now_in_millis()
+            position = Position(miner_hotkey=synthetic_hotkey, position_uuid=f"loses {loss}", open_ms=now_ms,
+                                trade_pair=TradePair.BTCUSDC, position_type=OrderType.LONG, account_size=100_000)
+            quote = PriceSource(start_ms=now_ms, bid=60_000.0 - loss, ask=60_000.0 - loss)
+            position.add_order(Order(price=60_000.0, processed_ms=now_ms, order_uuid=f"order {loss}", quantity=1.0,
+                                     trade_pair=TradePair.BTCUSDC, order_type=OrderType.LONG, leverage=0.6,
+                                     value=60_000.0, quote_usd_rate=1.0, price_sources=[quote]))
+            self.position_client.save_miner_position(position)
+
+        def owed():
+            return self.entity_collateral_client.compute_entity_required_collateral(entity_hotkey, include_pending=True)
+
+        open_losing(1_000.0)
+        now_ms = TimeUtil.now_in_millis()
+        for time_ms, pro_size in ((now_ms, 500_000), (now_ms + 1, None)):  # the transition, then Grow
+            moved, message = self.challenge_period_client.promote_subaccount(synthetic_hotkey, time_ms, pro_size)
+            self.assertTrue(moved, message)
+        self.assertEqual(self.position_client.get_positions_for_one_hotkey(synthetic_hotkey), [])
+        promotion = self._expected_promotion_fee(500_000, 100_000)
+        self.assertAlmostEqual(owed(), promotion + ValiConfig.margin_theta(1_000.0))
+
+        open_losing(400.0)
+        self.position_client.close_all_positions(
+            synthetic_hotkey, TimeUtil.now_in_millis(), OrderSource.SUBACCOUNT_PROMOTION)
+        self.assertAlmostEqual(owed(), promotion + ValiConfig.margin_theta(1_000.0) + ValiConfig.margin_theta(
+            400.0, multiplier=ValiConfig.grow_payout_multiplier()))
+        self.position_client.wipe_hotkey(synthetic_hotkey, wipe_positions=True)
+
     def test_elimination_manager_has_entity_collateral_client(self):
         """Test that EliminationManager creates an EntityCollateralClient."""
 
@@ -1424,7 +1465,8 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.manager = manager = EntityCollateralManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
         manager._slash_tracking, manager._collateral_cache = {}, {}
         manager._unconfirmed_slashes, manager._slashing_theta = {}, {}
-        self.addCleanup(lambda: os.path.exists(manager._unconfirmed_file) and os.remove(manager._unconfirmed_file))
+        self.addCleanup(lambda: [os.remove(file) for file in (manager._unconfirmed_file, manager._slash_file)
+                                 if os.path.exists(file)])
         manager._entity_client = MagicMock()
         manager._entity_client.get_entity_data.side_effect = lambda _: self._entity()
         manager._entity_client.get_all_entities.side_effect = lambda: {self.ENTITY: self._entity()}
@@ -1790,6 +1832,168 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.assertAlmostEqual(self.manager.compute_entity_required_collateral(self.ENTITY), margin)
         self.assertFalse(self._withdraw(500.0)["successfully_processed"])
         self.assertTrue(self._withdraw(500.0 - margin - 0.01)["successfully_processed"])
+
+    GROW_MULTIPLIER = 1.5
+    PROMOTED = (MinerBucket.PRO_CHALLENGE_TRANSITION, MinerBucket.PRO_CHALLENGE_FROM_STANDARD)
+
+    def _trading(self, *path):
+        """The funded subaccount on positions and a bucket history of its own, moved through these buckets."""
+        self._only_the_funded_subaccount()
+        self.subaccounts[1].update(standard_account_size=100_000, payout_scale=self.GROW_MULTIPLIER)
+        self.live, self.archive, self.history, self.now = [], [], [], 0
+        self.manager._position_client.get_positions_for_one_hotkey.side_effect = (
+            lambda hotkey, only_open_positions=False, archived_positions=False:
+            [] if hotkey != self.FUNDED or only_open_positions
+            else self.live + (self.archive if archived_positions else []))
+        self.manager._challenge_period_client.get_bucket_history.side_effect = (
+            lambda hotkey: self.history if hotkey == self.FUNDED else None)
+        self._promote(*path)
+
+    def _promote(self, *path):
+        """As the challenge period does it: a bucket that switches the account archives its positions."""
+        for bucket in path:
+            self.now += 1
+            if bucket.switches_account:
+                self.archive, self.live = self.archive + self.live, []
+            self.history = self.history + [{"bucket": bucket.value, "start_time_ms": self.now, "reverted_ms": None}]
+            self._move_to(bucket)
+
+    def _lose(self, usd):
+        self.now += 1
+        self.live = self.live + [SimpleNamespace(position_uuid=str(self.now), open_ms=self.now, realized_pnl=-usd)]
+
+    def _slash(self):
+        """The theta one pass takes."""
+        before = self.balance
+        self.manager.process_pending_slashes()
+        return before - self.balance
+
+    def _grow_theta(self, usd):
+        return ValiConfig.margin_theta(usd, multiplier=self.GROW_MULTIPLIER)
+
+    def test_a_loss_after_a_promotion_adds_to_the_ones_before_it(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(1_400.0), places=6)
+        self._promote(*self.PROMOTED)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+        self._lose(1_300.0)
+        self.assertAlmostEqual(self._owed(), self._grow_theta(1_300.0))
+        self.assertFalse(self._withdraw(self.balance)["successfully_processed"])
+        self.assertAlmostEqual(self._slash(), self._grow_theta(1_300.0), places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+        # One cap over the subaccount's life; a promotion to PRO_FUNDED keeps the account and raises the cap
+        self._lose(9_000.0)
+        self.assertAlmostEqual(self._slash(), self._grow_theta(self.MAX_SLASH_USD - 2_700.0), places=6)
+        self.manager._miner_account_client.get_miner_account_size.return_value = 200_000
+        self._promote(MinerBucket.PRO_FUNDED)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(self.MAX_SLASH_USD, pro_funded=True), places=6)
+
+    def test_what_a_promotion_closes_at_a_loss_is_slashed_without_the_multiplier(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        self._slash()
+        self._lose(600.0)
+        self._promote(*self.PROMOTED)
+        self._lose(300.0)
+        owed = ValiConfig.margin_theta(600.0) + self._grow_theta(300.0)
+        self.assertAlmostEqual(self._owed(), owed)
+        self.assertAlmostEqual(self._slash(), owed, places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+    def test_the_losses_of_a_challenge_are_never_slashed(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE)
+        self._lose(3_000.0)
+        self._promote(MinerBucket.SUBACCOUNT_FUNDED)
+        self.assertAlmostEqual(self._slash(), 0.0)
+        # Nor is the archive read before there is a loss in it that counts
+        self.assertNotIn(True, [call.kwargs.get("archived_positions")
+                                for call in self.manager._position_client.get_positions_for_one_hotkey.call_args_list])
+        self._lose(100.0)
+        self._promote(*self.PROMOTED)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(100.0), places=6)
+
+    def test_a_loss_missed_before_archived_losses_counted_is_not_charged(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        self._lose(600.0)
+        self._promote(*self.PROMOTED)
+        self._lose(1_300.0)
+        self.manager._slash_tracking[self.FUNDED] = {"cumulative_realized_loss": 1_400.0, "cumulative_slashed": 1_400.0}
+        self.assertAlmostEqual(self._owed(), 0.0)
+
+        # Kept on disk, so a loss made before the next pass is still one after it
+        self._lose(200.0)
+        self.manager._slash_tracking = self.manager._load_slash_tracking_from_disk()
+        self.assertAlmostEqual(self._slash(), self._grow_theta(200.0), places=6)
+        self.manager._slash_tracking = self.manager._load_slash_tracking_from_disk()
+        self._lose(50.0)
+        self.assertAlmostEqual(self._slash(), self._grow_theta(50.0), places=6)
+
+    def test_nothing_is_decided_on_an_archive_that_cannot_be_read(self):
+        """The loss the promotion closed is charged once it can be read, or left as missed for a record from before."""
+        for tracked, usd in ((None, 600.0),
+                             ({"cumulative_realized_loss": 1_400.0, "cumulative_slashed": 1_400.0}, 0.0)):
+            with self.subTest(tracked=tracked):
+                self.manager._slash_tracking.clear()
+                self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+                self._lose(1_400.0)
+                self._slash()
+                if tracked:
+                    self.manager._slash_tracking[self.FUNDED] = tracked
+                self._lose(600.0)
+                self._promote(*self.PROMOTED)
+                history = self.manager._challenge_period_client.get_bucket_history
+                read, history.side_effect = history.side_effect, ConnectionError("down")
+                self.assertAlmostEqual(self._slash(), 0.0)
+                history.side_effect = read
+                self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(usd), places=6)
+                self._lose(250.0)
+                self.assertAlmostEqual(self._slash(), self._grow_theta(250.0), places=6)
+
+    def test_a_rounding_difference_is_not_slashed(self):
+        self._trading(MinerBucket.SUBACCOUNT_FUNDED)
+        self.manager._slash_tracking[self.FUNDED] = {"cumulative_realized_loss": 1_400.0000000000002,
+                                                     "cumulative_slashed": 1_400.0}
+        self.manager.process_pending_slashes()
+        self.contract.collateral_manager.slash.assert_not_called()
+
+    def test_a_pass_during_a_promotion_charges_each_loss_once(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        # Archived, the new bucket not recorded yet
+        self.archive, self.live = self.archive + self.live, []
+        self.assertAlmostEqual(self._slash(), 0.0)
+        self._promote(*self.PROMOTED)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(1_400.0), places=6)
+
+        # Archived between the read of the live positions and the read of the archive
+        self._lose(500.0)
+        self._promote(MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(200.0)
+        client = self.manager._position_client.get_positions_for_one_hotkey
+        read = client.side_effect
+
+        def archived_after_the_first_read(*args, **kwargs):
+            positions = read(*args, **kwargs)
+            self.archive, self.live = self.archive + self.live, []
+            return positions
+
+        client.side_effect = archived_after_the_first_read
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(700.0), places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+    def test_an_elimination_undone_starts_no_new_account(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(400.0)
+        self.now += 1
+        self.history = self.history + [{"bucket": bucket.value, "start_time_ms": self.now, "reverted_ms": None}
+                                       for bucket in (MinerBucket.ELIMINATED, MinerBucket.SUBACCOUNT_FUNDED)]
+        self._lose(100.0)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(500.0), places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
 
     def test_a_fee_held_while_it_is_checked_is_owed(self):
         """A withdrawal leaves a held fee in until it is released."""

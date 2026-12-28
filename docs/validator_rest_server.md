@@ -973,6 +973,8 @@ The signatures are hex without a `0x` prefix.
 - `version` (string): The vanta-cli version; an outdated one is rejected with a 400
 - `close_account` (bool, optional): A standard account's, or a fixed-size account's, consent to a withdrawal that closes it (one [Query Withdrawal](#query-withdrawal) answers with `closes_account: true`). Without it such a withdrawal is refused with the closing terms in `error_message`. With it, the mothership validator (the only one that processes a closing withdrawal) cancels any pending limit orders (every position must already be closed), records the elimination `ACCOUNT_CLOSED` with the slash, pays out the rest of the balance and answers `account_closed: true`. A closed hotkey never trades again, no operator reversal reopens it, and payouts it has not yet received are forfeited.
 
+Nothing is withdrawn when the slash of a withdrawal cannot be taken. A payout that fails goes back to the balance with its slash. If the chain cannot be read to tell whether the payout went through, `error_message` says so, and the amount stays off the balance until an operator settles it.
+
 A malformed SS58 key, a non-hex signature, a non-integer timestamp or an amount that is not a finite positive number is a 400.
 
 ### Get Collateral Balance

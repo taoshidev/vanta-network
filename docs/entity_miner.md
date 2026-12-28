@@ -240,6 +240,8 @@ if slash_delta > 0:
 
 The same losses on a `PRO_FUNDED` account slash half the theta (`/ 93.33`), and on a Grow account the theta times its payout multiplier (`× 2 / 46.67`, or `× 1.3`, `× 1.5` or `× 2` for a subaccount created at or after the promotion rules start).
 
+Losses add up over the subaccount's life, under one maximum: a new account after a promotion carries on from the losses before it. Losses realized when the promotion closes the old account's positions count too, without the Grow multiplier. Losses made in a challenge are never slashed.
+
 ### Slashing on Elimination
 
 ```
