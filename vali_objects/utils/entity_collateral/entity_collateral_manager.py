@@ -237,7 +237,8 @@ class EntityCollateralManager(CacheController):
         Load the slash tracking data from disk.
 
         Returns:
-            Dict mapping synthetic_hotkey -> {cumulative_realized_loss, cumulative_slashed}.
+            Dict mapping synthetic_hotkey -> {cumulative_realized_loss, cumulative_slashed}, with eliminated_bucket and
+            eliminated_max_slash for a subaccount eliminated owing its slash (see try_slash_on_elimination).
         """
         try:
             data = ValiUtils.get_vali_json_file_dict(self._slash_file)
@@ -250,6 +251,9 @@ class EntityCollateralManager(CacheController):
                             "cumulative_realized_loss": float(v.get("cumulative_realized_loss", 0.0)),
                             "cumulative_slashed": float(v.get("cumulative_slashed", 0.0)),
                         }
+                        if v.get("eliminated_bucket"):
+                            result[k]["eliminated_bucket"] = str(v["eliminated_bucket"])
+                            result[k]["eliminated_max_slash"] = float(v.get("eliminated_max_slash", 0.0))
                     else:
                         # Legacy format: synthetic_hotkey -> cumulative_slashed_usd
                         result[k] = {
@@ -307,9 +311,14 @@ class EntityCollateralManager(CacheController):
 
         subaccounts = entity_data.get("subaccounts", {})
         total_required_theta = 0.0
+        # In one call: an entity can have thousands of subaccounts
+        buckets = self._challenge_period_client.get_miner_buckets(
+            [sa["synthetic_hotkey"] for sa in subaccounts.values() if sa.get("synthetic_hotkey")])
 
         for sa_id, sa_info in subaccounts.items():
-            if sa_info.get("status") != "active" or sa_info.get("reg_fee_theta", 0) == 0:
+            # An entity can mark its own subaccount eliminated, which closes none of its positions: the bucket and the
+            # open positions decide the margin, and an elimination that went through leaves the bucket ELIMINATED
+            if sa_info.get("status") not in ("active", "eliminated") or sa_info.get("reg_fee_theta", 0) == 0:
                 continue
 
             synthetic_hotkey = sa_info.get("synthetic_hotkey")
@@ -317,7 +326,7 @@ class EntityCollateralManager(CacheController):
                 continue
 
             # Only funded subaccounts require margin; skip challenge, unknown, or other buckets
-            bucket = self._challenge_period_client.get_miner_bucket(synthetic_hotkey)
+            bucket = buckets.get(synthetic_hotkey)
             if bucket is None or not bucket.is_subaccount_earning:
                 continue
 
@@ -587,10 +596,31 @@ class EntityCollateralManager(CacheController):
         cumulative_slashed = self.get_cumulative_slashed(hotkey)
         remaining = max(0.0, max_slash - cumulative_slashed)
 
-        if remaining <= 0:
-            return 0.0
+        # The subaccount leaves its bucket right after this, before the daemon takes the slash: what it is owed on is
+        # kept with the debt. Without it (eliminated before this was recorded) an eliminated subaccount owes nothing.
+        with self._slash_lock:
+            if remaining <= 0:
+                tracking = self._slash_tracking.get(hotkey, {})
+                tracking.pop("eliminated_bucket", None)
+                tracking.pop("eliminated_max_slash", None)
+                return 0.0
+            if bucket is not None:
+                tracking = self._slash_tracking.setdefault(hotkey, {
+                    "cumulative_realized_loss": 0.0,
+                    "cumulative_slashed": 0.0,
+                })
+                tracking["eliminated_bucket"] = bucket.value
+                tracking["eliminated_max_slash"] = max_slash
 
         return self.slash_on_realized_loss(entity_hotkey, hotkey, remaining)
+
+    def _elimination_debt(self, synthetic_hotkey: str) -> Tuple[MinerBucket | None, float]:
+        """The bucket a subaccount was eliminated in and the most it can be slashed for, as try_slash_on_elimination
+        recorded them; (None, 0.0) when it recorded none."""
+        with self._slash_lock:
+            tracking = self._slash_tracking.get(synthetic_hotkey) or {}
+            bucket, max_slash = tracking.get("eliminated_bucket"), tracking.get("eliminated_max_slash", 0.0)
+        return (MinerBucket(bucket), max_slash) if bucket else (None, 0.0)
 
     def _compute_realized_loss_from_positions(self, synthetic_hotkey: str) -> float:
         """
@@ -651,12 +681,17 @@ class EntityCollateralManager(CacheController):
         buckets = self._challenge_period_client.get_miner_buckets(list(eligible_hotkeys))
         for synthetic_hotkey in eligible_hotkeys:
             bucket = buckets.get(synthetic_hotkey)
-            if not bucket or not bucket.is_subaccount_earning:
+            if bucket == MinerBucket.ELIMINATED:
+                # Owed until it is taken, on the bucket it was eliminated in; the queued loss is already all of it
+                bucket, max_slash = self._elimination_debt(synthetic_hotkey)
+                computed_loss = 0.0
+            elif bucket and bucket.is_subaccount_earning:
+                max_slash = self.get_max_slash(synthetic_hotkey, bucket, records.get(synthetic_hotkey))
+                computed_loss = self._compute_realized_loss_from_positions(synthetic_hotkey) if max_slash > 0 else 0.0
+            else:
                 continue
-            max_slash = self.get_max_slash(synthetic_hotkey, bucket, records.get(synthetic_hotkey))
-            if max_slash <= 0:
+            if bucket is None or max_slash <= 0:
                 continue
-            computed_loss = self._compute_realized_loss_from_positions(synthetic_hotkey)
             # Held for the record alone: the lookups above are RPC calls, and every margin calculation takes this lock
             with self._slash_lock:
                 tracking = self._slash_tracking.setdefault(synthetic_hotkey, {
