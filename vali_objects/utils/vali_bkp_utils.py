@@ -353,6 +353,11 @@ class ValiBkpUtils:
         return ValiConfig.BASE_DIR + f"{suffix}/validation/entity_slash_tracking.json"
 
     @staticmethod
+    def get_entity_unconfirmed_slashes_file_location(running_unit_tests=False) -> str:
+        suffix = ValiBkpUtils.get_test_dir_suffix(running_unit_tests)
+        return ValiConfig.BASE_DIR + f"{suffix}/validation/entity_unconfirmed_slashes.json"
+
+    @staticmethod
     def get_hl_backup_watermarks_path() -> str:
         return ValiConfig.BASE_DIR + "/validation/hl_backup_poll_watermarks.json"
 

@@ -5496,9 +5496,8 @@ class ValidatorRestServer(BaseRestServer, RPCServerBase):
     @staticmethod
     def _signed_by_hotkey(hotkey: str, message: bytes, signature_hex) -> bool:
         """
-        Whether signature_hex is the hotkey's own signature of message. What takes collateral held under a hotkey needs
-        it besides the coldkey's: owning a hotkey on chain does not show that the caller holds its key. The hotkey must
-        be in its standard SS58 form, the one its records are kept under (the same key can be written in others).
+        Whether signature_hex is the hotkey's own signature of message, with the hotkey in its standard SS58 form
+        (prefix 42), the one its records are kept under.
         """
         try:
             keypair = Keypair(ss58_address=hotkey)

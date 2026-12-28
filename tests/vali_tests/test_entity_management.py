@@ -1813,7 +1813,7 @@ class TestSubaccountCreationRollback(unittest.TestCase):
         self.assertAlmostEqual(balance[0], 20.0)
 
     def test_fees_are_held_from_before_the_balance_check_until_they_are_recorded(self):
-        """So that a withdrawal checked in between leaves them in (TestWhatAnEntityOwes)."""
+        """The creation's hold and the promotion's, each released once the record holds its fee."""
         from unittest.mock import MagicMock
 
         client = self.manager._entity_collateral_client

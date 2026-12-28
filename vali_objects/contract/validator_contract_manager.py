@@ -16,6 +16,7 @@ import os
 import math
 import threading
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from dataclasses import replace
@@ -2481,7 +2482,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         try:
             logger.info("Received withdrawal request")
             with self._account_lock(miner_hotkey):
-                # From before the check until the transfer has landed or failed, an entity cannot spend it elsewhere
+                # Kept out of the entity's cached balance until the transfer has landed or failed
                 self._entity_collateral_client.set_withdrawing_theta(miner_hotkey, amount)
                 try:
                     query_result = self.query_withdrawal_request(amount, miner_hotkey)
@@ -2610,7 +2611,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         slash_amount = min(current_balance_theta, self.max_theta) * slash_proportion
         return self.slash_miner_collateral(miner_hotkey, slash_amount)
 
-    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float, in_full: bool = False) -> bool:
+    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float, in_full: bool = False,
+                               op_id: Optional[str] = None) -> bool:
         """
         Slash miner's collateral by a raw theta amount
 
@@ -2618,11 +2620,92 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             miner_hotkey: miner hotkey to slash from
             in_full: take the whole amount or nothing (what an entity owes, which a part of it does not settle),
                 instead of what the balance and max theta allow
+            op_id: the caller's id for this slash, for get_slash_outcome when the call raises before it returns
 
         Non-mothership validators only log the slash and burn they would perform and return True,
         so callers proceed as they do on the mothership. They do so with in_full too: the balance they
         read may be what the mothership's slash left.
         """
+        if op_id is None:
+            return self._slash_miner_collateral(miner_hotkey, slash_amount, in_full, self._new_op_id())
+        self._set_slash_outcome(op_id, self.SLASH_IN_PROGRESS)
+        try:
+            landed = self._slash_miner_collateral(miner_hotkey, slash_amount, in_full, op_id)
+        except BaseException:
+            # Once sent, a slash that raised may still land
+            sent = self._slash_outcome_in_memory(op_id) == self.SLASH_SENT
+            self._set_slash_outcome(op_id, self.SLASH_UNKNOWN if sent else self.SLASH_NOT_LANDED)
+            raise
+        self._set_slash_outcome(op_id, self.SLASH_LANDED if landed else self.SLASH_NOT_LANDED)
+        return landed
+
+    # What get_slash_outcome answers. In memory a slash is in progress, then sent once it is journaled as started
+    SLASH_IN_PROGRESS, SLASH_SENT = "in_progress", "sent"
+    SLASH_LANDED, SLASH_NOT_LANDED, SLASH_UNKNOWN = "landed", "not_landed", "unknown"
+    # The newest outcomes kept in memory; a caller asks within one entity collateral pass
+    SLASH_OUTCOMES_KEPT = 10_000
+    # Class-level, as the signing lock: one process slashes
+    _slash_outcomes: "OrderedDict[str, str]" = OrderedDict()
+    _slash_outcomes_lock = threading.Lock()
+
+    def _set_slash_outcome(self, op_id: str, outcome: str) -> None:
+        cls = ValidatorContractManager
+        with cls._slash_outcomes_lock:
+            cls._slash_outcomes[op_id] = outcome
+            cls._slash_outcomes.move_to_end(op_id)
+            while len(cls._slash_outcomes) > self.SLASH_OUTCOMES_KEPT:
+                cls._slash_outcomes.popitem(last=False)
+
+    def _slash_outcome_in_memory(self, op_id: str) -> Optional[str]:
+        with ValidatorContractManager._slash_outcomes_lock:
+            return ValidatorContractManager._slash_outcomes.get(op_id)
+
+    def get_slash_outcome(self, op_id: str) -> str:
+        """
+        Whether the slash sent with op_id landed, for a caller whose slash_miner_collateral call raised: landed,
+        not_landed, in_progress (still running, sent or not) or unknown (sent, and neither confirmed nor
+        refuted; an operator compares it with the chain). An op this process has not seen is read from the
+        journal, which a restart keeps: no record of it means nothing was sent.
+        """
+        outcome = self._slash_outcome_in_memory(op_id)
+        if outcome == self.SLASH_SENT:
+            return self.SLASH_IN_PROGRESS
+        if outcome is not None:
+            return outcome
+        event = self._journal_last_event(op_id)
+        if event == "succeeded":
+            return self.SLASH_LANDED
+        if event in (None, "failed"):
+            return self.SLASH_NOT_LANDED
+        return self.SLASH_UNKNOWN  # started and cut short (abandoned), critical, or the journal unreadable
+
+    def _journal_last_event(self, op_id: str) -> Optional[str]:
+        """The last event the journal, rotated files included, holds for op_id: None when it holds none, "unreadable"
+        when it cannot be read."""
+        path = getattr(self, "_journal_path", None)
+        if not path:
+            return "unreadable"
+        last = None
+        try:
+            for file in [f"{path}.{i}" for i in range(self.JOURNAL_KEEP_ROTATED, 0, -1)] + [path]:
+                if not os.path.exists(file):
+                    continue
+                with open(file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        if op_id not in line:
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except Exception:
+                            continue
+                        if record.get("op_id") == op_id:
+                            last = record.get("event")
+        except Exception as e:
+            logger.error(f"Failed to read the collateral journal for op {op_id}: {e}")
+            return "unreadable"
+        return last
+
+    def _slash_miner_collateral(self, miner_hotkey: str, slash_amount: float, in_full: bool, op_id: str) -> bool:
         if slash_amount is None or slash_amount < 0:
             logger.error(f"Invalid collateral slash amount: {slash_amount}")
             return False
@@ -2646,7 +2729,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             return True
 
         # Call collateral SDK slash method
-        op_id = self._new_op_id()
         owner_address = ValiUtils.get_secret("collateral_owner_address")
         owner_private_key = ValiUtils.get_secret("collateral_owner_private_key")
         vault_password = ValiUtils.get_secret("gcp_vali_pw_name")
@@ -2676,6 +2758,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
 
                 logger.info(f"Processing slash of {slash_amount} Theta from {miner_hotkey} (op {op_id})")
                 slash_amount_rao = int(slash_amount * 10 ** 9)
+                if self._slash_outcome_in_memory(op_id) == self.SLASH_IN_PROGRESS:
+                    self._set_slash_outcome(op_id, self.SLASH_SENT)
                 self._journal(op_id, "slash", "started", miner_hotkey, amount_theta=slash_amount)
                 try:
                     self.collateral_manager.slash(

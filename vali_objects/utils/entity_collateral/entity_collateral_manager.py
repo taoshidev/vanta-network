@@ -94,10 +94,14 @@ class EntityCollateralManager(CacheController):
         self._withdrawing: Dict[str, Tuple[float, int]] = {}
         # Fee checked but not recorded yet: token -> (entity_hotkey, theta, when held)
         self._held: Dict[str, Tuple[str, float, int]] = {}
+        # Slash marked but not known to have landed or not: entity_hotkey -> the slash and the marks it made, kept on
+        # disk until the contract's outcome for it settles it (see _settle_unconfirmed_slash)
+        self._unconfirmed_slashes: Dict[str, dict] = {}
 
         # File locations
         self._cache_file = ValiBkpUtils.get_entity_collateral_cache_file_location(running_unit_tests)
         self._slash_file = ValiBkpUtils.get_entity_slash_tracking_file_location(running_unit_tests)
+        self._unconfirmed_file = ValiBkpUtils.get_entity_unconfirmed_slashes_file_location(running_unit_tests)
 
         # Fallback intraday drawdown threshold, used when a subaccount's bucket is unknown.
         # A bucket's own threshold is the elimination threshold actually applied to it, so it is
@@ -107,6 +111,10 @@ class EntityCollateralManager(CacheController):
         # Load persisted state from disk
         self._collateral_cache = self._load_cache_from_disk()
         self._slash_tracking = self._load_slash_tracking_from_disk()
+        self._unconfirmed_slashes = self._load_unconfirmed_slashes()
+        # Owed until settled: the marks have taken it out of the pending slashes
+        for entity_hotkey, record in self._unconfirmed_slashes.items():
+            self._slashing_theta[entity_hotkey] = record["theta"]
 
         logger.info(
             f"[ENTITY_COLLATERAL] Initialized with {len(self._collateral_cache)} cached entities, "
@@ -134,9 +142,8 @@ class EntityCollateralManager(CacheController):
             try:
                 balance_theta = self._contract_client.get_miner_collateral_balance(entity_hotkey)
                 if balance_theta is not None:
-                    # Fees still to be slashed stay reserved; an entity that owes more than it holds has nothing left
-                    fees_theta, losses_theta = self._pending_theta(entity_hotkey)
-                    balance_theta = 0.0 if fees_theta + losses_theta > balance_theta else balance_theta - fees_theta
+                    # Fees and realized losses still to be slashed are taken off the cached balance
+                    balance_theta = max(0.0, balance_theta - sum(self._pending_theta(entity_hotkey)))
                     with self._cache_lock:
                         self._collateral_cache[entity_hotkey] = balance_theta
                     refreshed += 1
@@ -166,9 +173,8 @@ class EntityCollateralManager(CacheController):
 
     def set_withdrawing_theta(self, entity_hotkey: str, theta: float) -> None:
         """
-        Take theta off the cached balance while its withdrawal is checked and sent, 0 once that is over, so that the
-        entity cannot spend it on a subaccount meanwhile. Set before the withdrawal reads what the entity owes: a
-        subaccount is then paid from what the withdrawal leaves, or its fee is among what the withdrawal must leave.
+        Take theta off the cached balance while its withdrawal is checked and sent, 0 once that is over. Set before the
+        withdrawal reads what the entity owes.
         """
         with self._cache_lock:
             self._withdrawing.pop(entity_hotkey, None)
@@ -178,8 +184,7 @@ class EntityCollateralManager(CacheController):
     def hold_collateral(self, entity_hotkey: str, theta: float) -> Optional[str]:
         """
         Count a fee as owed, for a withdrawal, from before the entity's balance is checked for it until
-        release_collateral once it is recorded or refused. Taken under the lock set_withdrawing_theta takes: a withdrawal
-        begun first is seen by the check, and one begun later sees the hold.
+        release_collateral once it is recorded or refused. Taken under the lock set_withdrawing_theta takes.
         """
         if theta <= 0:
             return None
@@ -309,6 +314,19 @@ class EntityCollateralManager(CacheController):
         except Exception as e:
             logger.error(f"[ENTITY_COLLATERAL] Failed to save slash tracking to disk: {e}")
 
+    def _load_unconfirmed_slashes(self) -> Dict[str, dict]:
+        try:
+            data = ValiUtils.get_vali_json_file_dict(self._unconfirmed_file)
+            if isinstance(data, dict):
+                return {k: v for k, v in data.items() if isinstance(v, dict) and v.get("op_id")}
+        except Exception as e:
+            logger.warning(f"[ENTITY_COLLATERAL] Failed to load unconfirmed slashes from disk: {e}")
+        return {}
+
+    def _save_unconfirmed_slashes(self) -> None:
+        """Raises when the file is not written: a slash is not sent unless its marks can be put back after a restart."""
+        ValiBkpUtils.write_file(self._unconfirmed_file, dict(self._unconfirmed_slashes))
+
     # ==================== Cross-Margin Calculation ====================
 
     def compute_entity_required_collateral(self, entity_hotkey: str, include_pending: bool = False) -> float:
@@ -333,7 +351,7 @@ class EntityCollateralManager(CacheController):
             entity_hotkey: The entity's hotkey.
             include_pending: Add what the entity owes and process_pending_slashes has not taken yet (fees and
                 realized losses, and fees held while they are checked): what a withdrawal must leave in the on-chain
-                balance. The cached balance already has the fees taken off.
+                balance. The cached balance already has the fees and losses taken off.
 
         Returns:
             Total required collateral in theta.
@@ -371,10 +389,9 @@ class EntityCollateralManager(CacheController):
             total_required_theta += ValiConfig.margin_theta(margin_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
 
         if include_pending:
-            # A hold is released only once its fee is recorded, so it is read before the records
+            # Fees held, read before the pending ones
             total_required_theta += self._held_theta(entity_hotkey)
-            # The slash under way is recorded before its marks take it out of the pending ones and dropped after a
-            # failed slash puts them back, so it is read before and after them
+            # The slash under way, read before and after the pending ones
             slashing_theta = self._slashing_theta.get(entity_hotkey, 0.0)
             total_required_theta += sum(self._pending_theta(entity_hotkey))
             total_required_theta += max(slashing_theta, self._slashing_theta.get(entity_hotkey, 0.0))
@@ -781,6 +798,11 @@ class EntityCollateralManager(CacheController):
 
         for entity_hotkey, entity_data in all_entities.items():
             try:
+                if entity_hotkey in self._unconfirmed_slashes:
+                    if not self._settle_unconfirmed_slash(entity_hotkey):
+                        continue  # nothing more is sent for it until its last slash is known to have landed or not
+                    # Its marks may have been put back
+                    entity_data = self._entity_client.get_entity_data(entity_hotkey)
                 self._slashing_theta.pop(entity_hotkey, None)
                 pending_reg_theta, pending_pro_theta, pending_loss_usd, pending_loss_theta = (
                     self._pending_slashes(entity_data))
@@ -795,21 +817,54 @@ class EntityCollateralManager(CacheController):
                 # Mark before slash so that if the process crashes after the on-chain
                 # call succeeds but before tracking is written, we don't double-slash.
                 # On failure we revert both marks so the slash is retried next iteration.
-                # A withdrawal leaves it in until it lands or its marks are reverted; if the slash
-                # call raises, whether it landed is not known and that lasts until the next pass.
-                self._slashing_theta[entity_hotkey] = theta_slash
-                now_ms = TimeUtil.now_in_millis()
-                for subaccount_id in pending_reg_theta:
-                    self._entity_client.set_reg_fee_time(entity_hotkey, subaccount_id, now_ms)
-                for subaccount_id in pending_pro_theta:
-                    self._entity_client.set_pro_fee_pending(entity_hotkey, subaccount_id, 0.0)
+                # A withdrawal leaves it in until it lands or its marks are reverted.
+                # The slash and its marks are recorded first: if marking or the slash call raises,
+                # or the process stops, the next pass asks the contract whether it landed and
+                # puts the marks back if it did not.
                 with self._slash_lock:
-                    for synthetic_hotkey, usd in pending_loss_usd.items():
-                        self._slash_tracking[synthetic_hotkey]["cumulative_slashed"] += usd
-                self._save_slash_tracking_to_disk()
+                    slashed_before = {hk: self._slash_tracking[hk]["cumulative_slashed"] for hk in pending_loss_usd}
+                record = {
+                    "op_id": uuid.uuid4().hex,
+                    "theta": theta_slash,
+                    "reg_fees": sorted(pending_reg_theta),
+                    "pro_fees": [[subaccount_id, theta] for subaccount_id, theta in pending_pro_theta.items()],
+                    "slashed_before": slashed_before,
+                }
+                self._slashing_theta[entity_hotkey] = theta_slash
+                self._unconfirmed_slashes[entity_hotkey] = record
+                try:
+                    self._save_unconfirmed_slashes()
+                except Exception:
+                    self._unconfirmed_slashes.pop(entity_hotkey, None)
+                    self._slashing_theta.pop(entity_hotkey, None)
+                    raise
+                sent = False
+                try:
+                    now_ms = TimeUtil.now_in_millis()
+                    for subaccount_id in pending_reg_theta:
+                        self._entity_client.set_reg_fee_time(entity_hotkey, subaccount_id, now_ms)
+                    for subaccount_id in pending_pro_theta:
+                        self._entity_client.set_pro_fee_pending(entity_hotkey, subaccount_id, 0.0)
+                    with self._slash_lock:
+                        for synthetic_hotkey, usd in pending_loss_usd.items():
+                            self._slash_tracking[synthetic_hotkey]["cumulative_slashed"] += usd
+                    self._save_slash_tracking_to_disk()
 
-                # In full: a balance that does not cover it leaves all of it owed
-                success = self._contract_client.slash_miner_collateral(entity_hotkey, theta_slash, in_full=True)
+                    # In full: a balance that does not cover it leaves all of it owed
+                    sent = True
+                    success = self._contract_client.slash_miner_collateral(entity_hotkey, theta_slash, in_full=True,
+                                                                           op_id=record["op_id"])
+                except Exception as e:
+                    if not sent:
+                        logger.error(f"[ENTITY_COLLATERAL] slash_pending_fees: marking the slash of entity "
+                                     f"{entity_hotkey} failed ({e}); nothing was sent, marks reverted")
+                        self._revert_slash_marks(entity_hotkey, record)
+                        self._drop_unconfirmed_slash(entity_hotkey)
+                        continue
+                    logger.error(f"[ENTITY_COLLATERAL] slash_pending_fees: the slash of {theta_slash:.4f} theta from "
+                                 f"entity {entity_hotkey} did not report back ({e}); settled once its outcome is known")
+                    self._settle_unconfirmed_slash(entity_hotkey)
+                    continue
                 if success:
                     refreshed += 1
                     total_theta_slashed += theta_slash
@@ -823,21 +878,14 @@ class EntityCollateralManager(CacheController):
                     logger.info(msg)
                 else:
                     # Revert every mark so the slash is retried on the next iteration.
-                    for subaccount_id in pending_reg_theta:
-                        self._entity_client.set_reg_fee_time(entity_hotkey, subaccount_id, None)
-                    for subaccount_id, theta in pending_pro_theta.items():
-                        self._entity_client.set_pro_fee_pending(entity_hotkey, subaccount_id, theta)
-                    with self._slash_lock:
-                        for synthetic_hotkey, usd in pending_loss_usd.items():
-                            self._slash_tracking[synthetic_hotkey]["cumulative_slashed"] -= usd
-                    self._save_slash_tracking_to_disk()
+                    self._revert_slash_marks(entity_hotkey, record)
                     msg = (
                         f"[ENTITY_COLLATERAL] slash_pending_fees: on-chain slash failed for entity {entity_hotkey} "
                         f"({theta_slash:.4f} theta, subaccounts: "
                         f"{sorted(set(pending_reg_theta) | set(pending_pro_theta))}); marks reverted"
                     )
                     logger.error(msg)
-                self._slashing_theta.pop(entity_hotkey, None)
+                self._drop_unconfirmed_slash(entity_hotkey)
 
                 # Refresh collateral cache is called before slash pending
                 # need to offset cache until on-chain value is read in next daemon cycle
@@ -853,6 +901,57 @@ class EntityCollateralManager(CacheController):
             f"{total_theta_slashed:.4f} theta total"
         )
         return self._to_slack_message(slashed_per_entity=slashed_per_entity)
+
+    def _settle_unconfirmed_slash(self, entity_hotkey: str) -> bool:
+        """
+        Settle a slash whose call raised or whose pass was cut short, from the outcome the contract recorded for it:
+        landed keeps its marks, not landed puts them back so the next slash takes it again. Unknown (sent, then the
+        contract process stopped before it was confirmed, which its startup report alerts on) keeps the marks, so it
+        is never taken twice. False while it is still in progress, or the outcome cannot be read: the record stays.
+        """
+        record = self._unconfirmed_slashes[entity_hotkey]
+        try:
+            outcome = self._contract_client.get_slash_outcome(record["op_id"])
+        except Exception as e:
+            logger.warning(f"[ENTITY_COLLATERAL] Could not read the outcome of the slash of entity {entity_hotkey} "
+                           f"(op {record['op_id']}): {e}")
+            return False
+        if outcome == "in_progress":
+            return False
+        if outcome == "not_landed":
+            self._revert_slash_marks(entity_hotkey, record)
+            logger.warning(f"[ENTITY_COLLATERAL] The slash of {record['theta']:.4f} theta from entity {entity_hotkey} "
+                           f"(op {record['op_id']}) did not land; it is owed again")
+        elif outcome == "landed":
+            logger.info(f"[ENTITY_COLLATERAL] The slash of {record['theta']:.4f} theta from entity {entity_hotkey} "
+                        f"(op {record['op_id']}) landed")
+        else:
+            logger.error(f"[ENTITY_COLLATERAL] The slash of {record['theta']:.4f} theta from entity {entity_hotkey} "
+                         f"(op {record['op_id']}) has an unknown outcome ({outcome}); it is treated as landed. "
+                         f"Compare it with the chain and the collateral journal")
+        self._drop_unconfirmed_slash(entity_hotkey)
+        return True
+
+    def _revert_slash_marks(self, entity_hotkey: str, record: dict) -> None:
+        """Put back the marks of a slash that did not land. Each is set to what it was, so putting them back twice, or
+        ones never made (the pass stopped first), changes nothing."""
+        for subaccount_id in record["reg_fees"]:
+            self._entity_client.set_reg_fee_time(entity_hotkey, int(subaccount_id), None)
+        for subaccount_id, theta in record["pro_fees"]:
+            self._entity_client.set_pro_fee_pending(entity_hotkey, int(subaccount_id), theta)
+        with self._slash_lock:
+            for synthetic_hotkey, cumulative_slashed in record["slashed_before"].items():
+                if synthetic_hotkey in self._slash_tracking:
+                    self._slash_tracking[synthetic_hotkey]["cumulative_slashed"] = cumulative_slashed
+        self._save_slash_tracking_to_disk()
+
+    def _drop_unconfirmed_slash(self, entity_hotkey: str) -> None:
+        if self._unconfirmed_slashes.pop(entity_hotkey, None) is not None:
+            try:
+                self._save_unconfirmed_slashes()
+            except Exception as e:  # on a restart it is settled again, from the same outcome
+                logger.error(f"[ENTITY_COLLATERAL] Failed to save unconfirmed slashes: {e}")
+        self._slashing_theta.pop(entity_hotkey, None)
 
     def _get_loss_slash_usd(self, cumulative_realized_loss, cumulative_slashed, max_slash):
         target_slash = min(cumulative_realized_loss, max_slash)
@@ -913,6 +1012,9 @@ class EntityCollateralManager(CacheController):
             self._collateral_cache.clear()
         with self._slash_lock:
             self._slash_tracking.clear()
+        self._unconfirmed_slashes.clear()
+        self._slashing_theta.clear()
+        self._save_unconfirmed_slashes()
 
     def get_test_slash_file_path(self) -> str:
         """Test-only: Get the slash tracking file path for direct disk testing."""

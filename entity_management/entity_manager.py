@@ -923,8 +923,7 @@ class EntityManager(ValidatorBroadcastBase):
             pro_fee_theta = (ValiConfig.promotion_fee_theta(pro_account_size, account_size, intraday_drawdown_threshold)
                              if initial_bucket.is_pro and not collateral_exempt else 0)
 
-            # Verify collateral balance, read under the lock so that two creations at once cannot spend the same theta,
-            # and after the hold so that a withdrawal cannot spend it either
+            # Verify collateral balance under the entity lock, after holding the fee
             hold_fee(required_theta + pro_fee_theta)
             current_balance = self._entity_collateral_client.get_cached_collateral(entity_hotkey)
             try:

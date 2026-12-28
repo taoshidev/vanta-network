@@ -14,10 +14,11 @@ Tests the entity cross-margin collateral system including:
 - Elimination-driven slashing
 """
 import copy
+import os
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 from shared_objects.rpc.rpc_client_base import RPCCallTimeoutError
 from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMode
@@ -1373,7 +1374,8 @@ class TestProPromotionFeeSlashing(unittest.TestCase):
 
         manager.process_pending_slashes()
 
-        manager._contract_client.slash_miner_collateral.assert_called_once_with(self.ENTITY, self.PENDING_FEE, in_full=True)
+        manager._contract_client.slash_miner_collateral.assert_called_once_with(self.ENTITY, self.PENDING_FEE, in_full=True,
+                                                                                op_id=ANY)
         manager._entity_client.set_pro_fee_pending.assert_called_once_with(
             self.ENTITY, self.SUBACCOUNT_ID, 0.0
         )
@@ -1421,6 +1423,8 @@ class TestWhatAnEntityOwes(unittest.TestCase):
 
         self.manager = manager = EntityCollateralManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
         manager._slash_tracking, manager._collateral_cache = {}, {}
+        manager._unconfirmed_slashes, manager._slashing_theta = {}, {}
+        self.addCleanup(lambda: os.path.exists(manager._unconfirmed_file) and os.remove(manager._unconfirmed_file))
         manager._entity_client = MagicMock()
         manager._entity_client.get_entity_data.side_effect = lambda _: self._entity()
         manager._entity_client.get_all_entities.side_effect = lambda: {self.ENTITY: self._entity()}
@@ -1534,6 +1538,22 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.assertAlmostEqual(owed, self.OWED)
         self.assertAlmostEqual(self._owed(), 0.0)
 
+    def test_what_is_owed_for_a_loss_cannot_be_spent_on_another_subaccount(self):
+        """The funded subaccount has closed its positions, so it needs no margin, but its loss is still owed."""
+        self.manager.refresh_collateral_cache()
+        spendable = self.manager.get_cached_collateral(self.ENTITY)
+        self.assertAlmostEqual(spendable, 500.0 - self.OWED)
+        # Spending all of it on another subaccount's fee leaves the balance covering everything owed
+        self.subaccounts[2] = {"synthetic_hotkey": "entity_2", "status": "active", "reg_fee_theta": spendable,
+                               "reg_fee_slashed_ms": None, "pro_fee_theta_pending": 0.0}
+        self.manager._challenge_period_client.get_miner_buckets.side_effect = (
+            lambda hotkeys: {h: {self.FUNDED: MinerBucket.SUBACCOUNT_FUNDED}.get(h, MinerBucket.SUBACCOUNT_CHALLENGE)
+                             for h in hotkeys})
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 0.0)
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertIsNotNone(self.subaccounts[2]["reg_fee_slashed_ms"])
+
     def test_a_balance_that_does_not_cover_it_is_left_and_all_of_it_stays_owed(self):
         self.balance = 79.0
         self.manager.process_pending_slashes()
@@ -1556,16 +1576,103 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.assertAlmostEqual(self.balance, 2_000.0 - 1_500.0 - 60.0)
         self.assertEqual(self._marks(), (True, True, True))
 
-    def test_a_slash_that_does_not_report_back_is_held_back_until_the_next_pass(self):
+    def _slash_times_out(self, landed):
+        """The slash RPC times out while the contract carries on: it lands or not, and records which."""
+        real = self.contract
+        outcome = {"op_id": None}
+
+        def slash(hotkey, theta, in_full=False, op_id=None):
+            outcome["op_id"] = op_id
+            if landed:
+                real.slash_miner_collateral(hotkey, theta, in_full, op_id)
+            else:
+                real._set_slash_outcome(op_id, real.SLASH_NOT_LANDED)
+            raise RPCCallTimeoutError("ContractServer", "slash", 600.0)
+
         contract = self.manager._contract_client = MagicMock()
-        contract.slash_miner_collateral.side_effect = RPCCallTimeoutError("ContractServer", "slash", 600.0)
+        contract.slash_miner_collateral.side_effect = slash
+        contract.get_slash_outcome.side_effect = real.get_slash_outcome
+        return contract, outcome
+
+    def test_a_slash_that_does_not_report_back_is_held_back_until_the_next_pass(self):
+        contract, _ = self._slash_times_out(landed=True)
         self.manager.process_pending_slashes()
-        self.assertEqual(self._marks(), (True, True, True))  # it may have landed, so it is not sent again
-        self.assertAlmostEqual(self._owed(), self.OWED)
-        self.assertFalse(self._withdraw(500.0)["successfully_processed"])
+        self.assertEqual(self._marks(), (True, True, True))  # it landed, so it is not sent again
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
         self.manager.process_pending_slashes()
         contract.slash_miner_collateral.assert_called_once()
         self.assertAlmostEqual(self._owed(), 0.0)
+        self.assertEqual(self.manager._unconfirmed_slashes, {})
+
+    def test_a_slash_that_timed_out_and_did_not_land_is_owed_and_taken_again(self):
+        contract, _ = self._slash_times_out(landed=False)
+        self.manager.process_pending_slashes()
+        self.assertEqual(self._marks(), (False, False, False))
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertFalse(self._withdraw(500.0)["successfully_processed"])
+
+        self.manager._contract_client = self.contract
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.assertEqual(self._marks(), (True, True, True))
+
+    def test_a_slash_still_running_is_owed_and_not_sent_again(self):
+        contract, outcome = self._slash_times_out(landed=False)
+        contract.get_slash_outcome.side_effect = None
+        contract.get_slash_outcome.return_value = "in_progress"
+        self.manager.process_pending_slashes()
+        self.manager.process_pending_slashes()
+        contract.slash_miner_collateral.assert_called_once()
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertFalse(self._withdraw(420.01)["successfully_processed"])
+
+        # Once it ends without landing, the marks are put back and it is taken again
+        contract.get_slash_outcome.return_value = "not_landed"
+        contract.slash_miner_collateral.side_effect = self.contract.slash_miner_collateral
+        self.manager.process_pending_slashes()
+        self.assertEqual(contract.slash_miner_collateral.call_count, 2)
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.assertEqual(self._marks(), (True, True, True))
+
+    def test_marks_made_before_a_failure_to_send_are_put_back(self):
+        set_pro_fee_pending = self.manager._entity_client.set_pro_fee_pending.side_effect
+        calls = []
+
+        def fails_once(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise RuntimeError("entity server down")
+            return set_pro_fee_pending(*args)
+
+        self.manager._entity_client.set_pro_fee_pending.side_effect = fails_once
+        self.manager.process_pending_slashes()
+        self.assertEqual((self.balance, self._marks()), (500.0, (False, False, False)))
+        self.assertEqual(self.manager._unconfirmed_slashes, {})
+        self.assertAlmostEqual(self._owed(), self.OWED)
+
+    def test_a_slash_cut_short_by_a_restart_is_settled_after_it(self):
+        from vali_objects.utils.entity_collateral.entity_collateral_manager import EntityCollateralManager
+
+        contract, outcome = self._slash_times_out(landed=False)
+        contract.get_slash_outcome.side_effect = RuntimeError("contract server restarting")
+        self.manager.process_pending_slashes()
+        self.assertEqual(self._marks(), (True, True, True))
+
+        restarted = EntityCollateralManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
+        self.assertEqual(restarted._unconfirmed_slashes[self.ENTITY]["op_id"], outcome["op_id"])
+        self.assertAlmostEqual(restarted._slashing_theta[self.ENTITY], self.OWED)
+        for client in ("_entity_client", "_challenge_period_client", "_miner_account_client", "_position_client"):
+            setattr(restarted, client, getattr(self.manager, client))
+        restarted._slash_tracking = self.manager._slash_tracking
+        restarted._contract_client = self.contract
+        self.manager = restarted
+        self.assertAlmostEqual(self._owed(), self.OWED)
+
+        restarted.process_pending_slashes()  # not landed: put back, then taken
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertEqual(restarted._load_unconfirmed_slashes(), {})
 
     def test_a_slash_failing_while_a_withdrawal_is_checked_is_still_owed(self):
         marked = {"subaccounts": {i: {**s, "reg_fee_slashed_ms": 1, "pro_fee_theta_pending": 0.0}
@@ -1685,8 +1792,7 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.assertTrue(self._withdraw(500.0 - margin - 0.01)["successfully_processed"])
 
     def test_a_fee_held_while_it_is_checked_is_owed(self):
-        """A creation or promotion checks its fee and records it in separate steps: a withdrawal between them leaves
-        it in."""
+        """A withdrawal leaves a held fee in until it is released."""
         hold = self.manager.hold_collateral(self.ENTITY, 100.0)
         self.manager.hold_collateral("another entity", 50.0)
         self.assertAlmostEqual(self._owed(), self.OWED + 100.0)
@@ -1708,7 +1814,7 @@ class TestWhatAnEntityOwes(unittest.TestCase):
 
     def test_a_withdrawal_under_way_cannot_be_spent(self):
         self.manager.refresh_collateral_cache()
-        self.assertAlmostEqual(self._cached(), 450.0)
+        self.assertAlmostEqual(self._cached(), 420.0)
         while_sent = []
 
         def withdraw(amount, **_):
@@ -1720,8 +1826,8 @@ class TestWhatAnEntityOwes(unittest.TestCase):
 
         self.contract.collateral_manager.withdraw.side_effect = withdraw
         self.assertTrue(self._withdraw(400.0)["successfully_processed"])
-        self.assertEqual([round(theta, 6) for theta in while_sent], [50.0, 50.0])
-        self.assertAlmostEqual(self._cached(), 50.0)
+        self.assertEqual([round(theta, 6) for theta in while_sent], [20.0, 20.0])
+        self.assertAlmostEqual(self._cached(), 20.0)
 
     def test_a_withdrawal_that_is_refused_or_fails_can_be_spent_again(self):
         self.manager.refresh_collateral_cache()
@@ -1729,7 +1835,7 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         for amount in (500.0, 400.0):  # refused, then not sent
             with self.subTest(amount=amount):
                 self.assertFalse(self._withdraw(amount)["successfully_processed"])
-                self.assertAlmostEqual(self._cached(), 450.0)
+                self.assertAlmostEqual(self._cached(), 420.0)
 
     def test_a_withdrawal_whose_end_is_not_recorded_stands_and_lapses(self):
         self.manager.refresh_collateral_cache()
@@ -1742,19 +1848,19 @@ class TestWhatAnEntityOwes(unittest.TestCase):
 
         with patch.object(self.manager, "set_withdrawing_theta", side_effect=lose_the_end):
             self.assertTrue(self._withdraw(100.0)["successfully_processed"])
-        self.assertAlmostEqual(self._cached(), 250.0)
+        self.assertAlmostEqual(self._cached(), 220.0)
         later_ms = TimeUtil.now_in_millis() + self.manager.WITHDRAWAL_MAX_MS + 1
         with patch.object(TimeUtil, "now_in_millis", return_value=later_ms):
-            self.assertAlmostEqual(self._cached(), 350.0)
+            self.assertAlmostEqual(self._cached(), 320.0)
 
     def test_nothing_is_withdrawn_when_it_cannot_be_kept_from_being_spent(self):
         with patch.object(self.manager, "set_withdrawing_theta", side_effect=ConnectionError("collateral server down")):
             self.assertFalse(self._withdraw(100.0)["successfully_processed"])
         self.contract.collateral_manager.withdraw.assert_not_called()
 
-    def test_a_refresh_keeps_the_fees_reserved(self):
+    def test_a_refresh_keeps_the_fees_and_the_loss_reserved(self):
         self.manager.refresh_collateral_cache()
-        self.assertAlmostEqual(self.manager.get_cached_collateral(self.ENTITY), 500.0 - self.FEES)
+        self.assertAlmostEqual(self.manager.get_cached_collateral(self.ENTITY), 500.0 - self.OWED)
         self.manager.process_pending_slashes()
         self.manager.refresh_collateral_cache()
         self.assertAlmostEqual(self.manager.get_cached_collateral(self.ENTITY), 500.0 - self.OWED)

@@ -506,6 +506,53 @@ class TestSlashBurnProportion(TestBase):
                 else:
                     self.assertEqual(m.collateral_manager.slash.call_args.kwargs["amount"], int(slashed * 10 ** 9))
 
+    def test_the_outcome_of_a_slash_is_kept_for_a_caller_whose_call_raised(self):
+        import json, os, tempfile, uuid
+        from unittest.mock import patch
+
+        with patch.object(ValiUtils, "get_secret", return_value="secret"):
+            landed, refused = uuid.uuid4().hex, uuid.uuid4().hex
+            self.assertTrue(self._make_manager(500.0).slash_miner_collateral("5HK", 100.0, op_id=landed))
+            self.assertFalse(self._make_manager(50.0).slash_miner_collateral("5HK", 100.0, in_full=True, op_id=refused))
+
+            def raises_before_sending(*_):
+                raise RuntimeError("node down")
+            before = uuid.uuid4().hex
+            m = self._make_manager(500.0)
+            m.get_miner_collateral_balance = raises_before_sending
+            with self.assertRaises(RuntimeError):
+                m.slash_miner_collateral("5HK", 100.0, op_id=before)
+
+            after = uuid.uuid4().hex
+            m = self._make_manager(500.0)
+            m._slash_landed = raises_before_sending  # raises once the slash was sent
+            m.collateral_manager.slash.side_effect = RuntimeError("receipt lost")
+            with self.assertRaises(RuntimeError):
+                m.slash_miner_collateral("5HK", 100.0, op_id=after)
+
+            running = uuid.uuid4().hex
+            m = self._make_manager(500.0)
+            seen = []
+            m.collateral_manager.slash.side_effect = lambda **_: seen.append(m.get_slash_outcome(running))
+            m.slash_miner_collateral("5HK", 100.0, op_id=running)
+
+        self.assertEqual([m.get_slash_outcome(op) for op in (landed, refused, before, after)],
+                         ["landed", "not_landed", "not_landed", "unknown"])
+        self.assertEqual(seen, ["in_progress"])
+
+        # After a restart, from the journal: no record of it means nothing was sent
+        with tempfile.TemporaryDirectory() as directory:
+            m._journal_path = os.path.join(directory, m.JOURNAL_FILE_NAME)
+            ops = {event: uuid.uuid4().hex for event in ("succeeded", "failed", "abandoned")}
+            with open(f"{m._journal_path}.1", "w") as f:
+                for event, op in ops.items():
+                    f.write(json.dumps({"op_id": op, "operation": "slash", "event": "started"}) + "\n")
+                    f.write(json.dumps({"op_id": op, "operation": "slash", "event": event}) + "\n")
+            self.assertEqual([m.get_slash_outcome(op) for op in ops.values()], ["landed", "not_landed", "unknown"])
+            self.assertEqual(m.get_slash_outcome(uuid.uuid4().hex), "not_landed")
+            m._journal_path = None
+            self.assertEqual(m.get_slash_outcome(uuid.uuid4().hex), "unknown")
+
     def test_burn_failure_still_reports_slash_success(self):
         from unittest.mock import patch
 
