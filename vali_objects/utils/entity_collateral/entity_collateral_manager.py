@@ -13,6 +13,7 @@ Manages:
 This manager is wrapped by EntityCollateralServer which exposes methods via RPC.
 """
 
+import itertools
 import threading
 import uuid
 from bisect import bisect_right
@@ -48,6 +49,8 @@ class EntityCollateralManager(CacheController):
     WITHDRAWAL_MAX_MS = 60 * 60 * 1000
     # Longer than a creation or promotion takes: a hold whose release never arrived stops counting after it
     HOLD_MAX_MS = 10 * 60 * 1000
+    # Two refreshes: an order recomputes every subaccount's margin when the last full computation is older
+    MARGINS_MAX_AGE_MS = 2 * ValiConfig.ENTITY_COLLATERAL_CACHE_REFRESH_S * 1000
 
     def __init__(
         self,
@@ -98,6 +101,12 @@ class EntityCollateralManager(CacheController):
         # Slash marked but not known to have landed or not: entity_hotkey -> the slash and the marks it made, kept on
         # disk until the contract's outcome for it settles it (see _settle_unconfirmed_slash)
         self._unconfirmed_slashes: Dict[str, dict] = {}
+        # Margin each subaccount holds, from the last full computation and the orders checked since:
+        # entity_hotkey -> {synthetic_hotkey: (theta, seq)}, with when the full computation ran
+        self._margins: Dict[str, Dict[str, Tuple[float, int]]] = {}
+        self._margins_ms: Dict[str, int] = {}
+        self._margin_lock = threading.Lock()
+        self._margin_seq = itertools.count(1)
 
         # File locations
         self._cache_file = ValiBkpUtils.get_entity_collateral_cache_file_location(running_unit_tests)
@@ -360,12 +369,15 @@ class EntityCollateralManager(CacheController):
         Returns:
             Total required collateral in theta.
         """
+        with self._margin_lock:
+            started_seq = next(self._margin_seq)
         entity_data = self._entity_client.get_entity_data(entity_hotkey)
         if not entity_data:
             return 0.0
 
         subaccounts = entity_data.get("subaccounts", {})
         total_required_theta = 0.0
+        margins: Dict[str, float] = {}
         # In one call: an entity can have thousands of subaccounts
         buckets = self._challenge_period_client.get_miner_buckets(
             [sa["synthetic_hotkey"] for sa in subaccounts.values() if sa.get("synthetic_hotkey")])
@@ -390,7 +402,10 @@ class EntityCollateralManager(CacheController):
             if bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
                 payout_scale = sa_info.get("payout_scale")
                 multiplier = ValiConfig.PRO_TRANSITION_PAYOUT_MULTIPLIER if payout_scale is None else payout_scale
-            total_required_theta += ValiConfig.margin_theta(margin_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+            margins[synthetic_hotkey] = ValiConfig.margin_theta(margin_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
+            total_required_theta += margins[synthetic_hotkey]
+
+        self._store_margins(entity_hotkey, margins, started_seq)
 
         if include_pending:
             # Fees held, read before the pending ones
@@ -401,6 +416,15 @@ class EntityCollateralManager(CacheController):
             total_required_theta += max(slashing_theta, self._slashing_theta.get(entity_hotkey, 0.0))
 
         return total_required_theta
+
+    def _store_margins(self, entity_hotkey: str, margins: Dict[str, float], started_seq: int) -> None:
+        """Replace the entity's margins with a full computation, keeping those an order set after it started."""
+        with self._margin_lock:
+            kept = {hk: v for hk, v in self._margins.get(entity_hotkey, {}).items() if v[1] > started_seq}
+            for hk, theta in margins.items():
+                kept.setdefault(hk, (theta, started_seq))
+            self._margins[entity_hotkey] = kept
+            self._margins_ms[entity_hotkey] = TimeUtil.now_in_millis()
 
     def compute_subaccount_margin_requirement(
         self,
@@ -455,12 +479,14 @@ class EntityCollateralManager(CacheController):
         Check if a subaccount can open a new position given the entity's
         cross-margin availability.
 
-        Skips the check if the subaccount is in challenge period.
+        Skips the check if the subaccount is in challenge period or collateral-exempt.
 
         Computes the projected required collateral in theta if this order goes through:
-            For all other funded subaccounts: margin = min(position_value, max_slash - slashed)
+            For all other funded subaccounts: their margin from the last full computation (at most
+                MARGINS_MAX_AGE_MS old) or from an order checked since
             For the ordering subaccount:      margin = min(position_value + additional, max_slash - slashed)
             projected_required_theta = sum(margin_usd * multiplier / CPT)   (see compute_entity_required_collateral)
+        An order that adds no margin is allowed.
 
         Args:
             entity_hotkey: The entity's hotkey.
@@ -476,44 +502,33 @@ class EntityCollateralManager(CacheController):
         if bucket is None or not bucket.is_subaccount_earning:
             return True, ""
 
-        # Current required collateral across all funded subaccounts with open positions.
-        # This already includes the ordering subaccount if it has open positions.
-        current_required_theta = self.compute_entity_required_collateral(entity_hotkey)
+        # Unreadable, the record is {}: a collateral-exempt subaccount is only skipped when known to be one, and in
+        # PRO_CHALLENGE_FROM_STANDARD the exposure is withheld (see _exposed_account_size)
+        try:
+            subaccount_info = self._entity_client.get_subaccount_info_for_synthetic(synthetic_hotkey) or {}
+        except Exception as e:
+            logger.warning(f"[ENTITY_COLLATERAL] Failed to read the subaccount record for {synthetic_hotkey}: {e}")
+            subaccount_info = {}
+        if subaccount_info and not subaccount_info.get("reg_fee_theta"):
+            return True, ""
 
-        # Compute the delta from adding this order to the ordering subaccount.
-        # current_margin already accounts for it if it has open positions; we compute
-        # projected margin and add only the incremental difference.
         open_positions = self._position_client.get_positions_for_one_hotkey(
             synthetic_hotkey, only_open_positions=True
         )
         current_position_value = sum(abs(p.net_value) for p in open_positions)
         projected_position_value = current_position_value + abs(additional_position_value)
 
-        # PRO_CHALLENGE_FROM_STANDARD reads its record twice (the standard size it is exposed at and the
-        # payout multiplier its margin backs), so look it up once. Unreadable, it is {}: the exposure is
-        # withheld (see _exposed_account_size), so no margin is required.
-        subaccount_info = None
-        if bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
-            try:
-                subaccount_info = self._entity_client.get_subaccount_info_for_synthetic(synthetic_hotkey) or {}
-            except Exception as e:
-                logger.warning(f"[ENTITY_COLLATERAL] Failed to read the subaccount record for {synthetic_hotkey}: {e}")
-                subaccount_info = {}
-
         max_slash = self.get_max_slash(synthetic_hotkey, bucket, subaccount_info)
         cumulative_slashed = self.get_cumulative_slashed(synthetic_hotkey)
         remaining_headroom = max(0.0, max_slash - cumulative_slashed)
 
-        current_margin_usd = min(current_position_value, remaining_headroom)
-        projected_margin_usd = min(projected_position_value, remaining_headroom)
-        margin_delta_usd = projected_margin_usd - current_margin_usd
         multiplier = 1.0
         if bucket == MinerBucket.PRO_CHALLENGE_FROM_STANDARD:
             payout_scale = subaccount_info.get("payout_scale")
             multiplier = ValiConfig.PRO_TRANSITION_PAYOUT_MULTIPLIER if payout_scale is None else payout_scale
-        margin_delta_theta = ValiConfig.margin_theta(margin_delta_usd, bucket == MinerBucket.PRO_FUNDED, multiplier)
-
-        projected_required_theta = current_required_theta + margin_delta_theta
+        pro_funded = bucket == MinerBucket.PRO_FUNDED
+        current_theta = ValiConfig.margin_theta(min(current_position_value, remaining_headroom), pro_funded, multiplier)
+        projected_theta = ValiConfig.margin_theta(min(projected_position_value, remaining_headroom), pro_funded, multiplier)
 
         # Look up deposited collateral from cache (theta)
         deposited_theta = self.get_cached_collateral(entity_hotkey)
@@ -523,12 +538,25 @@ class EntityCollateralManager(CacheController):
                 f"Collateral cache may not have refreshed yet."
             )
 
-        if projected_required_theta > deposited_theta:
-            return False, (
-                f"Insufficient entity collateral. "
-                f"Required: {projected_required_theta:.2f} theta, Deposited: {deposited_theta:.2f} theta. "
-                f"Order would add {margin_delta_theta:.2f} theta to requirement."
-            )
+        # The other subaccounts' margins come from the last full computation and the orders checked since
+        with self._margin_lock:
+            stale = TimeUtil.now_in_millis() - self._margins_ms.get(entity_hotkey, 0) > self.MARGINS_MAX_AGE_MS
+        if stale:
+            self.compute_entity_required_collateral(entity_hotkey)
+
+        with self._margin_lock:
+            margins = self._margins.setdefault(entity_hotkey, {})
+            others_theta = sum(theta for hk, (theta, _) in margins.items() if hk != synthetic_hotkey)
+            projected_required_theta = others_theta + projected_theta
+            margin_delta_theta = projected_theta - current_theta
+            # An order that adds no margin (the subaccount already holds its whole slash ceiling) adds no risk
+            if margin_delta_theta > 0 and projected_required_theta > deposited_theta:
+                return False, (
+                    f"Insufficient entity collateral. "
+                    f"Required: {projected_required_theta:.2f} theta, Deposited: {deposited_theta:.2f} theta. "
+                    f"Order would add {margin_delta_theta:.2f} theta to requirement."
+                )
+            margins[synthetic_hotkey] = (projected_theta, next(self._margin_seq))
 
         return True, ""
 

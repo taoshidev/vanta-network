@@ -296,5 +296,85 @@ class TestPayout(unittest.TestCase):
                          list(inspect.signature(SdkCollateralManager.withdraw).parameters))
 
 
+class TestContractCallsSignedOnce(unittest.TestCase):
+    """force_withdraw and force_deposit sign the contract call once and send only that transaction, however many times
+    they retry. Web3 is mocked."""
+
+    def setUp(self):
+        self.web3 = MagicMock()
+        self.eth = self.web3.eth
+        self.eth.get_transaction_count.return_value = 7
+        self.signed = SimpleNamespace(raw_transaction=b"raw", hash=MagicMock(hex=lambda: "0xhash"))
+        self.eth.account.sign_transaction.return_value = self.signed
+        self.web3_class = web3_class = MagicMock(return_value=self.web3)
+        for target in (patch.object(payout, "Web3", web3_class),
+                       patch.object(payout, "time", SimpleNamespace(sleep=lambda _: None, monotonic=lambda: 0.0))):
+            target.start()
+            self.addCleanup(target.stop)
+        self.manager = m = object.__new__(CollateralManager)
+        m.network = Network.MAINNET
+        m.evm_endpoint = "http://collateral-node:9944"
+        m.program_address, m.abi = "0xcontract", []
+
+    def _calls(self):
+        return {"force_withdraw": self.manager.force_withdraw, "force_deposit": self.manager.force_deposit}.items()
+
+    def _assert_signed_once(self, sends):
+        self.eth.account.sign_transaction.assert_called_once()
+        self.assertEqual(self.eth.send_raw_transaction.call_args_list, [unittest.mock.call(b"raw")] * sends)
+
+    def test_a_receipt_lost_on_the_first_send_is_waited_for_on_the_same_transaction(self):
+        for name, call in self._calls():
+            with self.subTest(name):
+                self.setUp()
+                self.eth.send_raw_transaction.side_effect = [None, ValueError("already known")]
+                self.eth.wait_for_transaction_receipt.side_effect = [TimeoutError("no receipt"), {"status": 1}]
+                call(address=HOTKEY, amount=AMOUNT, owner_address="owner", owner_private_key="key")
+                self._assert_signed_once(sends=2)
+                self.assertEqual(self.eth.get_transaction_count.call_count, 1)
+
+    def test_no_receipt_on_any_send_is_an_evm_error_after_one_signing(self):
+        for name, call in self._calls():
+            with self.subTest(name):
+                self.setUp()
+                self.eth.wait_for_transaction_receipt.side_effect = TimeoutError("no receipt")
+                self.eth.get_transaction_receipt.side_effect = Exception("not found")
+                with self.assertRaises(EVMError):
+                    call(address=HOTKEY, amount=AMOUNT, owner_address="owner", owner_private_key="key", max_retries=3)
+                self._assert_signed_once(sends=3)
+
+    def test_a_receipt_found_after_the_retries_counts(self):
+        self.eth.wait_for_transaction_receipt.side_effect = TimeoutError("no receipt")
+        self.eth.get_transaction_receipt.return_value = {"status": 1}
+        self.manager.force_withdraw(address=HOTKEY, amount=AMOUNT, owner_address="owner", owner_private_key="key")
+        self._assert_signed_once(sends=3)
+
+    def test_a_reverted_call_is_an_evm_error_and_is_not_sent_again(self):
+        self.eth.wait_for_transaction_receipt.return_value = {"status": 0}
+        with self.assertRaises(EVMError):
+            self.manager.force_deposit(address=HOTKEY, amount=AMOUNT, owner_address="owner", owner_private_key="key")
+        self._assert_signed_once(sends=1)
+
+    def test_a_call_that_cannot_be_signed_sends_nothing(self):
+        self.eth.get_transaction_count.side_effect = ConnectionError("node down")
+        with self.assertRaises(EVMError):
+            self.manager.force_withdraw(address=HOTKEY, amount=AMOUNT, owner_address="owner", owner_private_key="key")
+        self.eth.send_raw_transaction.assert_not_called()
+
+    def test_they_are_sent_through_the_manager_s_endpoint(self):
+        """A manager on the collateral node sends them there, as the SDK's other calls, not to the public endpoint."""
+        for name, call in self._calls():
+            with self.subTest(name):
+                self.setUp()
+                self.eth.wait_for_transaction_receipt.return_value = {"status": 1}
+                call(address=HOTKEY, amount=AMOUNT, owner_address="owner", owner_private_key="key")
+                self.web3_class.HTTPProvider.assert_called_once_with("http://collateral-node:9944")
+
+    def test_they_are_called_as_the_sdk_s(self):
+        for name in ("force_withdraw", "force_deposit"):
+            self.assertEqual(list(inspect.signature(getattr(CollateralManager, name)).parameters),
+                             list(inspect.signature(getattr(SdkCollateralManager, name)).parameters))
+
+
 if __name__ == "__main__":
     unittest.main()

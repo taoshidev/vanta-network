@@ -2233,6 +2233,19 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             # whatever account its hotkey holds as well. Other miners require nothing here
             required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(
                 miner_hotkey, include_pending=True)
+            if required_min_theta > 0:
+                # The balance is read again after the requirement, and the lower reading is used: a slash that lands
+                # in between is then off the balance whenever it is off the requirement
+                theta_balance_after = self.get_miner_collateral_balance(miner_hotkey)
+                if theta_balance_after is None:
+                    error_msg = f"Failed to retrieve collateral balance for {miner_hotkey}"
+                    logger.error(error_msg)
+                    return {"successfully_processed": False, "error_message": error_msg}
+                theta_current_balance = min(theta_current_balance, theta_balance_after)
+                if amount > theta_current_balance:
+                    error_msg = f"Insufficient collateral balance. Available: {theta_current_balance}, Requested: {amount}"
+                    logger.error(error_msg)
+                    return {"successfully_processed": False, "error_message": error_msg}
             if theta_current_balance - amount < required_min_theta:
                 error_msg = f"Insufficient collateral: {theta_current_balance - amount:.2f} theta after withdrawal < {required_min_theta:.2f} theta required"
                 logger.error(f"{error_msg}")

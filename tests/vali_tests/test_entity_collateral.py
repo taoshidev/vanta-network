@@ -1378,6 +1378,72 @@ class TestMarginCpt(unittest.TestCase):
         self.assertTrue(allowed, reason)
 
 
+    def test_an_order_that_adds_no_margin_is_allowed_when_short(self):
+        """A subaccount already holding its whole slash ceiling adds no risk with a larger position."""
+        self._subaccount(MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE)
+        self.manager._collateral_cache = {self.ENTITY: 0.0}
+        allowed, reason = self.manager.can_open_position(self.ENTITY, self.HOTKEY, 1_000_000.0)
+        self.assertTrue(allowed, reason)
+
+    def test_a_collateral_exempt_subaccount_is_not_checked(self):
+        self._subaccount(MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, position_value=0.0)
+        self.manager._entity_client.get_subaccount_info_for_synthetic.return_value["reg_fee_theta"] = 0.0
+        self.manager._collateral_cache = {self.ENTITY: 0.0}
+        allowed, reason = self.manager.can_open_position(self.ENTITY, self.HOTKEY, 1_000_000.0)
+        self.assertTrue(allowed, reason)
+
+    def _two_subaccounts(self):
+        """Two flat standard funded subaccounts, each margining 107.14 theta on a position past its ceiling."""
+        self.manager._slash_tracking = {}
+
+        def info(hotkey):
+            return {"status": "active", "reg_fee_theta": 20.0, "synthetic_hotkey": hotkey}
+        self.manager._entity_client.get_entity_data.return_value = {
+            "subaccounts": {"0": info("entity_0"), "1": info("entity_1")}}
+        self.manager._entity_client.get_subaccount_info_for_synthetic.side_effect = info
+        self.manager._challenge_period_client.get_miner_bucket.return_value = MinerBucket.SUBACCOUNT_FUNDED
+        self.manager._challenge_period_client.get_miner_buckets.side_effect = (
+            lambda hotkeys: {hk: MinerBucket.SUBACCOUNT_FUNDED for hk in hotkeys})
+        self.manager._miner_account_client.get_miner_account_size.return_value = self.STANDARD_SIZE
+        self.manager._position_client.get_positions_for_one_hotkey.return_value = []
+        return 5_000 / (140 / 3)
+
+    def test_an_order_checked_counts_against_the_next_before_its_position_is_saved(self):
+        margin = self._two_subaccounts()
+        self.manager._collateral_cache = {self.ENTITY: 1.5 * margin}
+        self.assertTrue(self.manager.can_open_position(self.ENTITY, "entity_0", 1_000_000.0)[0])
+        allowed, reason = self.manager.can_open_position(self.ENTITY, "entity_1", 1_000_000.0)
+        self.assertFalse(allowed)
+        self.assertIn("Insufficient entity collateral", reason)
+
+    def test_an_order_reads_only_its_own_subaccount(self):
+        """The others' margins come from the last full computation until it is older than two refreshes."""
+        self._two_subaccounts()
+        self.manager._collateral_cache = {self.ENTITY: 1_000.0}
+        self.manager.compute_entity_required_collateral(self.ENTITY)
+        positions = self.manager._position_client.get_positions_for_one_hotkey
+        positions.reset_mock()
+        self.manager._entity_client.get_entity_data.reset_mock()
+
+        self.assertTrue(self.manager.can_open_position(self.ENTITY, "entity_0", 1_000.0)[0])
+        self.assertEqual({c.args[0] for c in positions.call_args_list}, {"entity_0"})
+        self.manager._entity_client.get_entity_data.assert_not_called()
+
+        self.manager._margins_ms[self.ENTITY] -= self.manager.MARGINS_MAX_AGE_MS + 1
+        self.manager.can_open_position(self.ENTITY, "entity_0", 1_000.0)
+        self.manager._entity_client.get_entity_data.assert_called_once()
+
+    def test_a_full_computation_keeps_an_order_checked_while_it_ran(self):
+        margin = self._two_subaccounts()
+        self.manager._collateral_cache = {self.ENTITY: 1_000.0}
+        self.manager.compute_entity_required_collateral(self.ENTITY)
+        started_seq = next(self.manager._margin_seq)
+        self.manager.can_open_position(self.ENTITY, "entity_0", 1_000_000.0)
+        # Read the positions before the order's was saved
+        self.manager._store_margins(self.ENTITY, {"entity_0": 0.0, "entity_1": 0.0}, started_seq)
+        self.assertAlmostEqual(self.manager._margins[self.ENTITY]["entity_0"][0], margin)
+        self.assertAlmostEqual(self.manager._margins[self.ENTITY]["entity_1"][0], 0.0)
+
 class TestProPromotionFeeSlashing(unittest.TestCase):
     """The daemon leg: a charged promotion fee is slashed on-chain and cleared, or restored."""
 
@@ -1542,6 +1608,28 @@ class TestWhatAnEntityOwes(unittest.TestCase):
         self.assertAlmostEqual(self.balance, 0.0)
         self.assertEqual(self._marks(), (True, True, True))
         self.assertAlmostEqual(self._owed(), 0.0)
+
+    def test_a_slash_that_lands_while_a_withdrawal_reads_what_is_owed_leaves_the_margin(self):
+        """The slash pass lands after the withdrawal has read the balance and before it reads what is owed, with a
+        margin of 20 theta still required once the slash is in."""
+        real = self.manager.compute_entity_required_collateral
+        margin = 20.0
+        landed = []
+
+        def required(hotkey, include_pending=False):
+            if not landed:
+                landed.append(True)
+                self.manager.process_pending_slashes()
+            return real(hotkey, include_pending) + margin
+
+        with patch.object(self.manager, "compute_entity_required_collateral", side_effect=required):
+            refused = self._withdraw(420.0)
+            self.assertFalse(refused["successfully_processed"])
+            self.assertIn(f"{margin:.2f} theta required", refused["error_message"])
+            self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+            self.contract.collateral_manager.withdraw.assert_not_called()
+            self.assertTrue(self._withdraw(400.0)["successfully_processed"])
+        self.assertAlmostEqual(self.balance, margin)
 
     def test_once_slashed_the_rest_withdraws(self):
         self.manager.process_pending_slashes()

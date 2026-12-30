@@ -24,6 +24,8 @@ from vali_objects.utils.limit_order.order_utils import OrderSize, convert_order_
 from vali_objects.miner_account.miner_account_client import MinerAccountClient
 from vali_objects.price_fetcher.live_price_client import LivePriceFetcherClient
 from vali_objects.position_management.position_manager_client import PositionManagerClient
+from vali_objects.utils.entity_collateral.entity_collateral_client import EntityCollateralClient
+from entity_management.entity_utils import is_synthetic_hotkey, parse_synthetic_hotkey
 from shared_objects.locks.position_lock_client import PositionLockClient
 from shared_objects.log import logger
 
@@ -65,6 +67,7 @@ class MarketOrderManager():
         self._miner_account_client = MinerAccountClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._live_price_client = LivePriceFetcherClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
         self._position_client = PositionManagerClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests)
+        self._entity_collateral_client = EntityCollateralClient(connection_mode=connection_mode, running_unit_tests=running_unit_tests, connect_immediately=False)
         self._position_lock_client = PositionLockClient(running_unit_tests=running_unit_tests)
 
         self.last_order_time_cache = {}
@@ -398,6 +401,9 @@ class MarketOrderManager():
             if abs(order.value) > cash_available:
                 order.margin_loan = abs(order.value) * 0.5
 
+        if is_buy:
+            self._check_entity_collateral(hotkey, miner_account, order_uuid, order.value)
+
         realized_pnl, transaction_fee, loan_repaid = position.add_order(order)
 
         if is_buy:
@@ -429,6 +435,26 @@ class MarketOrderManager():
             self.websocket_notifier.broadcast_position_update(position)
 
         return order, binding_cap
+
+    def _check_entity_collateral(self, hotkey: str, miner_account: MinerAccount, order_uuid: str, value: float) -> None:
+        """Refuse an order that opens or adds to a funded subaccount's position beyond its entity's collateral."""
+        bucket = miner_account.miner_bucket
+        if not is_synthetic_hotkey(hotkey) or bucket is None or not bucket.is_subaccount_earning:
+            return
+        entity_hotkey, _ = parse_synthetic_hotkey(hotkey)
+        if not entity_hotkey:
+            return
+        try:
+            allowed, reason = self._entity_collateral_client.can_open_position(entity_hotkey, hotkey, abs(value))
+        except Exception as e:
+            logger.error(f"[ORDER_EXECUTION] {hotkey} {order_uuid} entity collateral check unavailable: {e}")
+            raise SignalException("Order rejected: the entity's collateral could not be checked. Please try again.")
+        if not allowed:
+            logger.error(f"[ORDER_EXECUTION] {hotkey} {order_uuid} entity collateral check failed: {reason}")
+            raise SignalException(
+                "Order rejected: the entity's collateral does not cover the margin this order needs. "
+                "Closing or reducing positions is still allowed."
+            )
 
     def close_positions(self, hotkey: str, position_uuids: list[str] | None = None, close_all: bool = False,
                         now_ms: int | None = None, received_ms: int | None = None,

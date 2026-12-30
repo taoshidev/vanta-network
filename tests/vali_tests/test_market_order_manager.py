@@ -16,6 +16,8 @@ from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMod
 from tests.vali_tests.base_objects.test_base import TestBase
 from time_util.time_util import TimeUtil
 from vali_objects.enums.execution_type_enum import ExecutionType
+from vali_objects.enums.miner_bucket_enum import MinerBucket
+from vali_objects.enums.miner_asset_class_enum import MinerAssetClass
 from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.exceptions.signal_exception import SignalException
 from vali_objects.vali_dataclasses.position import Position
@@ -758,6 +760,77 @@ class TestMarketOrderManager(TestBase):
         del saved['received_ms']
 
         self.assertIsNone(Order.from_dict(saved).received_ms)
+
+    # ============================================================================
+    # Test: entity collateral check
+    # ============================================================================
+
+    SUBACCOUNT = "entity_hotkey_0"
+
+    def in_bucket(self, bucket):
+        """Accounts come back in `bucket`, as the challenge period refresh would push it."""
+        get_or_create = self.market_order_manager._miner_account_client.get_or_create
+
+        def with_bucket(hotkey):
+            account = get_or_create(hotkey)
+            account.miner_bucket = bucket
+            account.asset_class = account.asset_class or MinerAssetClass.CRYPTO
+            return account
+        return patch.object(self.market_order_manager._miner_account_client, "get_or_create", side_effect=with_bucket)
+
+    def collateral_check(self, allowed=True, error=None):
+        return patch.object(self.market_order_manager._entity_collateral_client, "can_open_position",
+                            side_effect=error, return_value=(allowed, "" if allowed else "Insufficient entity collateral"))
+
+    def test_a_funded_subaccount_cannot_open_or_add_beyond_its_entitys_collateral(self):
+        self.metagraph_client.set_hotkeys([self.SUBACCOUNT])
+        with self.in_bucket(MinerBucket.SUBACCOUNT_FUNDED):
+            with self.collateral_check(allowed=False) as check:
+                with self.assertRaises(SignalException) as ctx:
+                    self.execute(self.SUBACCOUNT, "open", OrderType.LONG, 50000.0, value=500.0)
+                self.assertIn("collateral does not cover", str(ctx.exception))
+                check.assert_called_once()
+                entity_hotkey, hotkey, value = check.call_args.args
+                self.assertEqual((entity_hotkey, hotkey), ("entity_hotkey", self.SUBACCOUNT))
+                self.assertAlmostEqual(value, 500.0)
+            self.assertEqual(self.position_client.get_positions_for_one_hotkey(self.SUBACCOUNT), [])
+
+            with self.collateral_check():
+                self.execute(self.SUBACCOUNT, "open", OrderType.LONG, 50000.0, value=500.0)
+            with self.collateral_check(allowed=False):
+                with self.assertRaises(SignalException):
+                    self.execute(self.SUBACCOUNT, "add", OrderType.LONG, 50000.0, value=300.0,
+                                 now_ms=TimeUtil.now_in_millis() + 1)
+
+    def test_a_funded_subaccount_can_always_reduce_or_close(self):
+        self.metagraph_client.set_hotkeys([self.SUBACCOUNT])
+        with self.in_bucket(MinerBucket.SUBACCOUNT_FUNDED):
+            with self.collateral_check():
+                self.execute(self.SUBACCOUNT, "open", OrderType.LONG, 50000.0, value=800.0)
+            with self.collateral_check(allowed=False) as check:
+                _, position = self.execute(self.SUBACCOUNT, "reduce", OrderType.SHORT, 50000.0, value=-200.0,
+                                           now_ms=TimeUtil.now_in_millis() + 1)
+                self.assertFalse(position.is_closed_position)
+                _, position = self.execute(self.SUBACCOUNT, "close", OrderType.FLAT, 50000.0,
+                                           now_ms=TimeUtil.now_in_millis() + 2)
+                self.assertTrue(position.is_closed_position)
+            check.assert_not_called()
+
+    def test_an_order_is_refused_when_the_collateral_cannot_be_checked(self):
+        self.metagraph_client.set_hotkeys([self.SUBACCOUNT])
+        with self.in_bucket(MinerBucket.SUBACCOUNT_FUNDED), self.collateral_check(error=ConnectionError("down")):
+            with self.assertRaises(SignalException) as ctx:
+                self.execute(self.SUBACCOUNT, "open", OrderType.LONG, 50000.0, value=500.0)
+        self.assertIn("could not be checked", str(ctx.exception))
+
+    def test_only_funded_subaccounts_are_checked(self):
+        self.metagraph_client.set_hotkeys([self.SUBACCOUNT, self.DEFAULT_MINER_HOTKEY])
+        with self.collateral_check(allowed=False) as check:
+            with self.in_bucket(MinerBucket.SUBACCOUNT_CHALLENGE):
+                self.execute(self.SUBACCOUNT, "challenge", OrderType.LONG, 50000.0, value=500.0)
+            with self.in_bucket(MinerBucket.MAINCOMP):
+                self.execute(self.DEFAULT_MINER_HOTKEY, "regular", OrderType.LONG, 50000.0, value=500.0)
+        check.assert_not_called()
 
     # ============================================================================
     # Test: fills handed to the markout score
