@@ -59,7 +59,7 @@ class TestEntityRegistrationConcurrency(TestBase):
         self.manager.broadcast_entity_registration = MagicMock()
         self.slash_started = threading.Event()
 
-    def _slow_slash(self, hotkey, amount):
+    def _slow_slash(self, hotkey, amount, in_full):
         self.slash_started.set()
         time.sleep(SLASH_SECONDS)
         return True

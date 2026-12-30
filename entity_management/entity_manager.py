@@ -22,6 +22,7 @@ import re
 import uuid
 import time
 import threading
+from contextlib import contextmanager
 from typing import Dict, Optional, Tuple, List, Set
 from pydantic import BaseModel, Field
 
@@ -562,7 +563,8 @@ class EntityManager(ValidatorBroadcastBase):
 
                     # Slash registration fee
                     try:
-                        slash_success = self._contract_client.slash_miner_collateral(entity_hotkey, registration_fee)
+                        slash_success = self._contract_client.slash_miner_collateral(
+                            entity_hotkey, registration_fee, in_full=True)
                     except Exception:
                         slash_success = None
                         raise
@@ -875,7 +877,6 @@ class EntityManager(ValidatorBroadcastBase):
                 f"${ValiConfig.MAX_SUBACCOUNT_ACCOUNT_SIZE}"
             ), False
 
-        current_balance = self._entity_collateral_client.get_cached_collateral(entity_hotkey)
         required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(entity_hotkey)
 
         # Map hl_all to all markets for non-hyperliquid TODO remove after migration
@@ -886,7 +887,7 @@ class EntityManager(ValidatorBroadcastBase):
 
         # Use per-entity lock: only operates on single entity
         entity_lock = self._get_entity_lock(entity_hotkey)
-        with entity_lock:
+        with entity_lock, self._fee_holds(entity_hotkey) as hold_fee:
             entity_data = self.entities.get(entity_hotkey)
             if not entity_data:
                 return False, None, f"Entity {entity_hotkey} not registered", False
@@ -922,7 +923,9 @@ class EntityManager(ValidatorBroadcastBase):
             pro_fee_theta = (ValiConfig.promotion_fee_theta(pro_account_size, account_size, intraday_drawdown_threshold)
                              if initial_bucket.is_pro and not collateral_exempt else 0)
 
-            # Verify collateral balance
+            # Verify collateral balance under the entity lock, after holding the fee
+            hold_fee(required_theta + pro_fee_theta)
+            current_balance = self._entity_collateral_client.get_cached_collateral(entity_hotkey)
             try:
                 if not self.running_unit_tests:
                     t0 = time.time()
@@ -1405,6 +1408,7 @@ class EntityManager(ValidatorBroadcastBase):
                 return False, size_error
 
         promotion_fee_theta = 0.0
+        fee_hold = None
         # Where the pro size came from ("explicit" or "recorded"), for the log; None for standard buckets
         pro_size_source = None
         if target_bucket.is_pro_track:
@@ -1443,8 +1447,11 @@ class EntityManager(ValidatorBroadcastBase):
                 target_fee_theta = ValiConfig.promotion_fee_theta(pro_account_size, standard_account_size,
                                                                   subaccount.intraday_drawdown_threshold)
                 promotion_fee_theta = max(0.0, target_fee_theta - subaccount.pro_fee_theta)
+                # Held from before the check until the fee is recorded; if this raises in between, it lapses
+                fee_hold = self._entity_collateral_client.hold_collateral(entity_hotkey, promotion_fee_theta)
                 affordable, fee_error = self._verify_promotion_collateral(entity_hotkey, promotion_fee_theta)
                 if not affordable:
+                    self._release_fee_hold(fee_hold)
                     return False, fee_error
         else:
             # A standard bucket never records a pro size; keep whatever is already there
@@ -1467,6 +1474,7 @@ class EntityManager(ValidatorBroadcastBase):
                 account_size=target_size,
             )
             if not record:
+                self._release_fee_hold(fee_hold)
                 return False, f"Failed to set account size for {synthetic_hotkey}"
 
         entity_lock = self._get_entity_lock(entity_hotkey)
@@ -1488,6 +1496,7 @@ class EntityManager(ValidatorBroadcastBase):
             # The daemon slashes the pending fee on-chain; hold the reservation against the cache
             # until it does, so the same theta cannot be spent twice in the meantime.
             self._entity_collateral_client.offset_collateral_cache(entity_hotkey, -promotion_fee_theta)
+        self._release_fee_hold(fee_hold)
 
         # A live pro account trades the whole pro universe, so it moves to all_markets whatever it
         # was registered under.
@@ -1579,6 +1588,24 @@ class EntityManager(ValidatorBroadcastBase):
                 setattr(local_sub, field, incoming)
                 changed = True
         return changed
+
+    @contextmanager
+    def _fee_holds(self, entity_hotkey: str):
+        """Yields hold(theta): each fee held counts as owed by the entity, for a withdrawal, until the block ends."""
+        tokens = []
+        try:
+            yield lambda theta: tokens.append(self._entity_collateral_client.hold_collateral(entity_hotkey, theta))
+        finally:
+            for token in tokens:
+                self._release_fee_hold(token)
+
+    def _release_fee_hold(self, token: Optional[str]) -> None:
+        if token is None:
+            return
+        try:
+            self._entity_collateral_client.release_collateral(token)
+        except Exception as e:  # it lapses by itself
+            logger.error(f"[ENTITY_MANAGER] Fee hold {token} was not released: {e}")
 
     def _verify_promotion_collateral(self, entity_hotkey: str, promotion_fee_theta: float) -> Tuple[bool, str]:
         """

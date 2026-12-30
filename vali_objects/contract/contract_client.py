@@ -55,11 +55,17 @@ class ContractClient(RPCClientBase):
                                 args=(miner_hotkey, slash_proportion), retry=False,
                                 timeout_s=ValiConfig.RPC_CHAIN_CALL_TIMEOUT_S)
 
-    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float = None) -> bool:
-        """Slash miner's collateral by a raw theta amount."""
+    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float = None, in_full: bool = False,
+                               op_id: Optional[str] = None) -> bool:
+        """Slash miner's collateral by a raw theta amount; in_full takes all of it or nothing. op_id, when given,
+        lets get_slash_outcome tell whether it landed if this call raises."""
         return self._invoke_rpc("slash_miner_collateral_rpc",
-                                args=(miner_hotkey, slash_amount), retry=False,
+                                args=(miner_hotkey, slash_amount, in_full, op_id), retry=False,
                                 timeout_s=ValiConfig.RPC_CHAIN_CALL_TIMEOUT_S)
+
+    def get_slash_outcome(self, op_id: str) -> str:
+        """Whether the slash sent with op_id landed: landed, not_landed, in_progress or unknown."""
+        return self._server.get_slash_outcome_rpc(op_id)
 
     # ==================== Collateral Balance Methods ====================
 

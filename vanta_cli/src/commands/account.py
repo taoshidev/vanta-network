@@ -50,7 +50,7 @@ def network_netuid(network: str) -> int:
     return 116 if network == "test" else 8
 
 
-def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier: Optional[str] = None,
+def opening_request(coldkey, hotkey, leverage_tier: int, drawdown_tier: Optional[str] = None,
                     confirmed_collateral_pct: Optional[float] = None, account_size: Optional[int] = None,
                     netuid: Optional[int] = None, burn_collateral: bool = False,
                     referral_hotkey: Optional[str] = None) -> dict:
@@ -60,11 +60,12 @@ def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier
     start; before then the size follows the collateral. Finishing an opening sends none of the three: the account
     keeps the terms it opened with. netuid is the subnet the request is for; burn_collateral is the miner's consent to
     an opening that burns its collateral, which an opening under the burn rules requires with netuid. referral_hotkey,
-    when given, is signed too: the permissionless entity miner recorded on the account as its referral."""
+    when given, is signed too: the permissionless entity miner recorded on the account as its referral. The hotkey
+    signs the same message as the coldkey."""
     opening_data = {
         "leverage_tier": leverage_tier,
         "miner_coldkey": coldkey.ss58_address,
-        "miner_hotkey": hotkey_ss58,
+        "miner_hotkey": hotkey.ss58_address,
         "nonce": secrets.token_urlsafe(),
         "timestamp": int(datetime.now(timezone.utc).timestamp() * 1000),
     }
@@ -76,7 +77,7 @@ def opening_request(coldkey, hotkey_ss58: str, leverage_tier: int, drawdown_tier
         opening_data["burn_collateral"] = True
     message = json.dumps({**opening_data, "action": "account_open"}, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
-    return {**opening_data, "signature": signature}
+    return {**opening_data, "signature": signature, "hotkey_signature": hotkey.sign(message.encode('utf-8')).hex()}
 
 
 def close_request(coldkey, hotkey_ss58: str, netuid: int) -> dict:
@@ -314,7 +315,7 @@ def open_account(
             console.print("[yellow]Account opening cancelled[/yellow]")
             return False
         # The account keeps the terms it opened with, so none are sent; any valid leverage tier is taken
-        payload = opening_request(coldkey, hotkey_ss58, BOOST_II, netuid=network_netuid(network))
+        payload = opening_request(coldkey, wallet.hotkey, BOOST_II, netuid=network_netuid(network))
     else:
         console.print(f"[cyan]Leverage tier:[/cyan] {leverage_tier} ({LEVERAGE_TIERS[leverage_tier]})")
         console.print(f"[cyan]Drawdown tier:[/cyan] {drawdown_tier}, {collateral_pct:.2%} collateral")
@@ -347,7 +348,7 @@ def open_account(
                 console.print("[yellow]Account opening cancelled[/yellow]")
                 return False
 
-        payload = opening_request(coldkey, hotkey_ss58, leverage_tier, drawdown_tier, collateral_pct,
+        payload = opening_request(coldkey, wallet.hotkey, leverage_tier, drawdown_tier, collateral_pct,
                                   account_size if chosen_size else None, netuid=network_netuid(network),
                                   burn_collateral=burns_collateral, referral_hotkey=referral)
 

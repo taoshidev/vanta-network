@@ -16,11 +16,12 @@ import os
 import math
 import threading
 import uuid
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError
 from contextlib import contextmanager
 from dataclasses import replace
 import requests
-from collateral_sdk import CollateralManager, Network
+from collateral_sdk import Network
 from collateral_sdk.errors import CriticalError
 from typing import Dict, Any, Optional
 import time
@@ -31,6 +32,7 @@ from vali_objects.utils.elimination.elimination_client import EliminationClient
 from vali_objects.validator_broadcast_base import ValidatorBroadcastBase
 from vali_objects.position_management.position_manager_client import PositionManagerClient
 from vali_objects.contract import miner_burn, opening_burn
+from vali_objects.contract.payout import CollateralManager, PayoutUnconfirmedError
 from vali_objects.utils.vali_bkp_utils import ValiBkpUtils
 from vali_objects.utils.vali_utils import ValiUtils
 from vali_objects.vali_config import ValiConfig, RPCConnectionMode
@@ -2227,8 +2229,30 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 logger.error(error_msg)
                 return {"successfully_processed": False, "error_message": error_msg}
 
+            # An entity's fees and realized losses still to be slashed stay in, with the margin of its open positions,
+            # whatever account its hotkey holds as well. Other miners require nothing here
+            required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(
+                miner_hotkey, include_pending=True)
+            if required_min_theta > 0:
+                # The balance is read again after the requirement, and the lower reading is used: a slash that lands
+                # in between is then off the balance whenever it is off the requirement
+                theta_balance_after = self.get_miner_collateral_balance(miner_hotkey)
+                if theta_balance_after is None:
+                    error_msg = f"Failed to retrieve collateral balance for {miner_hotkey}"
+                    logger.error(error_msg)
+                    return {"successfully_processed": False, "error_message": error_msg}
+                theta_current_balance = min(theta_current_balance, theta_balance_after)
+                if amount > theta_current_balance:
+                    error_msg = f"Insufficient collateral balance. Available: {theta_current_balance}, Requested: {amount}"
+                    logger.error(error_msg)
+                    return {"successfully_processed": False, "error_message": error_msg}
+            if theta_current_balance - amount < required_min_theta:
+                error_msg = f"Insufficient collateral: {theta_current_balance - amount:.2f} theta after withdrawal < {required_min_theta:.2f} theta required"
+                logger.error(f"{error_msg}")
+                return {"successfully_processed": False, "error_message": error_msg}
+
             free_above = self.max_theta
-            record = self._miner_account_client.get_standard_account(miner_hotkey)
+            record = None if required_min_theta > 0 else self._miner_account_client.get_standard_account(miner_hotkey)
             if record is not None and record.burns_collateral:
                 # The collateral the account opened on was burned: nothing in the contract is at risk, open or closed
                 result = self._query_locked_withdrawal(amount, miner_hotkey, 0.0, False, theta_current_balance)
@@ -2247,7 +2271,7 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 if result is not None:
                     logger.info(f"{miner_hotkey} Query withdrawal request results: {result}")
                     return result
-            elif not is_synthetic_hotkey(miner_hotkey):
+            elif required_min_theta <= 0 and not is_synthetic_hotkey(miner_hotkey):
                 # A miner on the existing rules with a fixed size withdraws as a standard miner does while it is open;
                 # once eliminated, the path below applies as for every other miner
                 size_lock = getattr(self._miner_account_client.get_account(miner_hotkey), "size_lock", None)
@@ -2262,12 +2286,6 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                         logger.info(f"{miner_hotkey} Query withdrawal request results: {result}")
                         return result
                     free_above = at_risk
-
-            required_min_theta = self._entity_collateral_client.compute_entity_required_collateral(miner_hotkey)
-            if theta_current_balance - amount < required_min_theta:
-                error_msg = f"Insufficient collateral: {theta_current_balance - amount:.2f} theta after withdrawal < {required_min_theta:.2f} theta required"
-                logger.error(f"{error_msg}")
-                return {"successfully_processed": False, "error_message": error_msg}
 
             positions = self._position_client.get_positions_for_one_hotkey(miner_hotkey)
             open_positions = [pos for pos in positions if pos.is_open_position]
@@ -2478,10 +2496,18 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         try:
             logger.info("Received withdrawal request")
             with self._account_lock(miner_hotkey):
-                query_result = self.query_withdrawal_request(amount, miner_hotkey)
-                if not query_result["successfully_processed"]:
-                    return query_result
-                return self._withdraw(miner_coldkey, miner_hotkey, query_result, close_account)
+                # Kept out of the entity's cached balance until the transfer has landed or failed
+                self._entity_collateral_client.set_withdrawing_theta(miner_hotkey, amount)
+                try:
+                    query_result = self.query_withdrawal_request(amount, miner_hotkey)
+                    if not query_result["successfully_processed"]:
+                        return query_result
+                    return self._withdraw(miner_coldkey, miner_hotkey, query_result, close_account)
+                finally:
+                    try:
+                        self._entity_collateral_client.set_withdrawing_theta(miner_hotkey, 0.0)
+                    except Exception as e:  # it lapses by itself; the outcome of the withdrawal stands
+                        logger.error(f"The end of the withdrawal of {miner_hotkey} was not recorded: {e}")
         except Exception as e:
             error_msg = f"Withdrawal processing execution failed: {str(e)}"
             logger.error(error_msg)
@@ -2523,8 +2549,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             if error_msg:
                 logger.error(f"{error_msg}: {miner_hotkey}")
                 return {"successfully_processed": False, "error_message": error_msg, "returned_amount": 0.0, "returned_to": ""}
-        slashed = slashed_amount > 0 and not closes_account and self.slash_miner_collateral(miner_hotkey, slashed_amount)
-        if query_result.get("owed_slash") and slashed_amount > 0 and not slashed:
+        # Taken in full or not at all, and burned only once the payout is through: until then it can be put back
+        slash_op = self._new_op_id()
+        slashed = slashed_amount > 0 and not closes_account and self.slash_miner_collateral(
+            miner_hotkey, slashed_amount, in_full=True, op_id=slash_op, burn=False)
+        if slashed_amount > 0 and not closes_account and not slashed:
             error_msg = f"The slash of {slashed_amount} Theta owed by the account failed; nothing was withdrawn"
             logger.error(f"{error_msg}: {miner_hotkey}")
             return {"successfully_processed": False, "error_message": error_msg, "returned_amount": 0.0, "returned_to": ""}
@@ -2555,7 +2584,11 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 if started:
                     self._record_failure(op_id, "withdraw", miner_hotkey, withdraw_error)
                 # A closed account keeps its slash: what is left stays withdrawable as a closed account
-                if slashed:
+                if slashed and isinstance(withdraw_error, PayoutUnconfirmedError):
+                    self._alert(
+                        f"The {slashed_amount} Theta slashed for withdrawal {op_id} of {miner_hotkey} is neither "
+                        f"burned nor put back: burn it if the payout went through, else put it back too")
+                elif slashed:
                     self._roll_back_slash(slashed_amount, miner_hotkey, withdraw_error)
                 raise
             finally:
@@ -2575,6 +2608,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         logger.info(msg)
         # The withdrawal is on chain: a failure in the validator's own records must not report it as failed
         self._after_collateral_change(miner_hotkey, -returned_theta, "withdrawal")
+        if slashed:
+            self._burn_slash(miner_hotkey, slashed_amount, slash_op)
         return {
             "successfully_processed": True,
             "error_message": "",
@@ -2599,16 +2634,103 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         slash_amount = min(current_balance_theta, self.max_theta) * slash_proportion
         return self.slash_miner_collateral(miner_hotkey, slash_amount)
 
-    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float) -> bool:
+    def slash_miner_collateral(self, miner_hotkey: str, slash_amount: float, in_full: bool = False,
+                               op_id: Optional[str] = None, burn: bool = True) -> bool:
         """
         Slash miner's collateral by a raw theta amount
 
         Args:
             miner_hotkey: miner hotkey to slash from
+            in_full: take the whole amount or nothing (what an entity owes, which a part of it does not settle),
+                instead of what the balance and max theta allow
+            op_id: the caller's id for this slash, for get_slash_outcome when the call raises before it returns
+            burn: burn it as well; False leaves that to the caller (_burn_slash)
 
         Non-mothership validators only log the slash and burn they would perform and return True,
-        so callers proceed as they do on the mothership.
+        so callers proceed as they do on the mothership. They do so with in_full too: the balance they
+        read may be what the mothership's slash left.
         """
+        if op_id is None:
+            return self._slash_miner_collateral(miner_hotkey, slash_amount, in_full, self._new_op_id(), burn)
+        self._set_slash_outcome(op_id, self.SLASH_IN_PROGRESS)
+        try:
+            landed = self._slash_miner_collateral(miner_hotkey, slash_amount, in_full, op_id, burn)
+        except BaseException:
+            # Once sent, a slash that raised may still land
+            sent = self._slash_outcome_in_memory(op_id) == self.SLASH_SENT
+            self._set_slash_outcome(op_id, self.SLASH_UNKNOWN if sent else self.SLASH_NOT_LANDED)
+            raise
+        self._set_slash_outcome(op_id, self.SLASH_LANDED if landed else self.SLASH_NOT_LANDED)
+        return landed
+
+    # What get_slash_outcome answers. In memory a slash is in progress, then sent once it is journaled as started
+    SLASH_IN_PROGRESS, SLASH_SENT = "in_progress", "sent"
+    SLASH_LANDED, SLASH_NOT_LANDED, SLASH_UNKNOWN = "landed", "not_landed", "unknown"
+    # The newest outcomes kept in memory; a caller asks within one entity collateral pass
+    SLASH_OUTCOMES_KEPT = 10_000
+    # Class-level, as the signing lock: one process slashes
+    _slash_outcomes: "OrderedDict[str, str]" = OrderedDict()
+    _slash_outcomes_lock = threading.Lock()
+
+    def _set_slash_outcome(self, op_id: str, outcome: str) -> None:
+        cls = ValidatorContractManager
+        with cls._slash_outcomes_lock:
+            cls._slash_outcomes[op_id] = outcome
+            cls._slash_outcomes.move_to_end(op_id)
+            while len(cls._slash_outcomes) > self.SLASH_OUTCOMES_KEPT:
+                cls._slash_outcomes.popitem(last=False)
+
+    def _slash_outcome_in_memory(self, op_id: str) -> Optional[str]:
+        with ValidatorContractManager._slash_outcomes_lock:
+            return ValidatorContractManager._slash_outcomes.get(op_id)
+
+    def get_slash_outcome(self, op_id: str) -> str:
+        """
+        Whether the slash sent with op_id landed, for a caller whose slash_miner_collateral call raised: landed,
+        not_landed, in_progress (still running, sent or not) or unknown (sent, and neither confirmed nor
+        refuted; an operator compares it with the chain). An op this process has not seen is read from the
+        journal, which a restart keeps: no record of it means nothing was sent.
+        """
+        outcome = self._slash_outcome_in_memory(op_id)
+        if outcome == self.SLASH_SENT:
+            return self.SLASH_IN_PROGRESS
+        if outcome is not None:
+            return outcome
+        event = self._journal_last_event(op_id)
+        if event == "succeeded":
+            return self.SLASH_LANDED
+        if event in (None, "failed"):
+            return self.SLASH_NOT_LANDED
+        return self.SLASH_UNKNOWN  # started and cut short (abandoned), critical, or the journal unreadable
+
+    def _journal_last_event(self, op_id: str) -> Optional[str]:
+        """The last event the journal, rotated files included, holds for op_id: None when it holds none, "unreadable"
+        when it cannot be read."""
+        path = getattr(self, "_journal_path", None)
+        if not path:
+            return "unreadable"
+        last = None
+        try:
+            for file in [f"{path}.{i}" for i in range(self.JOURNAL_KEEP_ROTATED, 0, -1)] + [path]:
+                if not os.path.exists(file):
+                    continue
+                with open(file, "r", encoding="utf-8") as f:
+                    for line in f:
+                        if op_id not in line:
+                            continue
+                        try:
+                            record = json.loads(line)
+                        except Exception:
+                            continue
+                        if record.get("op_id") == op_id:
+                            last = record.get("event")
+        except Exception as e:
+            logger.error(f"Failed to read the collateral journal for op {op_id}: {e}")
+            return "unreadable"
+        return last
+
+    def _slash_miner_collateral(self, miner_hotkey: str, slash_amount: float, in_full: bool, op_id: str,
+                                burn: bool) -> bool:
         if slash_amount is None or slash_amount < 0:
             logger.error(f"Invalid collateral slash amount: {slash_amount}")
             return False
@@ -2632,10 +2754,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
             return True
 
         # Call collateral SDK slash method
-        op_id = self._new_op_id()
         owner_address = ValiUtils.get_secret("collateral_owner_address")
         owner_private_key = ValiUtils.get_secret("collateral_owner_private_key")
-        vault_password = ValiUtils.get_secret("gcp_vali_pw_name")
         try:
             # The lock is held through the confirmation and the burn: a slash whose receipt is still
             # unknown must not share its nonce window with the next owner transaction.
@@ -2649,14 +2769,21 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                     logger.info(f"No slashing available for {miner_hotkey}, balance is {current_balance_theta}")
                     return False
 
+                if in_full and current_balance_theta < slash_amount - 1e-6:
+                    logger.error(f"{miner_hotkey} holds {current_balance_theta} Theta, less than the {slash_amount} "
+                                 f"Theta it owes; nothing is slashed")
+                    return False
+
                 # Ensure we don't slash more than the current balance or max theta
-                slash_amount = min(slash_amount, current_balance_theta, self.max_theta)
+                slash_amount = min(slash_amount, current_balance_theta, slash_amount if in_full else self.max_theta)
                 if slash_amount <= 0:
                     logger.info(f"No slashing required for {miner_hotkey} (calculated amount: {slash_amount})")
                     return True
 
                 logger.info(f"Processing slash of {slash_amount} Theta from {miner_hotkey} (op {op_id})")
                 slash_amount_rao = int(slash_amount * 10 ** 9)
+                if self._slash_outcome_in_memory(op_id) == self.SLASH_IN_PROGRESS:
+                    self._set_slash_outcome(op_id, self.SLASH_SENT)
                 self._journal(op_id, "slash", "started", miner_hotkey, amount_theta=slash_amount)
                 try:
                     self.collateral_manager.slash(
@@ -2682,29 +2809,8 @@ class ValidatorContractManager(ValidatorBroadcastBase):
                 ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
                 self._journal(op_id, "slash", "succeeded", miner_hotkey, amount_theta=slash_amount)
                 logger.info(f"Successfully slashed {slash_amount} Theta from {miner_hotkey}")
-
-                # Only burn a portion of the slash; the remainder stays in the vault stake
-                burn_amount = slash_amount * ValiConfig.SLASH_BURN_PROPORTION
-                burn_amount_rao = int(slash_amount_rao * ValiConfig.SLASH_BURN_PROPORTION)
-                burn_op_id = self._new_op_id()
-                try:
-                    self._journal(burn_op_id, "burn", "started", miner_hotkey, amount_theta=burn_amount,
-                                  slash_op=op_id)
-                    self.collateral_manager.burn(
-                        amount=burn_amount_rao,
-                        vault_stake=self.wallet.hotkey.ss58_address,
-                        vault_wallet=self.wallet,
-                        wallet_password=vault_password,
-                    )
-                    ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
-                    self._journal(burn_op_id, "burn", "succeeded", miner_hotkey, amount_theta=burn_amount)
-                    logger.info(f"Successfully burned {burn_amount} of {slash_amount} slashed Theta for {miner_hotkey}")
-                except Exception as e:
-                    self._record_failure(burn_op_id, "burn", miner_hotkey, e)
-                    logger.error(
-                        f"Slash succeeded but burn failed for {miner_hotkey} - "
-                        f"{burn_amount} Theta to burn remains in slashedCollateral pool: {e}"
-                    )
+                if burn:
+                    self._burn_slash(miner_hotkey, slash_amount, op_id)
 
             return True
         except CollateralBusyError as e:
@@ -2714,7 +2820,34 @@ class ValidatorContractManager(ValidatorBroadcastBase):
         finally:
             del owner_address
             del owner_private_key
-            del vault_password
+
+    def _burn_slash(self, miner_hotkey: str, slash_amount: float, slash_op: str) -> None:
+        """Burn the vault's share of a slash that is on chain. Never raises: what is not burned stays in the
+        slashedCollateral pool. Non-mothership slashes are dry runs, so there is nothing to burn."""
+        if not self.is_mothership:
+            return
+        # Only burn a portion of the slash; the remainder stays in the vault stake
+        burn_amount = slash_amount * ValiConfig.SLASH_BURN_PROPORTION
+        burn_amount_rao = int(int(slash_amount * 10 ** 9) * ValiConfig.SLASH_BURN_PROPORTION)
+        burn_op_id = self._new_op_id()
+        try:
+            with self._chain_write("burn", miner_hotkey):
+                self._journal(burn_op_id, "burn", "started", miner_hotkey, amount_theta=burn_amount, slash_op=slash_op)
+                self.collateral_manager.burn(
+                    amount=burn_amount_rao,
+                    vault_stake=self.wallet.hotkey.ss58_address,
+                    vault_wallet=self.wallet,
+                    wallet_password=ValiUtils.get_secret("gcp_vali_pw_name"),
+                )
+            ValidatorContractManager._last_chain_success_ms = TimeUtil.now_in_millis()
+            self._journal(burn_op_id, "burn", "succeeded", miner_hotkey, amount_theta=burn_amount)
+            logger.info(f"Successfully burned {burn_amount} of {slash_amount} slashed Theta for {miner_hotkey}")
+        except Exception as e:
+            self._record_failure(burn_op_id, "burn", miner_hotkey, e)
+            logger.error(
+                f"Slash succeeded but burn failed for {miner_hotkey} - "
+                f"{burn_amount} Theta to burn remains in slashedCollateral pool: {e}"
+            )
 
     # How long slash_miner_collateral waits for an unconfirmed slash to show up in the balance.
     SLASH_CONFIRM_ATTEMPTS = 5

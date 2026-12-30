@@ -10,17 +10,28 @@ Tests the entity cross-margin collateral system including:
 - Collateral cache management
 - Server orchestrator registration
 - Withdrawal blocking for entities with open positions
+- Fees and realized losses still to be slashed: what a withdrawal leaves in, and what the slash takes
 - Elimination-driven slashing
 """
+import copy
+import os
+import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
+from shared_objects.rpc.rpc_client_base import RPCCallTimeoutError
 from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMode
 from tests.vali_tests.base_objects.test_base import TestBase
+from vali_objects.enums.elimination_reason_enum import EliminationReason
 from vali_objects.enums.miner_bucket_enum import MinerBucket
+from vali_objects.enums.order_source_enum import OrderSource
+from vali_objects.enums.order_type_enum import OrderType
 from vali_objects.utils.vali_utils import ValiUtils
-from vali_objects.vali_config import RPCConnectionMode, ValiConfig
+from vali_objects.vali_config import RPCConnectionMode, TradePair, ValiConfig
+from vali_objects.vali_dataclasses.order import Order
+from vali_objects.vali_dataclasses.position import Position
+from vali_objects.vali_dataclasses.price_source import PriceSource
 from time_util.time_util import TimeUtil
 
 
@@ -210,6 +221,13 @@ class TestEntityCollateral(TestBase):
         self.assertAlmostEqual(
             self.entity_collateral_client.get_cached_collateral(self.ENTITY_HOTKEY_2), 100.0
         )
+
+    def test_a_withdrawal_under_way_is_kept_out_of_the_cached_collateral(self):
+        """Through the server: until its end is recorded."""
+        self._set_collateral_cache(self.ENTITY_HOTKEY, 100.0)
+        for theta, cached in ((30.0, 70.0), (130.0, 0.0), (0.0, 100.0)):
+            self.entity_collateral_client.set_withdrawing_theta(self.ENTITY_HOTKEY, theta)
+            self.assertAlmostEqual(self.entity_collateral_client.get_cached_collateral(self.ENTITY_HOTKEY), cached)
 
     # ==================== Order Gating Tests (can_open_position) ====================
 
@@ -915,6 +933,57 @@ class TestEntityCollateral(TestBase):
 
     # ==================== EliminationManager Wiring Tests ====================
 
+    def test_a_real_elimination_leaves_its_slash_owed(self):
+        """Through the servers: the slash the elimination queued is still owed once the bucket is ELIMINATED."""
+        entity_hotkey, synthetic_hotkey, info = self._register_entity_with_subaccount()
+        self.entity_client.set_reg_fee_time(entity_hotkey, info["subaccount_id"], TimeUtil.now_in_millis())
+        self.assertAlmostEqual(self.entity_collateral_client.compute_entity_required_collateral(
+            entity_hotkey, include_pending=True), 0.0)
+
+        self.orchestrator.get_client('elimination').append_elimination_row(
+            synthetic_hotkey, EliminationReason.FAILED_FUNDED_PERIOD_INTRADAY_DRAWDOWN, elimination_drawdown_pct=5.0)
+        self.challenge_period_client.set_miner_bucket(
+            synthetic_hotkey, MinerBucket.ELIMINATED, TimeUtil.now_in_millis())
+
+        self.assertAlmostEqual(self.entity_collateral_client.compute_entity_required_collateral(
+            entity_hotkey, include_pending=True), ValiConfig.margin_theta(self.max_slash_100k))
+
+    def test_a_real_promotion_leaves_the_loss_it_closed_owed(self):
+        """Through the servers: the loss a promotion realizes stays owed once its position is archived, and a loss on
+        the new account comes on top of it, at the Grow multiplier."""
+        entity_hotkey, synthetic_hotkey, info = self._register_entity_with_subaccount()
+        self.entity_client.set_reg_fee_time(entity_hotkey, info["subaccount_id"], TimeUtil.now_in_millis())
+        self._set_collateral_cache(entity_hotkey, 1_000.0)
+
+        def open_losing(loss):
+            now_ms = TimeUtil.now_in_millis()
+            position = Position(miner_hotkey=synthetic_hotkey, position_uuid=f"loses {loss}", open_ms=now_ms,
+                                trade_pair=TradePair.BTCUSDC, position_type=OrderType.LONG, account_size=100_000)
+            quote = PriceSource(start_ms=now_ms, bid=60_000.0 - loss, ask=60_000.0 - loss)
+            position.add_order(Order(price=60_000.0, processed_ms=now_ms, order_uuid=f"order {loss}", quantity=1.0,
+                                     trade_pair=TradePair.BTCUSDC, order_type=OrderType.LONG, leverage=0.6,
+                                     value=60_000.0, quote_usd_rate=1.0, price_sources=[quote]))
+            self.position_client.save_miner_position(position)
+
+        def owed():
+            return self.entity_collateral_client.compute_entity_required_collateral(entity_hotkey, include_pending=True)
+
+        open_losing(1_000.0)
+        now_ms = TimeUtil.now_in_millis()
+        for time_ms, pro_size in ((now_ms, 500_000), (now_ms + 1, None)):  # the transition, then Grow
+            moved, message = self.challenge_period_client.promote_subaccount(synthetic_hotkey, time_ms, pro_size)
+            self.assertTrue(moved, message)
+        self.assertEqual(self.position_client.get_positions_for_one_hotkey(synthetic_hotkey), [])
+        promotion = self._expected_promotion_fee(500_000, 100_000)
+        self.assertAlmostEqual(owed(), promotion + ValiConfig.margin_theta(1_000.0))
+
+        open_losing(400.0)
+        self.position_client.close_all_positions(
+            synthetic_hotkey, TimeUtil.now_in_millis(), OrderSource.SUBACCOUNT_PROMOTION)
+        self.assertAlmostEqual(owed(), promotion + ValiConfig.margin_theta(1_000.0) + ValiConfig.margin_theta(
+            400.0, multiplier=ValiConfig.grow_payout_multiplier()))
+        self.position_client.wipe_hotkey(synthetic_hotkey, wipe_positions=True)
+
     def test_elimination_manager_has_entity_collateral_client(self):
         """Test that EliminationManager creates an EntityCollateralClient."""
 
@@ -962,6 +1031,36 @@ class TestEntityCollateral(TestBase):
         self.assertIn("required_min_theta", query_source)
         # ...and open positions block the withdrawal outright
         self.assertIn("is_open_position", query_source)
+
+    def test_a_withdrawal_leaves_a_registration_fee_still_to_be_slashed(self):
+        """Through the servers: the fee is owed until it is marked as slashed."""
+        entity_hotkey, _, subaccount = self._register_entity_with_subaccount()
+        fee = subaccount["reg_fee_theta"]
+        required = self.entity_collateral_client.compute_entity_required_collateral
+        self.assertAlmostEqual(required(entity_hotkey), 0.0)
+        self.assertAlmostEqual(required(entity_hotkey, include_pending=True), fee)
+
+        self.addCleanup(self.contract_client.clear_test_collateral_balances)
+        self.contract_client.set_test_collateral_balance(entity_hotkey, int((fee + 10) * 10 ** 9))
+        refused = self.contract_client.query_withdrawal_request(10.01, entity_hotkey)
+        self.assertFalse(refused["successfully_processed"])
+        self.assertIn(f"{fee:.2f} theta required", refused["error_message"])
+        self.assertTrue(self.contract_client.query_withdrawal_request(10.0, entity_hotkey)["successfully_processed"])
+
+        self.entity_client.set_reg_fee_time(entity_hotkey, subaccount["subaccount_id"], 1)
+        self.assertTrue(self.contract_client.query_withdrawal_request(fee + 10, entity_hotkey)["successfully_processed"])
+
+    def test_a_fee_held_is_owed_until_it_is_released(self):
+        """Through the server."""
+        entity_hotkey, _, subaccount = self._register_entity_with_subaccount()
+        fee = subaccount["reg_fee_theta"]
+        required = self.entity_collateral_client.compute_entity_required_collateral
+        self.assertIsNone(self.entity_collateral_client.hold_collateral(entity_hotkey, 0.0))
+        hold = self.entity_collateral_client.hold_collateral(entity_hotkey, 7.0)
+        self.assertAlmostEqual(required(entity_hotkey, include_pending=True), fee + 7.0)
+        self.assertAlmostEqual(required(entity_hotkey), 0.0)
+        self.entity_collateral_client.release_collateral(hold)
+        self.assertAlmostEqual(required(entity_hotkey, include_pending=True), fee)
 
     # ==================== Validator.py Wiring Tests ====================
 
@@ -1152,6 +1251,7 @@ class TestMarginCpt(unittest.TestCase):
         self.manager._entity_client.get_entity_data.return_value = {"subaccounts": {"0": info}}
         self.manager._entity_client.get_subaccount_info_for_synthetic.return_value = info
         self.manager._challenge_period_client.get_miner_bucket.return_value = bucket
+        self.manager._challenge_period_client.get_miner_buckets.return_value = {self.HOTKEY: bucket}
         self.manager._miner_account_client.get_miner_account_size.return_value = account_size
         self.manager._position_client.get_positions_for_one_hotkey.return_value = (
             [SimpleNamespace(net_value=position_value)] if position_value else [])
@@ -1278,6 +1378,72 @@ class TestMarginCpt(unittest.TestCase):
         self.assertTrue(allowed, reason)
 
 
+    def test_an_order_that_adds_no_margin_is_allowed_when_short(self):
+        """A subaccount already holding its whole slash ceiling adds no risk with a larger position."""
+        self._subaccount(MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE)
+        self.manager._collateral_cache = {self.ENTITY: 0.0}
+        allowed, reason = self.manager.can_open_position(self.ENTITY, self.HOTKEY, 1_000_000.0)
+        self.assertTrue(allowed, reason)
+
+    def test_a_collateral_exempt_subaccount_is_not_checked(self):
+        self._subaccount(MinerBucket.SUBACCOUNT_FUNDED, self.STANDARD_SIZE, position_value=0.0)
+        self.manager._entity_client.get_subaccount_info_for_synthetic.return_value["reg_fee_theta"] = 0.0
+        self.manager._collateral_cache = {self.ENTITY: 0.0}
+        allowed, reason = self.manager.can_open_position(self.ENTITY, self.HOTKEY, 1_000_000.0)
+        self.assertTrue(allowed, reason)
+
+    def _two_subaccounts(self):
+        """Two flat standard funded subaccounts, each margining 107.14 theta on a position past its ceiling."""
+        self.manager._slash_tracking = {}
+
+        def info(hotkey):
+            return {"status": "active", "reg_fee_theta": 20.0, "synthetic_hotkey": hotkey}
+        self.manager._entity_client.get_entity_data.return_value = {
+            "subaccounts": {"0": info("entity_0"), "1": info("entity_1")}}
+        self.manager._entity_client.get_subaccount_info_for_synthetic.side_effect = info
+        self.manager._challenge_period_client.get_miner_bucket.return_value = MinerBucket.SUBACCOUNT_FUNDED
+        self.manager._challenge_period_client.get_miner_buckets.side_effect = (
+            lambda hotkeys: {hk: MinerBucket.SUBACCOUNT_FUNDED for hk in hotkeys})
+        self.manager._miner_account_client.get_miner_account_size.return_value = self.STANDARD_SIZE
+        self.manager._position_client.get_positions_for_one_hotkey.return_value = []
+        return 5_000 / (140 / 3)
+
+    def test_an_order_checked_counts_against_the_next_before_its_position_is_saved(self):
+        margin = self._two_subaccounts()
+        self.manager._collateral_cache = {self.ENTITY: 1.5 * margin}
+        self.assertTrue(self.manager.can_open_position(self.ENTITY, "entity_0", 1_000_000.0)[0])
+        allowed, reason = self.manager.can_open_position(self.ENTITY, "entity_1", 1_000_000.0)
+        self.assertFalse(allowed)
+        self.assertIn("Insufficient entity collateral", reason)
+
+    def test_an_order_reads_only_its_own_subaccount(self):
+        """The others' margins come from the last full computation until it is older than two refreshes."""
+        self._two_subaccounts()
+        self.manager._collateral_cache = {self.ENTITY: 1_000.0}
+        self.manager.compute_entity_required_collateral(self.ENTITY)
+        positions = self.manager._position_client.get_positions_for_one_hotkey
+        positions.reset_mock()
+        self.manager._entity_client.get_entity_data.reset_mock()
+
+        self.assertTrue(self.manager.can_open_position(self.ENTITY, "entity_0", 1_000.0)[0])
+        self.assertEqual({c.args[0] for c in positions.call_args_list}, {"entity_0"})
+        self.manager._entity_client.get_entity_data.assert_not_called()
+
+        self.manager._margins_ms[self.ENTITY] -= self.manager.MARGINS_MAX_AGE_MS + 1
+        self.manager.can_open_position(self.ENTITY, "entity_0", 1_000.0)
+        self.manager._entity_client.get_entity_data.assert_called_once()
+
+    def test_a_full_computation_keeps_an_order_checked_while_it_ran(self):
+        margin = self._two_subaccounts()
+        self.manager._collateral_cache = {self.ENTITY: 1_000.0}
+        self.manager.compute_entity_required_collateral(self.ENTITY)
+        started_seq = next(self.manager._margin_seq)
+        self.manager.can_open_position(self.ENTITY, "entity_0", 1_000_000.0)
+        # Read the positions before the order's was saved
+        self.manager._store_margins(self.ENTITY, {"entity_0": 0.0, "entity_1": 0.0}, started_seq)
+        self.assertAlmostEqual(self.manager._margins[self.ENTITY]["entity_0"][0], margin)
+        self.assertAlmostEqual(self.manager._margins[self.ENTITY]["entity_1"][0], 0.0)
+
 class TestProPromotionFeeSlashing(unittest.TestCase):
     """The daemon leg: a charged promotion fee is slashed on-chain and cleared, or restored."""
 
@@ -1315,7 +1481,8 @@ class TestProPromotionFeeSlashing(unittest.TestCase):
 
         manager.process_pending_slashes()
 
-        manager._contract_client.slash_miner_collateral.assert_called_once_with(self.ENTITY, self.PENDING_FEE)
+        manager._contract_client.slash_miner_collateral.assert_called_once_with(self.ENTITY, self.PENDING_FEE, in_full=True,
+                                                                                op_id=ANY)
         manager._entity_client.set_pro_fee_pending.assert_called_once_with(
             self.ENTITY, self.SUBACCOUNT_ID, 0.0
         )
@@ -1337,6 +1504,658 @@ class TestProPromotionFeeSlashing(unittest.TestCase):
 
         manager._contract_client.slash_miner_collateral.assert_not_called()
         manager._entity_client.set_pro_fee_pending.assert_not_called()
+
+
+class TestWhatAnEntityOwes(unittest.TestCase):
+    """An entity owing a registration fee, a promotion fee and a realized loss, on the real slashing pass, withdrawal
+    and slash, with the contract replaced by one balance: a withdrawal leaves what is owed until it is slashed, and the
+    slash takes all of it or nothing."""
+
+    ENTITY = "entity"
+    FUNDED = "entity_1"
+    FEES = 50.0
+    OWED = 80.0  # with 30 theta for a $1,400 loss at 140 / 3 USD per theta
+
+    def setUp(self):
+        from vali_objects.contract.validator_contract_manager import ValidatorContractManager
+        from vali_objects.utils.entity_collateral.entity_collateral_manager import EntityCollateralManager
+
+        self.subaccounts = {
+            0: {"synthetic_hotkey": "entity_0", "status": "active", "reg_fee_theta": 20.0, "reg_fee_slashed_ms": None,
+                "pro_fee_theta_pending": 0.0},
+            1: {"synthetic_hotkey": self.FUNDED, "status": "active", "reg_fee_theta": 50.0, "reg_fee_slashed_ms": 1,
+                "pro_fee_theta_pending": 30.0},
+        }
+        self.balance = 500.0
+
+        self.manager = manager = EntityCollateralManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
+        manager._slash_tracking, manager._collateral_cache = {}, {}
+        manager._unconfirmed_slashes, manager._slashing_theta = {}, {}
+        self.addCleanup(lambda: [os.remove(file) for file in (manager._unconfirmed_file, manager._slash_file)
+                                 if os.path.exists(file)])
+        manager._entity_client = MagicMock()
+        manager._entity_client.get_entity_data.side_effect = lambda _: self._entity()
+        manager._entity_client.get_all_entities.side_effect = lambda: {self.ENTITY: self._entity()}
+        manager._entity_client.set_reg_fee_time.side_effect = (
+            lambda _, subaccount, time_ms: self.subaccounts[subaccount].update(reg_fee_slashed_ms=time_ms))
+        manager._entity_client.set_pro_fee_pending.side_effect = (
+            lambda _, subaccount, theta: self.subaccounts[subaccount].update(pro_fee_theta_pending=theta))
+        buckets = {"entity_0": MinerBucket.SUBACCOUNT_CHALLENGE, self.FUNDED: MinerBucket.SUBACCOUNT_FUNDED}
+        manager._challenge_period_client = MagicMock()
+        manager._challenge_period_client.get_miner_bucket.side_effect = buckets.get
+        manager._challenge_period_client.get_miner_buckets.side_effect = lambda hotkeys: {h: buckets[h] for h in hotkeys}
+        manager._miner_account_client = MagicMock()
+        manager._miner_account_client.get_miner_account_size.return_value = 100_000
+        manager._position_client = MagicMock()
+        manager._position_client.get_positions_for_one_hotkey.side_effect = (
+            lambda hotkey, only_open_positions=False: [SimpleNamespace(realized_pnl=-1_400.0)]
+            if hotkey == self.FUNDED and not only_open_positions else [])
+
+        self.contract = contract = object.__new__(ValidatorContractManager)
+        contract.is_mothership, contract.is_testnet, contract.running_unit_tests = True, False, False
+        contract._account_locks, contract._account_locks_guard = {}, threading.Lock()
+        contract.wallet, contract.collateral_manager = MagicMock(), MagicMock()
+        contract.collateral_manager.slash.side_effect = lambda amount, **_: self._take(amount)
+        contract.collateral_manager.withdraw.side_effect = (
+            lambda amount, **_: self._take(amount) or SimpleNamespace(rao=amount))
+        contract.get_miner_collateral_balance = lambda _: self.balance
+        contract._set_miner_account_size = MagicMock()
+        for client in ("_miner_account_client", "_position_client", "_elimination_client", "_perf_ledger_client",
+                       "_challenge_period_client"):
+            setattr(contract, client, MagicMock())
+        contract._miner_account_client.get_standard_account.return_value = None
+        contract._miner_account_client.get_account.return_value = None
+        contract._position_client.get_positions_for_one_hotkey.return_value = []
+        contract._elimination_client.get_elimination.return_value = None
+        contract._perf_ledger_client.get_perf_ledger_for_hotkey.return_value = None
+        contract._challenge_period_client.get_miner_bucket.return_value = MinerBucket.ENTITY
+        contract._entity_collateral_client = manager
+        manager._contract_client = contract
+        secret = patch.object(ValiUtils, "get_secret", return_value="secret")
+        secret.start()
+        self.addCleanup(secret.stop)
+
+    def _entity(self):
+        return {"subaccounts": copy.deepcopy(self.subaccounts)}
+
+    def _take(self, amount_rao):
+        self.balance = round(self.balance - amount_rao / 10 ** 9, 9)
+
+    def _withdraw(self, amount):
+        return self.contract.process_withdrawal_request(amount, "coldkey", self.ENTITY)
+
+    def _owed(self):
+        return self.manager.compute_entity_required_collateral(self.ENTITY, include_pending=True)
+
+    def _marks(self):
+        """The registration fee slashed, the promotion fee slashed, the loss slashed."""
+        return (self.subaccounts[0]["reg_fee_slashed_ms"] is not None,
+                self.subaccounts[1]["pro_fee_theta_pending"] == 0.0,
+                self.manager.get_cumulative_slashed(self.FUNDED) == 1_400.0)
+
+    def test_a_withdrawal_leaves_the_fees_and_the_loss_owed(self):
+        self.assertAlmostEqual(self.manager.compute_entity_required_collateral(self.ENTITY), 0.0)
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        for amount in (420.01, 499.999, 500.0):
+            with self.subTest(amount=amount):
+                refused = self._withdraw(amount)
+                self.assertFalse(refused["successfully_processed"])
+                self.assertIn("80.00 theta required", refused["error_message"])
+        self.contract.collateral_manager.withdraw.assert_not_called()
+        self.assertTrue(self._withdraw(420.0)["successfully_processed"])
+
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 0.0)
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertAlmostEqual(self._owed(), 0.0)
+
+    def test_a_slash_that_lands_while_a_withdrawal_reads_what_is_owed_leaves_the_margin(self):
+        """The slash pass lands after the withdrawal has read the balance and before it reads what is owed, with a
+        margin of 20 theta still required once the slash is in."""
+        real = self.manager.compute_entity_required_collateral
+        margin = 20.0
+        landed = []
+
+        def required(hotkey, include_pending=False):
+            if not landed:
+                landed.append(True)
+                self.manager.process_pending_slashes()
+            return real(hotkey, include_pending) + margin
+
+        with patch.object(self.manager, "compute_entity_required_collateral", side_effect=required):
+            refused = self._withdraw(420.0)
+            self.assertFalse(refused["successfully_processed"])
+            self.assertIn(f"{margin:.2f} theta required", refused["error_message"])
+            self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+            self.contract.collateral_manager.withdraw.assert_not_called()
+            self.assertTrue(self._withdraw(400.0)["successfully_processed"])
+        self.assertAlmostEqual(self.balance, margin)
+
+    def test_once_slashed_the_rest_withdraws(self):
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 420.0)
+        self.manager.process_pending_slashes()  # taken once
+        self.assertAlmostEqual(self.balance, 420.0)
+        self.assertTrue(self._withdraw(420.0)["successfully_processed"])
+
+    def test_an_account_its_hotkey_opened_too_frees_nothing_it_owes(self):
+        """An account on burned collateral leaves the whole deposit free, and a withdrawal into a fixed size pays out the
+        whole balance: neither does for an entity that still owes."""
+        from vali_objects.miner_account.account_size_lock import AccountSizeLock
+
+        accounts = self.contract._miner_account_client
+        accounts.get_standard_account.return_value = SimpleNamespace(burns_collateral=True)
+        self.assertFalse(self._withdraw(500.0)["successfully_processed"])
+
+        accounts.get_standard_account.return_value = None
+        accounts.get_account.return_value = SimpleNamespace(
+            size_lock=AccountSizeLock.from_collateral(480.0, 1), balance=1.0, account_size=1.0, max_return=1.0)
+        self.assertEqual(self.contract.query_withdrawal_request(30.0, self.ENTITY)["new_balance"], 470.0)
+        self.assertFalse(self.contract.query_withdrawal_request(420.1, self.ENTITY)["successfully_processed"])
+        self.assertEqual(self.balance, 500.0)
+
+    def test_it_is_owed_while_it_is_being_slashed(self):
+        during = []
+
+        def slash(amount, **_):
+            during.append((self._marks(), self._owed()))
+            self._take(amount)
+
+        self.contract.collateral_manager.slash.side_effect = slash
+        self.manager.process_pending_slashes()
+        (marks, owed), = during
+        self.assertEqual(marks, (True, True, True))
+        self.assertAlmostEqual(owed, self.OWED)
+        self.assertAlmostEqual(self._owed(), 0.0)
+
+    def test_what_is_owed_for_a_loss_cannot_be_spent_on_another_subaccount(self):
+        """The funded subaccount has closed its positions, so it needs no margin, but its loss is still owed."""
+        self.manager.refresh_collateral_cache()
+        spendable = self.manager.get_cached_collateral(self.ENTITY)
+        self.assertAlmostEqual(spendable, 500.0 - self.OWED)
+        # Spending all of it on another subaccount's fee leaves the balance covering everything owed
+        self.subaccounts[2] = {"synthetic_hotkey": "entity_2", "status": "active", "reg_fee_theta": spendable,
+                               "reg_fee_slashed_ms": None, "pro_fee_theta_pending": 0.0}
+        self.manager._challenge_period_client.get_miner_buckets.side_effect = (
+            lambda hotkeys: {h: {self.FUNDED: MinerBucket.SUBACCOUNT_FUNDED}.get(h, MinerBucket.SUBACCOUNT_CHALLENGE)
+                             for h in hotkeys})
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 0.0)
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertIsNotNone(self.subaccounts[2]["reg_fee_slashed_ms"])
+
+    def test_a_balance_that_does_not_cover_it_is_left_and_all_of_it_stays_owed(self):
+        self.balance = 79.0
+        self.manager.process_pending_slashes()
+        self.assertEqual((self.balance, self._marks()), (79.0, (False, False, False)))
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertFalse(self._withdraw(0.01)["successfully_processed"])
+        # Nothing of it can be spent on another subaccount
+        self.manager.refresh_collateral_cache()
+        self.assertEqual(self.manager.get_cached_collateral(self.ENTITY), 0.0)
+        # Taken once a deposit covers it
+        self.balance += 1.0
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 0.0)
+        self.assertEqual(self._marks(), (True, True, True))
+
+    def test_more_than_max_theta_is_taken_whole(self):
+        self.subaccounts[0]["reg_fee_theta"] = 1_500.0
+        self.balance = 2_000.0
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 2_000.0 - 1_500.0 - 60.0)
+        self.assertEqual(self._marks(), (True, True, True))
+
+    def _slash_times_out(self, landed):
+        """The slash RPC times out while the contract carries on: it lands or not, and records which."""
+        real = self.contract
+        outcome = {"op_id": None}
+
+        def slash(hotkey, theta, in_full=False, op_id=None):
+            outcome["op_id"] = op_id
+            if landed:
+                real.slash_miner_collateral(hotkey, theta, in_full, op_id)
+            else:
+                real._set_slash_outcome(op_id, real.SLASH_NOT_LANDED)
+            raise RPCCallTimeoutError("ContractServer", "slash", 600.0)
+
+        contract = self.manager._contract_client = MagicMock()
+        contract.slash_miner_collateral.side_effect = slash
+        contract.get_slash_outcome.side_effect = real.get_slash_outcome
+        return contract, outcome
+
+    def test_a_slash_that_does_not_report_back_is_held_back_until_the_next_pass(self):
+        contract, _ = self._slash_times_out(landed=True)
+        self.manager.process_pending_slashes()
+        self.assertEqual(self._marks(), (True, True, True))  # it landed, so it is not sent again
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.manager.process_pending_slashes()
+        contract.slash_miner_collateral.assert_called_once()
+        self.assertAlmostEqual(self._owed(), 0.0)
+        self.assertEqual(self.manager._unconfirmed_slashes, {})
+
+    def test_a_slash_that_timed_out_and_did_not_land_is_owed_and_taken_again(self):
+        contract, _ = self._slash_times_out(landed=False)
+        self.manager.process_pending_slashes()
+        self.assertEqual(self._marks(), (False, False, False))
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertFalse(self._withdraw(500.0)["successfully_processed"])
+
+        self.manager._contract_client = self.contract
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.assertEqual(self._marks(), (True, True, True))
+
+    def test_a_slash_still_running_is_owed_and_not_sent_again(self):
+        contract, outcome = self._slash_times_out(landed=False)
+        contract.get_slash_outcome.side_effect = None
+        contract.get_slash_outcome.return_value = "in_progress"
+        self.manager.process_pending_slashes()
+        self.manager.process_pending_slashes()
+        contract.slash_miner_collateral.assert_called_once()
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertFalse(self._withdraw(420.01)["successfully_processed"])
+
+        # Once it ends without landing, the marks are put back and it is taken again
+        contract.get_slash_outcome.return_value = "not_landed"
+        contract.slash_miner_collateral.side_effect = self.contract.slash_miner_collateral
+        self.manager.process_pending_slashes()
+        self.assertEqual(contract.slash_miner_collateral.call_count, 2)
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.assertEqual(self._marks(), (True, True, True))
+
+    def test_marks_made_before_a_failure_to_send_are_put_back(self):
+        set_pro_fee_pending = self.manager._entity_client.set_pro_fee_pending.side_effect
+        calls = []
+
+        def fails_once(*args):
+            calls.append(args)
+            if len(calls) == 1:
+                raise RuntimeError("entity server down")
+            return set_pro_fee_pending(*args)
+
+        self.manager._entity_client.set_pro_fee_pending.side_effect = fails_once
+        self.manager.process_pending_slashes()
+        self.assertEqual((self.balance, self._marks()), (500.0, (False, False, False)))
+        self.assertEqual(self.manager._unconfirmed_slashes, {})
+        self.assertAlmostEqual(self._owed(), self.OWED)
+
+    def test_a_slash_cut_short_by_a_restart_is_settled_after_it(self):
+        from vali_objects.utils.entity_collateral.entity_collateral_manager import EntityCollateralManager
+
+        contract, outcome = self._slash_times_out(landed=False)
+        contract.get_slash_outcome.side_effect = RuntimeError("contract server restarting")
+        self.manager.process_pending_slashes()
+        self.assertEqual(self._marks(), (True, True, True))
+
+        restarted = EntityCollateralManager(running_unit_tests=True, connection_mode=RPCConnectionMode.LOCAL)
+        self.assertEqual(restarted._unconfirmed_slashes[self.ENTITY]["op_id"], outcome["op_id"])
+        self.assertAlmostEqual(restarted._slashing_theta[self.ENTITY], self.OWED)
+        for client in ("_entity_client", "_challenge_period_client", "_miner_account_client", "_position_client"):
+            setattr(restarted, client, getattr(self.manager, client))
+        restarted._slash_tracking = self.manager._slash_tracking
+        restarted._contract_client = self.contract
+        self.manager = restarted
+        self.assertAlmostEqual(self._owed(), self.OWED)
+
+        restarted.process_pending_slashes()  # not landed: put back, then taken
+        self.assertAlmostEqual(self.balance, 500.0 - self.OWED)
+        self.assertEqual(self._marks(), (True, True, True))
+        self.assertEqual(restarted._load_unconfirmed_slashes(), {})
+
+    def test_a_slash_failing_while_a_withdrawal_is_checked_is_still_owed(self):
+        marked = {"subaccounts": {i: {**s, "reg_fee_slashed_ms": 1, "pro_fee_theta_pending": 0.0}
+                                  for i, s in self.subaccounts.items()}}
+        self.manager._slash_tracking[self.FUNDED] = {"cumulative_realized_loss": 1_400.0,
+                                                     "cumulative_slashed": 1_400.0}
+        self.manager._slashing_theta[self.ENTITY] = self.OWED
+
+        def read_then_the_slash_fails(_):
+            # The marks are read before the failed slash puts them back and drops its entry
+            if len(self.manager._entity_client.get_entity_data.call_args_list) > 1:
+                self.manager._slashing_theta.pop(self.ENTITY, None)
+            return marked
+
+        self.manager._entity_client.get_entity_data.side_effect = read_then_the_slash_fails
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertEqual(self.manager._slashing_theta, {})
+
+    def _only_the_funded_subaccount(self, bucket=MinerBucket.SUBACCOUNT_FUNDED):
+        """No fee owed and no loss yet: only what the funded subaccount itself is exposed to."""
+        self.subaccounts[0]["reg_fee_slashed_ms"] = 1
+        self.subaccounts[1]["pro_fee_theta_pending"] = 0.0
+        self.manager._position_client.get_positions_for_one_hotkey.side_effect = lambda *_, **__: []
+        self._move_to(bucket)
+
+    def _move_to(self, bucket):
+        buckets = {"entity_0": MinerBucket.SUBACCOUNT_CHALLENGE, self.FUNDED: bucket}
+        client = self.manager._challenge_period_client
+        client.get_miner_bucket.side_effect = buckets.get
+        client.get_miner_buckets.side_effect = lambda hotkeys: {h: buckets[h] for h in hotkeys}
+
+    def _eliminate(self):
+        """As the elimination does it: the slash is queued in the old bucket, which the subaccount then leaves."""
+        self.manager.try_slash_on_elimination(self.FUNDED)
+        self._move_to(MinerBucket.ELIMINATED)
+
+    MAX_SLASH_USD = 100_000 * ValiConfig.FUNDED_INTRADAY_DRAWDOWN_THRESHOLD
+
+    def test_an_eliminated_subaccount_still_owes_its_slash(self):
+        self._only_the_funded_subaccount()
+        theta = ValiConfig.margin_theta(self.MAX_SLASH_USD)
+        self._eliminate()
+        self.assertAlmostEqual(self._owed(), theta)
+        self.assertFalse(self._withdraw(500.0)["successfully_processed"])
+
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 500.0 - theta, places=6)
+        self.manager.process_pending_slashes()  # taken once
+        self.assertAlmostEqual(self.balance, 500.0 - theta, places=6)
+        self.assertAlmostEqual(self._owed(), 0.0)
+        self.assertTrue(self._withdraw(self.balance)["successfully_processed"])
+
+    def test_what_was_slashed_before_the_elimination_is_not_slashed_again(self):
+        self.manager.process_pending_slashes()  # the fees and the $1,400 loss
+        self._eliminate()
+        self.assertAlmostEqual(self._owed(), ValiConfig.margin_theta(self.MAX_SLASH_USD - 1_400.0))
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 500.0 - self.FEES - ValiConfig.margin_theta(self.MAX_SLASH_USD), places=6)
+
+    def test_an_elimination_slash_is_taken_at_the_rate_of_the_bucket_it_left(self):
+        for bucket in (MinerBucket.PRO_FUNDED, MinerBucket.PRO_CHALLENGE_FROM_STANDARD):
+            with self.subTest(bucket=bucket):
+                self.manager._slash_tracking.clear()
+                self.subaccounts[1]["standard_account_size"] = 50_000
+                self.manager._entity_client.get_subaccount_info_for_synthetic.return_value = self.subaccounts[1]
+                self._only_the_funded_subaccount(bucket)
+                self.manager.try_slash_on_elimination(self.FUNDED)
+                before = self._owed()
+                self.assertGreater(before, 0.0)
+                self._move_to(MinerBucket.ELIMINATED)
+                self.assertAlmostEqual(self._owed(), before)
+
+    def test_an_elimination_slash_the_balance_does_not_cover_stays_owed(self):
+        self._only_the_funded_subaccount()
+        self.balance = 50.0
+        self._eliminate()
+        self.manager.process_pending_slashes()
+        self.assertEqual(self.balance, 50.0)
+        self.assertFalse(self._withdraw(0.01)["successfully_processed"])
+        self.balance = 500.0
+        self.manager.process_pending_slashes()
+        self.assertAlmostEqual(self.balance, 500.0 - ValiConfig.margin_theta(self.MAX_SLASH_USD), places=6)
+
+    def test_an_elimination_slash_survives_a_restart_and_the_loss_of_the_account(self):
+        self._only_the_funded_subaccount()
+        self._eliminate()
+        owed = self._owed()
+        self.assertGreater(owed, 0.0)
+        self.manager._slash_tracking = self.manager._load_slash_tracking_from_disk()
+        self.manager._miner_account_client.get_miner_account_size.return_value = None
+        self.assertAlmostEqual(self._owed(), owed)
+
+    def test_an_elimination_from_before_the_debt_was_recorded_is_not_charged(self):
+        self._only_the_funded_subaccount(MinerBucket.ELIMINATED)
+        self.manager._slash_tracking[self.FUNDED] = {"cumulative_realized_loss": 5_000.0, "cumulative_slashed": 0.0}
+        self.manager.process_pending_slashes()
+        self.assertEqual(self.balance, 500.0)
+        self.assertAlmostEqual(self._owed(), 0.0)
+
+    def test_an_eliminated_challenge_subaccount_owes_nothing(self):
+        self._only_the_funded_subaccount(MinerBucket.SUBACCOUNT_CHALLENGE)
+        self._eliminate()
+        self.assertAlmostEqual(self._owed(), 0.0)
+
+    def test_marking_a_subaccount_eliminated_frees_no_margin_of_its_open_positions(self):
+        """POST /entity/subaccount/eliminate changes the entity's record alone; the position stays open."""
+        self._only_the_funded_subaccount()
+        position = SimpleNamespace(realized_pnl=0.0, net_value=50_000.0)
+        self.manager._position_client.get_positions_for_one_hotkey.side_effect = (
+            lambda hotkey, only_open_positions=False: [position] if hotkey == self.FUNDED else [])
+        margin = self.manager.compute_entity_required_collateral(self.ENTITY)
+        self.assertGreater(margin, 0.0)
+
+        self.subaccounts[1]["status"] = "eliminated"
+        self.assertAlmostEqual(self.manager.compute_entity_required_collateral(self.ENTITY), margin)
+        self.assertFalse(self._withdraw(500.0)["successfully_processed"])
+        self.assertTrue(self._withdraw(500.0 - margin - 0.01)["successfully_processed"])
+
+    GROW_MULTIPLIER = 1.5
+    PROMOTED = (MinerBucket.PRO_CHALLENGE_TRANSITION, MinerBucket.PRO_CHALLENGE_FROM_STANDARD)
+
+    def _trading(self, *path):
+        """The funded subaccount on positions and a bucket history of its own, moved through these buckets."""
+        self._only_the_funded_subaccount()
+        self.subaccounts[1].update(standard_account_size=100_000, payout_scale=self.GROW_MULTIPLIER)
+        self.live, self.archive, self.history, self.now = [], [], [], 0
+        self.manager._position_client.get_positions_for_one_hotkey.side_effect = (
+            lambda hotkey, only_open_positions=False, archived_positions=False:
+            [] if hotkey != self.FUNDED or only_open_positions
+            else self.live + (self.archive if archived_positions else []))
+        self.manager._challenge_period_client.get_bucket_history.side_effect = (
+            lambda hotkey: self.history if hotkey == self.FUNDED else None)
+        self._promote(*path)
+
+    def _promote(self, *path):
+        """As the challenge period does it: a bucket that switches the account archives its positions."""
+        for bucket in path:
+            self.now += 1
+            if bucket.switches_account:
+                self.archive, self.live = self.archive + self.live, []
+            self.history = self.history + [{"bucket": bucket.value, "start_time_ms": self.now, "reverted_ms": None}]
+            self._move_to(bucket)
+
+    def _lose(self, usd):
+        self.now += 1
+        self.live = self.live + [SimpleNamespace(position_uuid=str(self.now), open_ms=self.now, realized_pnl=-usd)]
+
+    def _slash(self):
+        """The theta one pass takes."""
+        before = self.balance
+        self.manager.process_pending_slashes()
+        return before - self.balance
+
+    def _grow_theta(self, usd):
+        return ValiConfig.margin_theta(usd, multiplier=self.GROW_MULTIPLIER)
+
+    def test_a_loss_after_a_promotion_adds_to_the_ones_before_it(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(1_400.0), places=6)
+        self._promote(*self.PROMOTED)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+        self._lose(1_300.0)
+        self.assertAlmostEqual(self._owed(), self._grow_theta(1_300.0))
+        self.assertFalse(self._withdraw(self.balance)["successfully_processed"])
+        self.assertAlmostEqual(self._slash(), self._grow_theta(1_300.0), places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+        # One cap over the subaccount's life; a promotion to PRO_FUNDED keeps the account and raises the cap
+        self._lose(9_000.0)
+        self.assertAlmostEqual(self._slash(), self._grow_theta(self.MAX_SLASH_USD - 2_700.0), places=6)
+        self.manager._miner_account_client.get_miner_account_size.return_value = 200_000
+        self._promote(MinerBucket.PRO_FUNDED)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(self.MAX_SLASH_USD, pro_funded=True), places=6)
+
+    def test_what_a_promotion_closes_at_a_loss_is_slashed_without_the_multiplier(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        self._slash()
+        self._lose(600.0)
+        self._promote(*self.PROMOTED)
+        self._lose(300.0)
+        owed = ValiConfig.margin_theta(600.0) + self._grow_theta(300.0)
+        self.assertAlmostEqual(self._owed(), owed)
+        self.assertAlmostEqual(self._slash(), owed, places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+    def test_the_losses_of_a_challenge_are_never_slashed(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE)
+        self._lose(3_000.0)
+        self._promote(MinerBucket.SUBACCOUNT_FUNDED)
+        self.assertAlmostEqual(self._slash(), 0.0)
+        # Nor is the archive read before there is a loss in it that counts
+        self.assertNotIn(True, [call.kwargs.get("archived_positions")
+                                for call in self.manager._position_client.get_positions_for_one_hotkey.call_args_list])
+        self._lose(100.0)
+        self._promote(*self.PROMOTED)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(100.0), places=6)
+
+    def test_a_loss_missed_before_archived_losses_counted_is_not_charged(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        self._lose(600.0)
+        self._promote(*self.PROMOTED)
+        self._lose(1_300.0)
+        self.manager._slash_tracking[self.FUNDED] = {"cumulative_realized_loss": 1_400.0, "cumulative_slashed": 1_400.0}
+        self.assertAlmostEqual(self._owed(), 0.0)
+
+        # Kept on disk, so a loss made before the next pass is still one after it
+        self._lose(200.0)
+        self.manager._slash_tracking = self.manager._load_slash_tracking_from_disk()
+        self.assertAlmostEqual(self._slash(), self._grow_theta(200.0), places=6)
+        self.manager._slash_tracking = self.manager._load_slash_tracking_from_disk()
+        self._lose(50.0)
+        self.assertAlmostEqual(self._slash(), self._grow_theta(50.0), places=6)
+
+    def test_nothing_is_decided_on_an_archive_that_cannot_be_read(self):
+        """The loss the promotion closed is charged once it can be read, or left as missed for a record from before."""
+        for tracked, usd in ((None, 600.0),
+                             ({"cumulative_realized_loss": 1_400.0, "cumulative_slashed": 1_400.0}, 0.0)):
+            with self.subTest(tracked=tracked):
+                self.manager._slash_tracking.clear()
+                self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+                self._lose(1_400.0)
+                self._slash()
+                if tracked:
+                    self.manager._slash_tracking[self.FUNDED] = tracked
+                self._lose(600.0)
+                self._promote(*self.PROMOTED)
+                history = self.manager._challenge_period_client.get_bucket_history
+                read, history.side_effect = history.side_effect, ConnectionError("down")
+                self.assertAlmostEqual(self._slash(), 0.0)
+                history.side_effect = read
+                self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(usd), places=6)
+                self._lose(250.0)
+                self.assertAlmostEqual(self._slash(), self._grow_theta(250.0), places=6)
+
+    def test_a_rounding_difference_is_not_slashed(self):
+        self._trading(MinerBucket.SUBACCOUNT_FUNDED)
+        self.manager._slash_tracking[self.FUNDED] = {"cumulative_realized_loss": 1_400.0000000000002,
+                                                     "cumulative_slashed": 1_400.0}
+        self.manager.process_pending_slashes()
+        self.contract.collateral_manager.slash.assert_not_called()
+
+    def test_a_pass_during_a_promotion_charges_each_loss_once(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(1_400.0)
+        # Archived, the new bucket not recorded yet
+        self.archive, self.live = self.archive + self.live, []
+        self.assertAlmostEqual(self._slash(), 0.0)
+        self._promote(*self.PROMOTED)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(1_400.0), places=6)
+
+        # Archived between the read of the live positions and the read of the archive
+        self._lose(500.0)
+        self._promote(MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(200.0)
+        client = self.manager._position_client.get_positions_for_one_hotkey
+        read = client.side_effect
+
+        def archived_after_the_first_read(*args, **kwargs):
+            positions = read(*args, **kwargs)
+            self.archive, self.live = self.archive + self.live, []
+            return positions
+
+        client.side_effect = archived_after_the_first_read
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(700.0), places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+    def test_an_elimination_undone_starts_no_new_account(self):
+        self._trading(MinerBucket.SUBACCOUNT_CHALLENGE, MinerBucket.SUBACCOUNT_FUNDED)
+        self._lose(400.0)
+        self.now += 1
+        self.history = self.history + [{"bucket": bucket.value, "start_time_ms": self.now, "reverted_ms": None}
+                                       for bucket in (MinerBucket.ELIMINATED, MinerBucket.SUBACCOUNT_FUNDED)]
+        self._lose(100.0)
+        self.assertAlmostEqual(self._slash(), ValiConfig.margin_theta(500.0), places=6)
+        self.assertAlmostEqual(self._slash(), 0.0)
+
+    def test_a_fee_held_while_it_is_checked_is_owed(self):
+        """A withdrawal leaves a held fee in until it is released."""
+        hold = self.manager.hold_collateral(self.ENTITY, 100.0)
+        self.manager.hold_collateral("another entity", 50.0)
+        self.assertAlmostEqual(self._owed(), self.OWED + 100.0)
+        self.assertFalse(self._withdraw(320.01)["successfully_processed"])
+        self.manager.release_collateral(hold)
+        self.manager.release_collateral(hold)  # once
+        self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertTrue(self._withdraw(420.0)["successfully_processed"])
+
+    def test_a_hold_whose_release_is_not_recorded_lapses(self):
+        self.manager.hold_collateral(self.ENTITY, 100.0)
+        later_ms = TimeUtil.now_in_millis() + self.manager.HOLD_MAX_MS + 1
+        with patch.object(TimeUtil, "now_in_millis", return_value=later_ms):
+            self.assertAlmostEqual(self._owed(), self.OWED)
+        self.assertEqual(self.manager._held, {})
+
+    def _cached(self):
+        return self.manager.get_cached_collateral(self.ENTITY)
+
+    def test_a_withdrawal_under_way_cannot_be_spent(self):
+        self.manager.refresh_collateral_cache()
+        self.assertAlmostEqual(self._cached(), 420.0)
+        while_sent = []
+
+        def withdraw(amount, **_):
+            while_sent.append(self._cached())
+            self.manager.refresh_collateral_cache()  # the balance still holds it
+            while_sent.append(self._cached())
+            self._take(amount)
+            return SimpleNamespace(rao=amount)
+
+        self.contract.collateral_manager.withdraw.side_effect = withdraw
+        self.assertTrue(self._withdraw(400.0)["successfully_processed"])
+        self.assertEqual([round(theta, 6) for theta in while_sent], [20.0, 20.0])
+        self.assertAlmostEqual(self._cached(), 20.0)
+
+    def test_a_withdrawal_that_is_refused_or_fails_can_be_spent_again(self):
+        self.manager.refresh_collateral_cache()
+        self.contract.collateral_manager.withdraw.side_effect = RuntimeError("reverted")
+        for amount in (500.0, 400.0):  # refused, then not sent
+            with self.subTest(amount=amount):
+                self.assertFalse(self._withdraw(amount)["successfully_processed"])
+                self.assertAlmostEqual(self._cached(), 420.0)
+
+    def test_a_withdrawal_whose_end_is_not_recorded_stands_and_lapses(self):
+        self.manager.refresh_collateral_cache()
+        begin = self.manager.set_withdrawing_theta
+
+        def lose_the_end(entity_hotkey, theta):
+            if theta == 0.0:
+                raise ConnectionError("collateral server down")
+            begin(entity_hotkey, theta)
+
+        with patch.object(self.manager, "set_withdrawing_theta", side_effect=lose_the_end):
+            self.assertTrue(self._withdraw(100.0)["successfully_processed"])
+        self.assertAlmostEqual(self._cached(), 220.0)
+        later_ms = TimeUtil.now_in_millis() + self.manager.WITHDRAWAL_MAX_MS + 1
+        with patch.object(TimeUtil, "now_in_millis", return_value=later_ms):
+            self.assertAlmostEqual(self._cached(), 320.0)
+
+    def test_nothing_is_withdrawn_when_it_cannot_be_kept_from_being_spent(self):
+        with patch.object(self.manager, "set_withdrawing_theta", side_effect=ConnectionError("collateral server down")):
+            self.assertFalse(self._withdraw(100.0)["successfully_processed"])
+        self.contract.collateral_manager.withdraw.assert_not_called()
+
+    def test_a_refresh_keeps_the_fees_and_the_loss_reserved(self):
+        self.manager.refresh_collateral_cache()
+        self.assertAlmostEqual(self.manager.get_cached_collateral(self.ENTITY), 500.0 - self.OWED)
+        self.manager.process_pending_slashes()
+        self.manager.refresh_collateral_cache()
+        self.assertAlmostEqual(self.manager.get_cached_collateral(self.ENTITY), 500.0 - self.OWED)
 
 
 if __name__ == '__main__':

@@ -11,7 +11,7 @@ This file consolidates all edge case, stress test, validation, and error handlin
 """
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from shared_objects.rpc.server_orchestrator import ServerOrchestrator, ServerMode
 from tests.vali_tests.base_objects.test_base import TestBase
@@ -490,6 +490,56 @@ class TestPerfLedgerEdgeCasesAndValidation(TestBase):
         for i, cp in enumerate(btc_ledger.cps):
             if cp.n_updates > 0 and i != 0 :  # Skip initial checkpoint with the initial spread fee that triggers n_updates 1
                 break
+
+    def test_realized_pnl_of_position_closed_in_steps(self):
+        """A position reduced and then closed counts its realized PnL once, at the close and after it."""
+        plm = PerfLedgerManager(
+            running_unit_tests=True,
+            parallel_mode=ParallelizationMode.SERIAL,
+        )
+        checkpoint_duration = 12 * 60 * 60 * 1000
+        hour = 60 * 60 * 1000
+        base_time = (self.now_ms // checkpoint_duration) * checkpoint_duration - (10 * MS_IN_24_HOURS)
+        close_ms = base_time + 5 * hour
+        tp = TradePair.EURUSD
+
+        def order(order_type, leverage, price, t_ms, uuid):
+            return Order(order_type=order_type, leverage=leverage, price=price, processed_ms=t_ms,
+                         order_uuid=uuid, trade_pair=tp, bid=price, ask=price)
+
+        position = Position(
+            miner_hotkey=self.test_hotkey,
+            position_uuid="closed_in_steps",
+            open_ms=base_time + hour,
+            trade_pair=tp,
+            account_size=self.DEFAULT_ACCOUNT_SIZE,
+            position_type=OrderType.LONG,
+            orders=[
+                order(OrderType.LONG, 1.0, 1.0, base_time + hour, "open"),
+                order(OrderType.SHORT, -0.5, 1.10, base_time + 3 * hour, "reduce"),
+                order(OrderType.FLAT, 0.0, 1.10, close_ms, "close"),
+            ],
+        )
+        position.rebuild_position_with_updated_orders(self.live_price_fetcher_client)
+        self.assertTrue(position.is_closed_position)
+        realized_before_close = plm.get_historical_position(position, close_ms)[0].realized_pnl
+        self.assertGreater(realized_before_close, 0)
+
+        # Market closed throughout, so returns come from the orders alone
+        bundles = {}
+        with patch.object(plm.market_calendar, 'is_market_open', return_value=False):
+            plm.update_one_perf_ledger_bundle(0, 1, self.test_hotkey, [position], close_ms, bundles,
+                                              account_size=self.DEFAULT_ACCOUNT_SIZE)
+            ledger = bundles[self.test_hotkey]
+            self.assertAlmostEqual(ledger.cps[-1].prev_portfolio_realized_pnl, position.realized_pnl, places=4)
+            self.assertAlmostEqual(sum(cp.realized_pnl for cp in ledger.cps), position.realized_pnl, places=4)
+
+            plm.update_one_perf_ledger_bundle(0, 1, self.test_hotkey, [position], base_time + 2 * MS_IN_24_HOURS,
+                                              bundles, account_size=self.DEFAULT_ACCOUNT_SIZE)
+        ledger = bundles[self.test_hotkey]
+        self.assertAlmostEqual(ledger.cps[-1].prev_portfolio_realized_pnl, position.realized_pnl, places=4)
+        for cp in ledger.cps:
+            self.assertGreaterEqual(cp.realized_pnl, -1e-6, f"Unexpected realized PnL reversal at {cp.last_update_ms}")
 
     def _create_position(self, position_id: str, trade_pair: TradePair,
                         open_ms: int, close_ms: int, open_price: float,

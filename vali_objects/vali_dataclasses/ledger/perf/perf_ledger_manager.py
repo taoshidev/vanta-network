@@ -1303,10 +1303,12 @@ class PerfLedgerManager(CacheController):
                     for hist_pos in tp_to_historical_positions_dense[check_tp_id]:
                         if hist_pos.position_uuid == closed_position.position_uuid:
                             portfolio_unrealized_pnl -= hist_pos.unrealized_pnl
-                            portfolio_realized_pnl += closed_position.realized_pnl
+                            # hist_pos's realized PnL is already in the total; add only what the closing order realized
+                            realized_on_close = closed_position.realized_pnl - hist_pos.realized_pnl
+                            portfolio_realized_pnl += realized_on_close
                             logger.debug(
                                 f"Converted PnL for position {closed_position.position_uuid} closing during checkpoint: "
-                                f"removed unrealized ${hist_pos.unrealized_pnl:.2f}, added realized ${closed_position.realized_pnl:.2f}"
+                                f"removed unrealized ${hist_pos.unrealized_pnl:.2f}, added realized ${realized_on_close:.2f}"
                             )
                             break
 

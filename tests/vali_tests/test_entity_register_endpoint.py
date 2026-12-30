@@ -65,9 +65,10 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
             return json.load(f)
 
     def _signed(self, fields, action="entity_register", **tampered):
-        """`fields` signed by the coldkey with the unsent action, then `tampered` applied after signing."""
+        """`fields` signed by the coldkey and the hotkey with the unsent action, then `tampered` applied after signing."""
         message = json.dumps({**fields, "action": action}, sort_keys=True).encode("utf-8")
-        body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        body = {**fields, "signature": self.coldkey.sign(message).hex(),
+                "hotkey_signature": self.hotkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         body.update(tampered)
         return body
 
@@ -85,7 +86,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         return response.status_code, response.get_json()
 
     def test_the_entity_miner_request_the_cli_signs_is_accepted(self):
-        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, "finney"), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        payload = {**registration_request(self.coldkey, self.hotkey, "finney"), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         self.assertEqual(payload["role"], EM)
         self.assertNotIn("pem_take", payload)
         status, reply = self._post(payload)
@@ -94,7 +95,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=EM, pem_take=None)
 
     def test_the_permissionless_request_the_cli_signs_is_accepted(self):
-        payload = {**registration_request(self.coldkey, self.hotkey.ss58_address, "finney", PEM, 0.2),
+        payload = {**registration_request(self.coldkey, self.hotkey, "finney", PEM, 0.2),
                    "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
         status, reply = self._post(payload)
         self.assertEqual(status, 200, reply)
@@ -107,7 +108,8 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
         self.register.assert_called_once_with(entity_hotkey=self.hotkey.ss58_address, role=EM, pem_take=None)
 
     def test_missing_fields_are_400(self):
-        for field in ("entity_coldkey", "entity_hotkey", "role", "network", "nonce", "timestamp", "signature"):
+        for field in ("entity_coldkey", "entity_hotkey", "role", "network", "nonce", "timestamp", "signature",
+                      "hotkey_signature"):
             with self.subTest(field=field):
                 body = self._signed(self._base())
                 del body[field]
@@ -166,7 +168,7 @@ class TestEntityRegisterEndpoint(unittest.TestCase):
 
     def test_an_api_key_request_does_not_verify_as_a_registration(self):
         # A /request-api-key body signs no role. Sent to /entity/register with a role added, or without one
-        api_key_body = self._api_key_request()
+        api_key_body = {**self._api_key_request(), "hotkey_signature": "00" * 64}
         status, reply = self._post({**api_key_body, "role": EM, "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION})
         self.assertEqual(status, 401, reply)
         status, reply = self._post({**api_key_body, "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION})

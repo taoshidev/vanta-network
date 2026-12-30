@@ -858,11 +858,14 @@ class TestTheOpeningEndpointTakesTheBurns(unittest.TestCase):
         self.opening = self.server._contract_client.open_standard_miner_account
 
     def _body(self, signed=None, age_ms=0, **after_signing):
+        """Signed by the coldkey, and by the hotkey as well when it names no burns."""
         fields = {"leverage_tier": 3, "miner_coldkey": self.coldkey.ss58_address,
                   "miner_hotkey": self.hotkey.ss58_address, "nonce": uuid.uuid4().hex,
                   "timestamp": TimeUtil.now_in_millis() - age_ms, **(signed or {})}
         message = json.dumps({**fields, "action": "account_open"}, sort_keys=True).encode("utf-8")
         body = {**fields, "signature": self.coldkey.sign(message).hex(), "version": ValiConfig.VANTA_CLI_MINIMUM_VERSION}
+        if not {"burn_tx_hashes", "burn_extrinsics"} & fields.keys():
+            body["hotkey_signature"] = self.hotkey.sign(message).hex()
         body.update(after_signing)
         return body
 

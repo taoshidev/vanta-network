@@ -31,13 +31,14 @@ def signed_network(network: str) -> str:
     return "test" if network == "test" else "finney"
 
 
-def registration_request(coldkey, hotkey_ss58: str, network: str, role: str = ENTITY_MINER_ROLE,
+def registration_request(coldkey, hotkey, network: str, role: str = ENTITY_MINER_ROLE,
                          take: Optional[float] = None) -> dict:
     """The signed request the validator verifies: the coldkey's signature over the sorted JSON of the fields sent and
-    the unsent action, the nonce and timestamp making it single use, and network binding it to one network."""
+    the unsent action, the nonce and timestamp making it single use, and network binding it to one network. The hotkey
+    signs the same message."""
     registration_data = {
         "entity_coldkey": coldkey.ss58_address,
-        "entity_hotkey": hotkey_ss58,
+        "entity_hotkey": hotkey.ss58_address,
         "role": role,
         "network": signed_network(network),
         "nonce": secrets.token_urlsafe(),
@@ -47,7 +48,7 @@ def registration_request(coldkey, hotkey_ss58: str, network: str, role: str = EN
         registration_data["pem_take"] = take
     message = json.dumps({"action": "entity_register", **registration_data}, sort_keys=True)
     signature = coldkey.sign(message.encode('utf-8')).hex()
-    return {**registration_data, "signature": signature}
+    return {**registration_data, "signature": signature, "hotkey_signature": hotkey.sign(message.encode('utf-8')).hex()}
 
 
 @app.command("register", rich_help_panel="Entity Management")
@@ -149,7 +150,7 @@ def register(
     # Step 5: Prepare and sign registration request
     console.print("\n[cyan]Signing entity registration request...[/cyan]")
 
-    payload = registration_request(coldkey, hotkey.ss58_address, network, role, take)
+    payload = registration_request(coldkey, hotkey, network, role, take)
 
     # Step 6: Send registration request
     console.print("\n[cyan]Sending entity registration request...[/cyan]")

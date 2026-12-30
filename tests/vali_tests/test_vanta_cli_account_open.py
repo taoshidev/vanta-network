@@ -112,6 +112,10 @@ class TestAccountOpenCommand(unittest.TestCase):
             self.assertIsNone(result.exception, result.output)
         return result
 
+    def _assert_signed_by_both_keys(self, signed, payload):
+        self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
+        self.assertTrue(self.hotkey.verify(signed, bytes.fromhex(payload["hotkey_signature"])))
+
     def _opening(self):
         return next((payload for _, endpoint, payload in self.requests if endpoint == "/account/open"), None)
 
@@ -124,12 +128,12 @@ class TestAccountOpenCommand(unittest.TestCase):
         result = self._run("--drawdown-tier", "medium", "--account-size", "50000", "--no-prompt")
         self.assertEqual(self.requests[0][:2], ("GET", f"/account/quote/{self.hotkey.ss58_address}?leverage_tier=3"))
         payload = self._opening()
-        self.assertEqual(set(payload), SIGNED_FIELDS | {"account_size", "signature"})
+        self.assertEqual(set(payload), SIGNED_FIELDS | {"account_size", "signature", "hotkey_signature"})
         self.assertEqual((payload["leverage_tier"], payload["drawdown_tier"], payload["account_size"],
                           payload["confirmed_collateral_pct"]), (3, "medium", 50_000, 0.014))
         signed = json.dumps({**{field: payload[field] for field in SIGNED_FIELDS | {"account_size"}},
                              "action": "account_open"}, sort_keys=True).encode("utf-8")
-        self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
+        self._assert_signed_by_both_keys(signed, payload)
         text = _text(result)
         self.assertIn("You are paid 80% of every payout; the other 20% goes to the other miners", text)
         self.assertIn("Paid to you", text)
@@ -140,12 +144,12 @@ class TestAccountOpenCommand(unittest.TestCase):
                            "--no-prompt", quote={**QUOTE, "burns_collateral": True})
         payload = self._opening()
         signed_fields = SIGNED_FIELDS | {"account_size", "burn_collateral", "referral_hotkey"}
-        self.assertEqual(set(payload), signed_fields | {"signature"})
+        self.assertEqual(set(payload), signed_fields | {"signature", "hotkey_signature"})
         self.assertEqual((payload["burn_collateral"], payload["referral_hotkey"], payload["netuid"]),
                          (True, referral, 8))
         signed = json.dumps({**{field: payload[field] for field in signed_fields}, "action": "account_open"},
                             sort_keys=True).encode("utf-8")
-        self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
+        self._assert_signed_by_both_keys(signed, payload)
         self.assertIn("This opening burns the collateral it locks", _text(result))
         # A quote without the burn: no consent is signed, and no warning shown
         self.requests.clear()
@@ -234,7 +238,8 @@ class TestAccountOpenCommand(unittest.TestCase):
         text = _text(self._run("--no-prompt", quote=before_the_start, keys="2\n"))
         self.assertEqual(self._quoted_leverage_tiers(), ["3", "2"])  # asked again for the tier chosen
         payload = self._opening()
-        self.assertEqual(set(payload), SIGNED_FIELDS | {"signature"})  # no account size: it follows the collateral
+        # No account size: it follows the collateral
+        self.assertEqual(set(payload), SIGNED_FIELDS | {"signature", "hotkey_signature"})
         self.assertEqual((payload["leverage_tier"], payload["drawdown_tier"], payload["confirmed_collateral_pct"]),
                          (2, "standard", 0.011))
         self.assertIn("the leverage tier sets the collateral percentage", text)
@@ -294,10 +299,10 @@ class TestAccountOpenCommand(unittest.TestCase):
         self.assertNotIn("Opening quote", text)
         payload = self._opening()
         self.assertEqual(set(payload), set(SIGNED_FIELDS) - {"drawdown_tier", "confirmed_collateral_pct"}
-                         | {"signature"})  # the account keeps the terms it opened with
-        signed = json.dumps({**{field: payload[field] for field in payload if field != "signature"},
+                         | {"signature", "hotkey_signature"})  # the account keeps the terms it opened with
+        signed = json.dumps({**{field: payload[field] for field in payload if not field.endswith("signature")},
                              "action": "account_open"}, sort_keys=True).encode("utf-8")
-        self.assertTrue(self.coldkey.verify(signed, bytes.fromhex(payload["signature"])))
+        self._assert_signed_by_both_keys(signed, payload)
         self.assertIn("Paid to you", text)  # the account the validator returns is shown
         # Asked first unless --no-prompt; declining sends nothing
         self.requests.clear()

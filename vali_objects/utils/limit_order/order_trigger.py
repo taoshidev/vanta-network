@@ -31,10 +31,10 @@ class LimitPriceSources(NamedTuple):
 def build_limit_price_sources(price_sources, cutoff_ms: int = 0):
     """
     Compute bid/ask extrema across price sources that satisfy the time constraint
-    (start_ms >= cutoff_ms). cutoff_ms=0 (default) applies no filtering.
+    (start_ms > cutoff_ms). cutoff_ms=0 (default) applies no filtering.
     Returns LimitPriceSources, or None if no valid sources remain.
     """
-    valid = [ps for ps in price_sources if ps.start_ms >= cutoff_ms] if cutoff_ms else price_sources
+    valid = [ps for ps in price_sources if ps.start_ms > cutoff_ms] if cutoff_ms else price_sources
     if not valid:
         return None
     bid_sorted = sorted(valid, key=lambda ps: ps.bid if ps.bid > 0 else ps.open, reverse=True)
@@ -57,7 +57,7 @@ def evaluate_order_trigger(hotkey: str, order: Order, position: Position | None,
     on the book (LIMIT, bracket TP), True for those that sweep it (bracket SL).
 
     price_sources: full list of price-source objects for the look-back window.
-    cutoff_ms: only sources with start_ms >= cutoff_ms are used to build extrema.
+    cutoff_ms: only sources with start_ms > cutoff_ms are used to build extrema.
     """
     sources = build_limit_price_sources(price_sources, cutoff_ms)
     if sources is None:
